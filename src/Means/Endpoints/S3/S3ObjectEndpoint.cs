@@ -101,6 +101,7 @@ internal static class S3ObjectEndpoint
 
         if (HttpMethods.IsPut(method))
         {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
             await EnforceWritePreconditionsAsync(context, bucketName, key, store, cancellationToken);
             await PutObjectAsync(context, bucketName, key, store, authorizer, cancellationToken);
             return;
@@ -235,6 +236,11 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.GetHeader(context, "x-means-idempotency-key")),
             cancellationToken);
 
+        if (!string.IsNullOrWhiteSpace(completed.VersionId))
+        {
+            context.Response.Headers["x-amz-version-id"] = completed.VersionId;
+        }
+
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.CompleteMultipartUploadResult(completed), cancellationToken);
     }
 
@@ -294,7 +300,10 @@ internal static class S3ObjectEndpoint
         context.Items[S3MetricsItems.IngressBytes] = info.ContentLength;
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.Headers.ETag = S3Xml.QuoteEtag(info.ETag);
-        context.Response.Headers["x-amz-version-id"] = info.ObjectId;
+        if (!string.IsNullOrWhiteSpace(info.VersionId))
+        {
+            context.Response.Headers["x-amz-version-id"] = info.VersionId;
+        }
         content.ApplyChecksumHeaders(context.Response);
     }
 
@@ -324,6 +333,11 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
                 S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition)),
             cancellationToken);
+
+        if (!string.IsNullOrWhiteSpace(copied.VersionId))
+        {
+            context.Response.Headers["x-amz-version-id"] = copied.VersionId;
+        }
 
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.CopyObjectResult(copied), cancellationToken);
     }

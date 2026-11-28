@@ -1417,6 +1417,188 @@ public sealed class XlFsStoreTests
         }
     }
 
+    [Fact]
+    public async Task VersioningOffDoesNotCreateObjectVersionsForPutMultipartCopyOrTagging()
+    {
+        var root = CreateTempRoot();
+        try
+        {
+            await using var store = CreateStore(root);
+            await store.CreateBucketAsync("unversioned", CancellationToken.None);
+
+            var first = await store.PutObjectAsync(new PutObjectRequest(
+                "unversioned",
+                "doc.txt",
+                new MemoryStream(Encoding.UTF8.GetBytes("v1")),
+                "text/plain",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            Assert.Null(first.VersionId);
+
+            var second = await store.PutObjectAsync(new PutObjectRequest(
+                "unversioned",
+                "doc.txt",
+                new MemoryStream(Encoding.UTF8.GetBytes("v2")),
+                "text/plain",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            Assert.Null(second.VersionId);
+
+            var copied = await store.CopyObjectAsync(new CopyObjectRequest(
+                "unversioned",
+                "doc.txt",
+                SourceVersionId: null,
+                "unversioned",
+                "copy.txt",
+                new Dictionary<string, string>(),
+                CopyMetadataDirectives.Copy,
+                null,
+                null,
+                null), CancellationToken.None);
+            Assert.Null(copied.VersionId);
+
+            var upload = await store.InitiateMultipartUploadAsync(new InitiateMultipartUploadRequest(
+                "unversioned",
+                "multi.bin",
+                "application/octet-stream",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            var part = await store.UploadPartAsync(new UploadPartRequest(
+                "unversioned",
+                "multi.bin",
+                upload.UploadId,
+                1,
+                new MemoryStream(Encoding.UTF8.GetBytes("part-data"))), CancellationToken.None);
+            var completed = await store.CompleteMultipartUploadAsync(new CompleteMultipartUploadRequest(
+                "unversioned",
+                "multi.bin",
+                upload.UploadId,
+                [new CompletedMultipartPart(1, part.ETag)]), CancellationToken.None);
+            Assert.Null(completed.VersionId);
+
+            await store.PutObjectTaggingAsync(
+                "unversioned",
+                "doc.txt",
+                versionId: null,
+                new ObjectTagSet(new Dictionary<string, string> { ["env"] = "prod" }),
+                CancellationToken.None);
+
+            var versions = await store.ListObjectVersionsAsync(
+                "unversioned",
+                new ListObjectVersionsOptions(null, null, null, null, 100),
+                CancellationToken.None);
+            Assert.Empty(versions.Versions);
+
+            var ex = await Assert.ThrowsAsync<MeansException>(() => store.HeadObjectAsync("unversioned", "doc.txt", second.ObjectId, CancellationToken.None));
+            Assert.Equal(MeansErrorCodes.NoSuchVersion, ex.Code);
+
+            var manifests = await ReadXlManifestsAsync(root);
+            Assert.DoesNotContain(manifests, manifest => manifest.ObjectId == first.ObjectId);
+            Assert.Contains(manifests, manifest => manifest.ObjectId == second.ObjectId && manifest.VersionId == string.Empty);
+
+            var tags = await store.GetObjectTaggingAsync("unversioned", "doc.txt", versionId: null, CancellationToken.None);
+            Assert.Equal("prod", tags.Tags["env"]);
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
+    }
+
+    [Fact]
+    public async Task SuspendedVersioningStopsCreatingVersionsWhilePreservingExistingProtectedVersions()
+    {
+        var root = CreateTempRoot();
+        try
+        {
+            await using var store = CreateStore(root);
+            await store.CreateBucketAsync("suspended", CancellationToken.None);
+            await store.PutBucketVersioningAsync("suspended", BucketVersioningStatuses.Enabled, CancellationToken.None);
+
+            var protectedVersion = await store.PutObjectAsync(new PutObjectRequest(
+                "suspended",
+                "doc.txt",
+                new MemoryStream(Encoding.UTF8.GetBytes("protected-v1")),
+                "text/plain",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            Assert.False(string.IsNullOrWhiteSpace(protectedVersion.VersionId));
+
+            await store.PutBucketVersioningAsync("suspended", BucketVersioningStatuses.Suspended, CancellationToken.None);
+
+            var unversioned1 = await store.PutObjectAsync(new PutObjectRequest(
+                "suspended",
+                "doc.txt",
+                new MemoryStream(Encoding.UTF8.GetBytes("suspended-v2")),
+                "text/plain",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            Assert.Null(unversioned1.VersionId);
+
+            var unversioned2 = await store.PutObjectAsync(new PutObjectRequest(
+                "suspended",
+                "doc.txt",
+                new MemoryStream(Encoding.UTF8.GetBytes("suspended-v3")),
+                "text/plain",
+                new Dictionary<string, string>(),
+                null,
+                null), CancellationToken.None);
+            Assert.Null(unversioned2.VersionId);
+
+            var versions = await store.ListObjectVersionsAsync(
+                "suspended",
+                new ListObjectVersionsOptions("doc.txt", null, null, null, 100),
+                CancellationToken.None);
+            var onlyVersion = Assert.Single(versions.Versions);
+            Assert.Equal(protectedVersion.VersionId, onlyVersion.VersionId);
+            Assert.False(onlyVersion.IsLatest);
+
+            await using (var oldData = await store.GetObjectAsync("suspended", "doc.txt", protectedVersion.VersionId, CancellationToken.None))
+            using (var oldReader = new StreamReader(oldData.Content, Encoding.UTF8))
+            {
+                Assert.Equal("protected-v1", await oldReader.ReadToEndAsync());
+            }
+
+            await using (var currentData = await store.GetObjectAsync("suspended", "doc.txt", CancellationToken.None))
+            using (var currentReader = new StreamReader(currentData.Content, Encoding.UTF8))
+            {
+                Assert.Equal("suspended-v3", await currentReader.ReadToEndAsync());
+            }
+
+            var manifests = await ReadXlManifestsAsync(root);
+            Assert.DoesNotContain(manifests, manifest => manifest.ObjectId == unversioned1.ObjectId);
+            Assert.Contains(manifests, manifest => manifest.ObjectId == protectedVersion.ObjectId);
+            Assert.Contains(manifests, manifest => manifest.ObjectId == unversioned2.ObjectId);
+
+            var deleteResult = await store.DeleteObjectAsync("suspended", "doc.txt", versionId: null, CancellationToken.None);
+            Assert.Null(deleteResult.VersionId);
+            Assert.False(deleteResult.DeleteMarker);
+            await Assert.ThrowsAsync<MeansException>(() => store.HeadObjectAsync("suspended", "doc.txt", CancellationToken.None));
+
+            await using (var stillReadable = await store.GetObjectAsync("suspended", "doc.txt", protectedVersion.VersionId, CancellationToken.None))
+            using (var reader = new StreamReader(stillReadable.Content, Encoding.UTF8))
+            {
+                Assert.Equal("protected-v1", await reader.ReadToEndAsync());
+            }
+
+            await store.DeleteObjectAsync("suspended", "doc.txt", protectedVersion.VersionId, CancellationToken.None);
+            var versionsAfterCleanup = await store.ListObjectVersionsAsync(
+                "suspended",
+                new ListObjectVersionsOptions("doc.txt", null, null, null, 100),
+                CancellationToken.None);
+            Assert.Empty(versionsAfterCleanup.Versions);
+        }
+        finally
+        {
+            DeleteTempRoot(root);
+        }
+    }
+
     private static XlFsStore CreateStore(
         string root,
         IObjectPlacementPlanner? placementPlanner = null,

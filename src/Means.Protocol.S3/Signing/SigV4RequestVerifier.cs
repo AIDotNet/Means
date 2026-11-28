@@ -12,6 +12,7 @@ namespace Means.Protocol.S3;
 public sealed class SigV4RequestVerifier
 {
     private const int MaxPresignExpiresSeconds = 7 * 24 * 60 * 60;
+    private static readonly TimeSpan MaxHeaderClockSkew = TimeSpan.FromMinutes(15);
 
     public async Task<SigV4AuthResult> VerifyAsync(
         HttpRequest request,
@@ -50,21 +51,43 @@ public sealed class SigV4RequestVerifier
         }
 
         var credential = SigV4CredentialScope.Parse(credentialValue);
-        if (credential is null)
+        if (credential is null || !string.Equals(credential.Service, "s3", StringComparison.Ordinal))
         {
             return Failure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
+        }
+
+        var signedHeaderSet = signedHeaders.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (!signedHeaderSet.Any(header => string.Equals(header, "host", StringComparison.OrdinalIgnoreCase)))
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Host header must be signed.");
+        }
+
+        var amzDate = request.Headers["x-amz-date"].ToString();
+        if (string.IsNullOrWhiteSpace(amzDate)
+            || !DateTimeOffset.TryParseExact(
+                amzDate,
+                "yyyyMMdd'T'HHmmss'Z'",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal,
+                out var signedAt))
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Missing or invalid x-amz-date.");
+        }
+
+        if (!string.Equals(amzDate[..8], credential.Date, StringComparison.Ordinal))
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Credential date does not match x-amz-date.");
+        }
+
+        if ((DateTimeOffset.UtcNow - signedAt).Duration() > MaxHeaderClockSkew)
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Request timestamp is outside the allowed clock skew window.");
         }
 
         var storedCredential = await credentialResolver(credential.AccessKey, cancellationToken);
         if (storedCredential is not { Enabled: true })
         {
             return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
-        }
-
-        var amzDate = request.Headers["x-amz-date"].ToString();
-        if (string.IsNullOrWhiteSpace(amzDate))
-        {
-            return Failure(MeansErrorCodes.AccessDenied, "Missing x-amz-date.");
         }
 
         var payloadHash = request.Headers["x-amz-content-sha256"].FirstOrDefault() ?? "UNSIGNED-PAYLOAD";

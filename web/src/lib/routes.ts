@@ -8,8 +8,16 @@ export type AppRoute =
   | { name: "settings" }
   | { name: "audit" }
 
+function safeDecodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
 export function parseRoute(pathname: string): AppRoute {
-  const segments = pathname.split("/").filter(Boolean).map(decodeURIComponent)
+  const segments = pathname.split("/").filter(Boolean).map(safeDecodeSegment)
   if (segments[0] === "buckets" && segments[1]) {
     return { name: "bucket", bucketName: segments[1] }
   }

@@ -12,11 +12,14 @@ internal static class SigV4AuthorizationHeader
             return false;
         }
 
-        fields = value[Scheme.Length..]
-            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(part => part.Split('=', 2))
-            .Where(parts => parts.Length == 2)
-            .ToDictionary(parts => parts[0], parts => parts[1], StringComparer.Ordinal);
+        foreach (var part in value[Scheme.Length..].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var parts = part.Split('=', 2);
+            if (parts.Length != 2 || !fields.TryAdd(parts[0], parts[1]))
+            {
+                return false;
+            }
+        }
 
         return true;
     }

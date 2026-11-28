@@ -14,4 +14,5 @@ public sealed record ObjectInfo(
     DateTimeOffset LastModified,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? VersionId = null);

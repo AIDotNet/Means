@@ -2,6 +2,7 @@ namespace Means.Services;
 
 public sealed class ApiRateLimitStore
 {
+    private const int MaxEntries = 50_000;
     private readonly object _cleanupSync = new();
     private readonly Dictionary<string, FixedWindowCounter> _counters = new(StringComparer.Ordinal);
     private DateTimeOffset _lastCleanup = DateTimeOffset.MinValue;
@@ -25,15 +26,42 @@ public sealed class ApiRateLimitStore
 
         lock (_cleanupSync)
         {
-            if (!_counters.TryGetValue(partitionKey, out var counter) || now >= counter.WindowStartedAt + window)
+            if (!_counters.TryGetValue(partitionKey, out var counter))
             {
-                _counters[partitionKey] = new FixedWindowCounter(now, Count: 1);
+                if (_counters.Count >= MaxEntries)
+                {
+                    EvictExpiredLocked(now, TimeSpan.FromMinutes(10));
+                    if (_counters.Count >= MaxEntries)
+                    {
+                        partitionKey = "__overflow__";
+                        if (_counters.TryGetValue(partitionKey, out counter) && now < counter.WindowStartedAt + window)
+                        {
+                            if (counter.Count < permitLimit)
+                            {
+                                counter.Count++;
+                                return true;
+                            }
+
+                            retryAfter = counter.WindowStartedAt + window - now;
+                            return false;
+                        }
+                    }
+                }
+
+                _counters[partitionKey] = new FixedWindowCounter(now, 1);
+                return true;
+            }
+
+            if (now >= counter.WindowStartedAt + window)
+            {
+                counter.WindowStartedAt = now;
+                counter.Count = 1;
                 return true;
             }
 
             if (counter.Count < permitLimit)
             {
-                _counters[partitionKey] = counter with { Count = counter.Count + 1 };
+                counter.Count++;
                 return true;
             }
 
@@ -56,15 +84,36 @@ public sealed class ApiRateLimitStore
                 return;
             }
 
-            var cutoff = now.Subtract(TimeSpan.FromDays(1));
-            foreach (var key in _counters.Where(pair => pair.Value.WindowStartedAt < cutoff).Select(pair => pair.Key).ToArray())
-            {
-                _counters.Remove(key);
-            }
-
+            EvictExpiredLocked(now, TimeSpan.FromMinutes(10));
             _lastCleanup = now;
         }
     }
 
-    private sealed record FixedWindowCounter(DateTimeOffset WindowStartedAt, int Count);
+    private void EvictExpiredLocked(DateTimeOffset now, TimeSpan maxAge)
+    {
+        var cutoff = now.Subtract(maxAge);
+        List<string>? toRemove = null;
+        foreach (var pair in _counters)
+        {
+            if (pair.Value.WindowStartedAt < cutoff)
+            {
+                toRemove ??= [];
+                toRemove.Add(pair.Key);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            foreach (var key in toRemove)
+            {
+                _counters.Remove(key);
+            }
+        }
+    }
+
+    private sealed class FixedWindowCounter(DateTimeOffset windowStartedAt, int count)
+    {
+        public DateTimeOffset WindowStartedAt { get; set; } = windowStartedAt;
+        public int Count { get; set; } = count;
+    }
 }

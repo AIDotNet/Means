@@ -79,9 +79,9 @@ internal static class S3ResponseWriter
         await using var data = await store.GetObjectAsync(bucketName, key, versionId, cancellationToken);
         var info = data.Info;
         WriteObjectHeaders(context, info, bucketSettings);
-        if (!string.IsNullOrWhiteSpace(versionId))
+        if (!string.IsNullOrWhiteSpace(info.VersionId))
         {
-            context.Response.Headers["x-amz-version-id"] = info.ObjectId;
+            context.Response.Headers["x-amz-version-id"] = info.VersionId;
         }
 
         if (TryWriteConditionalResponse(context, info, headOnly))
@@ -160,31 +160,46 @@ internal static class S3ResponseWriter
         }
 
         context.Items[S3MetricsItems.EgressBytes] = length;
-        content.Seek(start, SeekOrigin.Begin);
-        var buffer = new byte[1024 * 64];
-        var remaining = length;
-        while (remaining > 0)
+        if (!string.IsNullOrWhiteSpace(contentPath))
         {
-            var read = await content.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), cancellationToken);
-            if (read == 0)
-            {
-                break;
-            }
+            await context.Response.SendFileAsync(contentPath, start, length, cancellationToken);
+            return;
+        }
 
-            await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            remaining -= read;
+        content.Seek(start, SeekOrigin.Begin);
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1024 * 64);
+        try
+        {
+            var remaining = length;
+            while (remaining > 0)
+            {
+                var read = await content.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), cancellationToken);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                await context.Response.Body.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                remaining -= read;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
     private static void WriteObjectHeaders(HttpContext context, ObjectInfo info, BucketSettings bucketSettings)
     {
-        // S3 response-content-* query overrides (commonly used with presigned GET URLs).
-        var overrideContentType = GetResponseOverride(context, "response-content-type");
-        var overrideContentLanguage = GetResponseOverride(context, "response-content-language");
-        var overrideExpires = GetResponseOverride(context, "response-expires");
-        var overrideCacheControl = GetResponseOverride(context, "response-cache-control");
-        var overrideContentDisposition = GetResponseOverride(context, "response-content-disposition");
-        var overrideContentEncoding = GetResponseOverride(context, "response-content-encoding");
+        // S3 response-content-* query overrides are only allowed on authenticated/presigned requests.
+        var allowOverrides = context.Request.Headers.Authorization.Count > 0
+            || context.Request.Query.ContainsKey("X-Amz-Algorithm");
+        var overrideContentType = allowOverrides ? GetResponseOverride(context, "response-content-type") : null;
+        var overrideContentLanguage = allowOverrides ? GetResponseOverride(context, "response-content-language") : null;
+        var overrideExpires = allowOverrides ? GetResponseOverride(context, "response-expires") : null;
+        var overrideCacheControl = allowOverrides ? GetResponseOverride(context, "response-cache-control") : null;
+        var overrideContentDisposition = allowOverrides ? GetResponseOverride(context, "response-content-disposition") : null;
+        var overrideContentEncoding = allowOverrides ? GetResponseOverride(context, "response-content-encoding") : null;
 
         context.Response.ContentType = overrideContentType ?? info.ContentType;
         context.Response.Headers.ETag = S3Xml.QuoteEtag(info.ETag);

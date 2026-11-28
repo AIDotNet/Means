@@ -109,12 +109,6 @@ public static class ApiRateLimitMiddleware
 
     private static string ClientPartitionKey(HttpContext context)
     {
-        var forwardedFor = context.Request.Headers["X-Forwarded-For"].FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(forwardedFor))
-        {
-            return forwardedFor.Split(',')[0].Trim();
-        }
-
         return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
     }
 

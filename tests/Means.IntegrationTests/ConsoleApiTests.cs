@@ -818,14 +818,14 @@ public sealed class ConsoleApiTests
 
         var keyCredentials = new SigV4SigningCredentials(accessKey.AccessKey, accessKey.SecretKey);
         var signedCreate = new HttpRequestMessage(HttpMethod.Put, "https://localhost/s3/key-owned");
-        SigV4RequestSigner.Sign(signedCreate, keyCredentials, now: new DateTimeOffset(2026, 5, 8, 0, 0, 0, TimeSpan.Zero));
+        SigV4RequestSigner.Sign(signedCreate, keyCredentials, now: DateTimeOffset.UtcNow);
         Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(signedCreate)).StatusCode);
 
         var deleteKey = await client.DeleteAsync("/api/console/access-keys/console-test-key");
         Assert.Equal(HttpStatusCode.NoContent, deleteKey.StatusCode);
 
         var signedAfterDelete = new HttpRequestMessage(HttpMethod.Head, "https://localhost/s3/key-owned");
-        SigV4RequestSigner.Sign(signedAfterDelete, keyCredentials, now: new DateTimeOffset(2026, 5, 8, 0, 0, 0, TimeSpan.Zero));
+        SigV4RequestSigner.Sign(signedAfterDelete, keyCredentials, now: DateTimeOffset.UtcNow);
         Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(signedAfterDelete)).StatusCode);
 
         var audit = await client.GetAsync("/api/console/audit");
@@ -922,7 +922,7 @@ public sealed class ConsoleApiTests
         // Configured bootstrap secret is applied on startup without wiping volumes.
         var bootstrapCredentials = new SigV4SigningCredentials("meansadmin", "rotated-secret");
         var signedList = new HttpRequestMessage(HttpMethod.Get, "https://localhost/s3/");
-        SigV4RequestSigner.Sign(signedList, bootstrapCredentials, now: new DateTimeOffset(2026, 5, 8, 0, 0, 0, TimeSpan.Zero));
+        SigV4RequestSigner.Sign(signedList, bootstrapCredentials, now: DateTimeOffset.UtcNow);
         Assert.Equal(HttpStatusCode.OK, (await client.SendAsync(signedList)).StatusCode);
 
         var createSecondary = await client.PostAsJsonAsync("/api/console/access-keys", new AccessKeyRequest("secondary-admin"));
@@ -934,7 +934,7 @@ public sealed class ConsoleApiTests
         Assert.Equal(HttpStatusCode.NoContent, disableBootstrap.StatusCode);
 
         var signedWhileDisabled = new HttpRequestMessage(HttpMethod.Get, "https://localhost/s3/");
-        SigV4RequestSigner.Sign(signedWhileDisabled, bootstrapCredentials, now: new DateTimeOffset(2026, 5, 8, 0, 0, 0, TimeSpan.Zero));
+        SigV4RequestSigner.Sign(signedWhileDisabled, bootstrapCredentials, now: DateTimeOffset.UtcNow);
         Assert.Equal(HttpStatusCode.Forbidden, (await client.SendAsync(signedWhileDisabled)).StatusCode);
 
         var deleteBootstrap = await client.DeleteAsync("/api/console/access-keys/meansadmin");
@@ -945,6 +945,77 @@ public sealed class ConsoleApiTests
         var listJson = await listKeys.Content.ReadAsStringAsync();
         Assert.DoesNotContain("meansadmin", listJson);
         Assert.Contains("secondary-admin", listJson);
+    }
+
+    [Fact]
+    public async Task ConsoleUploadsDoNotCreateVersionsWhenBucketVersioningIsOff()
+    {
+        await using var factory = new MeansWebApplicationFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost")
+        });
+
+        var login = await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "meansadmin"));
+        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+
+        var createBucket = await client.PostAsJsonAsync("/api/console/buckets", new CreateBucketRequest("off-console-bucket"));
+        Assert.Equal(HttpStatusCode.Created, createBucket.StatusCode);
+
+        var versioning = await client.GetAsync("/api/console/buckets/off-console-bucket/versioning");
+        Assert.Equal(HttpStatusCode.OK, versioning.StatusCode);
+        Assert.Equal(BucketVersioningStatuses.Off, (await ReadJsonAsync<BucketVersioningResponse>(versioning)).Status);
+
+        var presign1 = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/presign-upload",
+            new PresignRequest("notes.txt", 900));
+        var transfer1 = await ReadJsonAsync<PresignedTransferResponse>(presign1);
+        var put1 = await client.SendAsync(new HttpRequestMessage(HttpMethod.Put, transfer1.Url)
+        {
+            Content = new StringContent("v1", Encoding.UTF8, "text/plain")
+        });
+        Assert.Equal(HttpStatusCode.OK, put1.StatusCode);
+        Assert.False(put1.Headers.Contains("x-amz-version-id"));
+
+        var presign2 = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/presign-upload",
+            new PresignRequest("notes.txt", 900));
+        var transfer2 = await ReadJsonAsync<PresignedTransferResponse>(presign2);
+        var put2 = await client.SendAsync(new HttpRequestMessage(HttpMethod.Put, transfer2.Url)
+        {
+            Content = new StringContent("v2", Encoding.UTF8, "text/plain")
+        });
+        Assert.Equal(HttpStatusCode.OK, put2.StatusCode);
+        Assert.False(put2.Headers.Contains("x-amz-version-id"));
+
+        var initMultipart = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/multipart/initiate",
+            new InitiateMultipartRequest("big.bin", "application/octet-stream"));
+        var multipart = await ReadJsonAsync<MultipartUploadResponse>(initMultipart);
+        var presignPart = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/multipart/presign-part",
+            new PresignMultipartPartRequest(multipart.Key, multipart.UploadId, 1, 900));
+        var partTransfer = await ReadJsonAsync<PresignedTransferResponse>(presignPart);
+        var partPut = await client.SendAsync(new HttpRequestMessage(HttpMethod.Put, partTransfer.Url)
+        {
+            Content = new ByteArrayContent(Encoding.UTF8.GetBytes("multipart-body"))
+        });
+        Assert.Equal(HttpStatusCode.OK, partPut.StatusCode);
+        var partEtag = partPut.Headers.ETag?.Tag.Trim('"') ?? "";
+        var complete = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/multipart/complete",
+            new CompleteMultipartRequest(multipart.Key, multipart.UploadId, [new CompletedPartRequest(1, partEtag)]));
+        Assert.Equal(HttpStatusCode.OK, complete.StatusCode);
+
+        var copy = await client.PostAsJsonAsync(
+            "/api/console/buckets/off-console-bucket/objects/copy",
+            new CopyRequest("off-console-bucket", "notes.txt", "notes-copy.txt"));
+        Assert.Equal(HttpStatusCode.OK, copy.StatusCode);
+
+        var versionsResponse = await client.GetAsync("/api/console/buckets/off-console-bucket/objects/versions?maxKeys=100");
+        Assert.Equal(HttpStatusCode.OK, versionsResponse.StatusCode);
+        var versions = await ReadJsonAsync<ObjectVersionsResponse>(versionsResponse);
+        Assert.Empty(versions.Versions);
     }
 
     private sealed class MeansWebApplicationFactory : WebApplicationFactory<Program>

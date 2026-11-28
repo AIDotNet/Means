@@ -13,13 +13,17 @@ public static class S3AddressResolver
     {
         var host = request.Host.Host.ToLowerInvariant();
         var path = request.Path.Value ?? "/";
-        if (!string.IsNullOrWhiteSpace(options.AliasPrefix)
-            && path.StartsWith(options.AliasPrefix.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(options.AliasPrefix))
         {
-            path = path[options.AliasPrefix.TrimEnd('/').Length..];
-            if (string.IsNullOrEmpty(path))
+            var aliasPrefix = options.AliasPrefix.TrimEnd('/');
+            if (path.StartsWith(aliasPrefix, StringComparison.OrdinalIgnoreCase)
+                && (path.Length == aliasPrefix.Length || path[aliasPrefix.Length] == '/'))
             {
-                path = "/";
+                path = path[aliasPrefix.Length..];
+                if (string.IsNullOrEmpty(path))
+                {
+                    path = "/";
+                }
             }
         }
 

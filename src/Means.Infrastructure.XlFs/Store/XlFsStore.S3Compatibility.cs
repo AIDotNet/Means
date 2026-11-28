@@ -52,12 +52,14 @@ public sealed partial class XlFsStore
 
         var normalized = NormalizeMetadata(tags.Tags);
         var updated = record with { Tags = normalized };
-        var mutations = new List<LogDbMutation>
+        var mutations = new List<LogDbMutation>();
+        if (!string.IsNullOrWhiteSpace(record.VersionId))
         {
-            new(Keys.Version(bucketName, key, record.VersionId), Serialize(updated), false)
-        };
+            mutations.Add(new(Keys.Version(bucketName, key, record.VersionId), Serialize(updated), false));
+        }
+
         var current = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
-        if (current?.VersionId == record.VersionId)
+        if (current is not null && string.Equals(current.ObjectId, record.ObjectId, StringComparison.Ordinal))
         {
             mutations.Add(new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(updated), false));
         }
@@ -145,6 +147,7 @@ public sealed partial class XlFsStore
                 {
                     var current = (await Db.ScanPrefixAsync(Keys.CurrentObjectPrefix(bucket.Name), 100_000, null, cancellationToken))
                         .Select(row => Deserialize<XlObjectRecord>(row.Value))
+                        .Where(row => !string.IsNullOrWhiteSpace(row.VersionId))
                         .ToDictionary(row => row.Key, row => row.VersionId, StringComparer.Ordinal);
                     var cutoff = nowUtc.ToUniversalTime().Subtract(TimeSpan.FromDays(noncurrentDays));
                     var versionRows = await Db.ScanPrefixAsync(Keys.VersionPrefix(bucket.Name), 100_000, null, cancellationToken);

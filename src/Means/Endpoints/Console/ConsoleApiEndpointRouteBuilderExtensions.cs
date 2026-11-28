@@ -83,8 +83,10 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         CancellationToken cancellationToken)
     {
         var configured = options.Value;
+        var passwordBytes = System.Text.Encoding.UTF8.GetBytes(request.Password ?? string.Empty);
+        var expectedBytes = System.Text.Encoding.UTF8.GetBytes(configured.AdminPassword ?? string.Empty);
         if (!string.Equals(request.UserName, configured.AdminUser, StringComparison.Ordinal)
-            || request.Password != configured.AdminPassword)
+            || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(passwordBytes, expectedBytes))
         {
             await AppendAuditAsync(consoleStore, request.UserName, "auth.login", "console", "denied", "Invalid credentials.", cancellationToken);
             return Results.Unauthorized();

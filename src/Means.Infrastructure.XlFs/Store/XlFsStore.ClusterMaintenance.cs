@@ -784,10 +784,11 @@ public sealed partial class XlFsStore
                     return false;
                 }
 
+                var placementVersionId = string.IsNullOrWhiteSpace(record.VersionId) ? record.ObjectId : record.VersionId;
                 var plannedTargets = TryPlanRebalanceTargets(
                     record.BucketName,
                     record.Key,
-                    record.VersionId,
+                    placementVersionId,
                     desiredReplicas,
                     part.Size,
                     topology);
@@ -1499,10 +1500,11 @@ public sealed partial class XlFsStore
                     changed = true;
                 }
 
+                var placementVersionId = string.IsNullOrWhiteSpace(record.VersionId) ? record.ObjectId : record.VersionId;
                 var targets = await TryPlanFullCopyTargetsAsync(
                         record.BucketName,
                         record.Key,
-                        record.VersionId,
+                        placementVersionId,
                         part.Size,
                         cancellationToken)
                     ?? PlanLocalFullCopyTargets();
@@ -2026,19 +2028,19 @@ public sealed partial class XlFsStore
     private async Task<HashSet<string>> ReadReferencedStoragePathsAsync(CancellationToken cancellationToken)
     {
         var paths = new HashSet<string>(StoragePathComparer);
-        foreach (var row in await Db.ScanPrefixAsync("v:", 100_000, null, cancellationToken))
+        foreach (var row in await Db.ScanAllPrefixAsync("v:", cancellationToken))
         {
             var record = Deserialize<XlObjectRecord>(row.Value);
             await AddObjectPathsAsync(record);
         }
 
-        foreach (var row in await Db.ScanPrefixAsync(Keys.CurrentObjectGlobalPrefix, 100_000, null, cancellationToken))
+        foreach (var row in await Db.ScanAllPrefixAsync(Keys.CurrentObjectGlobalPrefix, cancellationToken))
         {
             var record = Deserialize<XlObjectRecord>(row.Value);
             await AddObjectPathsAsync(record);
         }
 
-        foreach (var row in await Db.ScanPrefixAsync("mpp:", 100_000, null, cancellationToken))
+        foreach (var row in await Db.ScanAllPrefixAsync("mpp:", cancellationToken))
         {
             var part = Deserialize<XlMultipartPartRecord>(row.Value);
             foreach (var shard in part.Shards)

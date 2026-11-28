@@ -36,16 +36,40 @@ public static class S3Compression
         }
 
         var encodings = acceptEncoding.Split(',').Select(value => value.Trim().ToLowerInvariant()).ToArray();
-        if (encodings.Any(value => value == "br" || value.StartsWith("br;", StringComparison.Ordinal)))
+        if (encodings.Any(value => IsAcceptedEncoding(value, "br")))
         {
             return "br";
         }
 
-        if (encodings.Any(value => value == "gzip" || value.StartsWith("gzip;", StringComparison.Ordinal)))
+        if (encodings.Any(value => IsAcceptedEncoding(value, "gzip")))
         {
             return "gzip";
         }
 
         return null;
+    }
+
+    private static bool IsAcceptedEncoding(string token, string encoding)
+    {
+        if (token == encoding)
+        {
+            return true;
+        }
+
+        if (!token.StartsWith(encoding + ";", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        foreach (var param in token[(encoding.Length + 1)..].Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (param.StartsWith("q=", StringComparison.Ordinal))
+            {
+                return double.TryParse(param[2..], System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out var q)
+                    && q > 0;
+            }
+        }
+
+        return true;
     }
 }

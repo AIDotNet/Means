@@ -70,7 +70,7 @@ public sealed class MeansError : Exception
                     resource = ElementValue(root, "Resource");
                 }
             }
-            catch (Exception) when (!System.Diagnostics.Debugger.IsAttached)
+            catch (Exception)
             {
                 message = body;
             }

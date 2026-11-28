@@ -214,7 +214,7 @@ public sealed partial class XlFsStore
         foreach (var key in visible.Select(row => row.Key).Distinct(StringComparer.Ordinal))
         {
             var currentRecord = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
-            if (currentRecord is not null)
+            if (currentRecord is not null && !string.IsNullOrWhiteSpace(currentRecord.VersionId))
             {
                 current[key] = currentRecord.VersionId;
             }
@@ -441,8 +441,12 @@ public sealed partial class XlFsStore
             return new DeleteObjectResult(bucketName, key, versionId, record.IsDeleteMarker);
         }
 
-        if (string.Equals(await GetBucketVersioningStatusAsync(bucketName, cancellationToken), BucketVersioningStatuses.Enabled, StringComparison.Ordinal))
+        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
+        if (string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal))
         {
+            var existingBeforeMarker = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
+            var existingBeforeMarkerProtected = existingBeforeMarker is not null
+                && await IsProtectedVersionRecordAsync(existingBeforeMarker, cancellationToken);
             var markerId = Guid.NewGuid().ToString("N");
             var now = DateTimeOffset.UtcNow;
             var marker = new XlObjectRecord(bucketName, key, markerId, markerId, string.Empty, 0, "application/octet-stream", now, true, new Dictionary<string, string>(), new Dictionary<string, string>(), null, null);
@@ -450,18 +454,28 @@ public sealed partial class XlFsStore
                 new LogDbMutation(Keys.Version(bucketName, key, markerId), Serialize(marker), false),
                 new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(marker), false)
             ], cancellationToken);
+            if (existingBeforeMarker is not null && !existingBeforeMarker.IsDeleteMarker && !existingBeforeMarkerProtected)
+            {
+                await DeleteObjectFilesQuietlyAsync(existingBeforeMarker, CancellationToken.None);
+            }
+
             return new DeleteObjectResult(bucketName, key, markerId, true);
         }
 
         var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
+        var existingIsProtectedVersion = existing is not null
+            && await IsProtectedVersionRecordAsync(existing, cancellationToken);
+        var isSuspended = string.Equals(versioningStatus, BucketVersioningStatuses.Suspended, StringComparison.Ordinal);
         var deleteMutations = new List<LogDbMutation> { new(Keys.CurrentObject(bucketName, key), null, true) };
-        if (existing is not null)
+        if (existing is not null && !isSuspended && !string.IsNullOrWhiteSpace(existing.VersionId))
         {
             deleteMutations.Add(new LogDbMutation(Keys.Version(bucketName, key, existing.VersionId), null, true));
         }
 
         await Db.PutBatchAsync(deleteMutations, cancellationToken);
-        if (existing is not null)
+        if (existing is not null
+            && !existing.IsDeleteMarker
+            && (!isSuspended || !existingIsProtectedVersion))
         {
             await DeleteObjectFilesQuietlyAsync(existing, CancellationToken.None);
         }
@@ -548,12 +562,16 @@ public sealed partial class XlFsStore
                 "Insufficient online disks for write quorum.",
                 cancellationToken);
 
-        var record = new XlObjectRecord(bucketName, key, objectId, objectId, etag, length, contentType, now, false, metadata, new Dictionary<string, string>(), cacheControl, contentDisposition);
+        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
+        var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
+        var versionId = isVersioned ? objectId : string.Empty;
+
+        var record = new XlObjectRecord(bucketName, key, versionId, objectId, etag, length, contentType, now, false, metadata, new Dictionary<string, string>(), cacheControl, contentDisposition);
         var manifest = new XlObjectManifest(
             FormatVersion,
             bucketName,
             key,
-            objectId,
+            versionId,
             objectId,
             etag,
             length,
@@ -571,11 +589,19 @@ public sealed partial class XlFsStore
             await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken);
 
             var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
-            await Db.PutBatchAsync([
-                new LogDbMutation(Keys.Version(bucketName, key, objectId), Serialize(record), false),
-                new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(record), false)
-            ], cancellationToken);
-            if (existing is not null && !string.Equals(await GetBucketVersioningStatusAsync(bucketName, cancellationToken), BucketVersioningStatuses.Enabled, StringComparison.Ordinal))
+            var existingIsProtectedVersion = existing is not null
+                && await IsProtectedVersionRecordAsync(existing, cancellationToken);
+            var mutations = new List<LogDbMutation>
+            {
+                new(Keys.CurrentObject(bucketName, key), Serialize(record), false)
+            };
+            if (isVersioned)
+            {
+                mutations.Add(new(Keys.Version(bucketName, key, versionId), Serialize(record), false));
+            }
+
+            await Db.PutBatchAsync(mutations, cancellationToken);
+            if (existing is not null && !existing.IsDeleteMarker && !existingIsProtectedVersion)
             {
                 await DeleteObjectFilesQuietlyAsync(existing, CancellationToken.None);
             }
@@ -600,21 +626,28 @@ public sealed partial class XlFsStore
         await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
         using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[XlStreamBufferSize];
-        long length = 0;
-        int read;
-        while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(XlStreamBufferSize);
+        try
         {
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            md5.AppendData(buffer.AsSpan(0, read));
-            sha256.AppendData(buffer.AsSpan(0, read));
-            length += read;
-        }
+            long length = 0;
+            int read;
+            while ((read = await input.ReadAsync(buffer.AsMemory(0, XlStreamBufferSize), cancellationToken)) > 0)
+            {
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                md5.AppendData(buffer.AsSpan(0, read));
+                sha256.AppendData(buffer.AsSpan(0, read));
+                length += read;
+            }
 
-        return (
-            Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant(),
-            Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant(),
-            length);
+            return (
+                Convert.ToHexString(md5.GetHashAndReset()).ToLowerInvariant(),
+                Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant(),
+                length);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     private async Task TryQueueHealAsync(ObjectInfo info, string reason, CancellationToken cancellationToken)
@@ -638,13 +671,19 @@ public sealed partial class XlFsStore
         return await Db.GetJsonAsync<string>(Keys.BucketVersioning(bucketName), cancellationToken) ?? BucketVersioningStatuses.Off;
     }
 
+    private async Task<bool> IsProtectedVersionRecordAsync(XlObjectRecord record, CancellationToken cancellationToken)
+    {
+        return !string.IsNullOrWhiteSpace(record.VersionId)
+            && await Db.GetAsync(Keys.Version(record.BucketName, record.Key, record.VersionId), cancellationToken) is not null;
+    }
+
     private async Task<XlObjectRecord?> FindLatestObjectVersionAsync(
         string bucketName,
         string key,
         string excludedVersionId,
         CancellationToken cancellationToken)
     {
-        var rows = await Db.ScanPrefixAsync(Keys.VersionPrefix(bucketName) + Escape(key) + ":", 100_000, null, cancellationToken);
+        var rows = await Db.ScanAllPrefixAsync(Keys.VersionPrefix(bucketName) + Escape(key) + ":", cancellationToken);
         return rows.Select(row => Deserialize<XlObjectRecord>(row.Value))
             .Where(record => !string.Equals(record.VersionId, excludedVersionId, StringComparison.Ordinal))
             .OrderByDescending(record => record.LastModified)

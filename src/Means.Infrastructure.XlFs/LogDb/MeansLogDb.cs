@@ -159,6 +159,31 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         }
     }
 
+    public async Task<IReadOnlyList<KeyValuePair<string, byte[]>>> ScanAllPrefixAsync(string prefix, CancellationToken cancellationToken)
+    {
+        const int pageSize = 10_000;
+        var all = new List<KeyValuePair<string, byte[]>>();
+        string? afterKey = null;
+        while (true)
+        {
+            var page = await ScanPrefixAsync(prefix, pageSize, afterKey, cancellationToken);
+            if (page.Count == 0)
+            {
+                break;
+            }
+
+            all.AddRange(page);
+            if (page.Count < pageSize)
+            {
+                break;
+            }
+
+            afterKey = page[^1].Key;
+        }
+
+        return all;
+    }
+
     public Task<IReadOnlyList<KeyValuePair<string, byte[]>>> ScanPrefixAsync(string prefix, int limit, string? afterKey, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -264,14 +289,94 @@ public sealed partial class MeansLogDb : IAsyncDisposable
                 _indexLock.ExitWriteLock();
             }
 
-            _wal?.Dispose();
-            File.WriteAllBytes(_walPath, []);
-            _wal = new FileStream(_walPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var mutations = new List<LogDbMutation>(_items.Count);
+            _indexLock.EnterReadLock();
+            try
+            {
+                foreach (var key in _orderedKeys)
+                {
+                    if (_items.TryGetValue(key, out var val))
+                    {
+                        mutations.Add(new LogDbMutation(key, val, false));
+                    }
+                }
+            }
+            finally
+            {
+                _indexLock.ExitReadLock();
+            }
+
+            await RewriteWalLockedAsync(mutations, cancellationToken);
         }
         finally
         {
             _writeLock.Release();
         }
+    }
+
+    public async Task CompactAsync(CancellationToken cancellationToken)
+    {
+        await _writeLock.WaitAsync(cancellationToken);
+        try
+        {
+            var mutations = new List<LogDbMutation>();
+            _indexLock.EnterReadLock();
+            try
+            {
+                foreach (var key in _orderedKeys)
+                {
+                    if (_items.TryGetValue(key, out var val))
+                    {
+                        mutations.Add(new LogDbMutation(key, val, false));
+                    }
+                }
+            }
+            finally
+            {
+                _indexLock.ExitReadLock();
+            }
+
+            await RewriteWalLockedAsync(mutations, cancellationToken);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task RewriteWalLockedAsync(IReadOnlyList<LogDbMutation> mutations, CancellationToken cancellationToken)
+    {
+        var tempWalPath = _walPath + ".tmp";
+        await using (var tempWal = new FileStream(tempWalPath, FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan))
+        {
+            const int batchSize = 512;
+            for (var i = 0; i < mutations.Count; i += batchSize)
+            {
+                var count = Math.Min(batchSize, mutations.Count - i);
+                var slice = new LogDbMutation[count];
+                for (var j = 0; j < count; j++)
+                {
+                    slice[j] = mutations[i + j];
+                }
+
+                var payload = EncodeMutations(slice);
+                var header = new byte[12];
+                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), BinaryMagic);
+                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4, 4), payload.Length);
+                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), Crc32(payload));
+                await tempWal.WriteAsync(header, cancellationToken);
+                await tempWal.WriteAsync(payload, cancellationToken);
+            }
+
+            await tempWal.FlushAsync(cancellationToken);
+            tempWal.Flush(flushToDisk: true);
+        }
+
+        _wal?.Dispose();
+        _wal = null;
+        File.Move(tempWalPath, _walPath, overwrite: true);
+        _wal = new FileStream(_walPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        _wal.Seek(0, SeekOrigin.End);
     }
 
     private async Task ReplayAsync(CancellationToken cancellationToken)
@@ -287,7 +392,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             var header = new byte[12];
-            var read = await input.ReadAsync(header, cancellationToken);
+            var read = await ReadExactOrPartialAsync(input, header, cancellationToken);
             if (read == 0)
             {
                 break;
@@ -312,7 +417,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
             }
 
             var payload = new byte[length];
-            read = await input.ReadAsync(payload, cancellationToken);
+            read = await ReadExactOrPartialAsync(input, payload, cancellationToken);
             if (read != length || Crc32(payload) != expectedCrc)
             {
                 break;
@@ -367,16 +472,48 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         }
     }
 
+    private static async Task<int> ReadExactOrPartialAsync(Stream stream, byte[] buffer, CancellationToken cancellationToken)
+    {
+        var totalRead = 0;
+        while (totalRead < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(totalRead, buffer.Length - totalRead), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            totalRead += read;
+        }
+
+        return totalRead;
+    }
+
+    private static readonly uint[] Crc32Table = BuildCrc32Table();
+
+    private static uint[] BuildCrc32Table()
+    {
+        var table = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            var c = i;
+            for (var j = 0; j < 8; j++)
+            {
+                c = (c & 1) == 1 ? (c >> 1) ^ 0xedb88320u : c >> 1;
+            }
+
+            table[i] = c;
+        }
+
+        return table;
+    }
+
     private static uint Crc32(ReadOnlySpan<byte> bytes)
     {
         var crc = 0xffffffffu;
         foreach (var b in bytes)
         {
-            crc ^= b;
-            for (var i = 0; i < 8; i++)
-            {
-                crc = (crc & 1) == 1 ? (crc >> 1) ^ 0xedb88320u : crc >> 1;
-            }
+            crc = (crc >> 8) ^ Crc32Table[(crc ^ b) & 0xff];
         }
 
         return ~crc;

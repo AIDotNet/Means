@@ -206,7 +206,10 @@ public sealed partial class XlFsStore : IObjectStore,
         var record = string.IsNullOrWhiteSpace(versionId)
             ? await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken)
             : await Db.GetJsonAsync<XlObjectRecord>(Keys.Version(bucketName, key, versionId), cancellationToken);
-        return record ?? throw new MeansException(MeansErrorCodes.NoSuchKey, "Object does not exist.", 404);
+        return record ?? throw new MeansException(
+            string.IsNullOrWhiteSpace(versionId) ? MeansErrorCodes.NoSuchKey : MeansErrorCodes.NoSuchVersion,
+            "Object does not exist.",
+            404);
     }
 
     private async Task<XlObjectManifest> ReadManifestAsync(ObjectInfo info, CancellationToken cancellationToken)
@@ -448,7 +451,8 @@ public sealed partial class XlFsStore : IObjectStore,
             record.LastModified,
             record.Metadata,
             record.CacheControl,
-            record.ContentDisposition);
+            record.ContentDisposition,
+            string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId);
     }
 
     private ErasureCodingProfile DefaultEcProfile()

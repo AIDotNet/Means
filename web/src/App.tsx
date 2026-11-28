@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useState, type ComponentType } from "react"
+import { Component, Suspense, lazy, useEffect, useState, type ComponentType, type ReactNode } from "react"
 import { toast } from "sonner"
 
 import { AppShell } from "@/components/layout/AppShell"
@@ -114,21 +114,56 @@ export function App() {
 
   return (
     <TooltipProvider>
-      {session ? (
-        <AppShell route={route} userName={session.userName} onNavigate={navigate} onLogout={logout}>
-          <Suspense fallback={<RouteLoading />}>{content()}</Suspense>
-        </AppShell>
-      ) : (
-        <Suspense fallback={<FullscreenLoading />}>
-          <LoginPage onLogin={login} />
-        </Suspense>
-      )}
+      <AppErrorBoundary>
+        {session ? (
+          <AppShell route={route} userName={session.userName} onNavigate={navigate} onLogout={logout}>
+            <Suspense fallback={<RouteLoading />}>{content()}</Suspense>
+          </AppShell>
+        ) : (
+          <Suspense fallback={<FullscreenLoading />}>
+            <LoginPage onLogin={login} />
+          </Suspense>
+        )}
+      </AppErrorBoundary>
       <Toaster richColors />
     </TooltipProvider>
   )
 }
 
 export default App
+
+class AppErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: "" }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || "Unexpected application error." }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="grid min-h-svh place-items-center bg-background p-6 text-center">
+          <div className="max-w-md space-y-3 rounded-xl border border-border bg-card p-6 shadow-sm">
+            <h2 className="text-base font-semibold">Something went wrong</h2>
+            <p className="text-sm text-muted-foreground">{this.state.message}</p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
+            >
+              Reload
+            </button>
+          </div>
+        </div>
+      )
+    }
+
+    return this.props.children
+  }
+}
 
 function RouteLoading() {
   const { t } = useTranslation()

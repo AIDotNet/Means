@@ -726,6 +726,118 @@ public sealed class S3EndpointTests
     }
 
     [Fact]
+    public async Task VersioningOffAndSuspendedDoNotCreateVersionsOrReturnVersionHeaders()
+    {
+        await using var factory = new MeansWebApplicationFactory();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://api.means.local")
+        });
+
+        var credentials = new SigV4SigningCredentials("meansadmin", "meansadminsecret");
+        await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned"), credentials);
+
+        var put1 = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/doc.txt")
+        {
+            Content = new StringContent("first", Encoding.UTF8, "text/plain")
+        }, credentials);
+        Assert.Equal(HttpStatusCode.OK, put1.StatusCode);
+        Assert.False(put1.Headers.Contains("x-amz-version-id"));
+
+        var put2 = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/doc.txt")
+        {
+            Content = new StringContent("second", Encoding.UTF8, "text/plain")
+        }, credentials);
+        Assert.Equal(HttpStatusCode.OK, put2.StatusCode);
+        Assert.False(put2.Headers.Contains("x-amz-version-id"));
+
+        var copy = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/copy.txt");
+        copy.Headers.TryAddWithoutValidation("x-amz-copy-source", "/unversioned/doc.txt");
+        var copyResponse = await SendSignedAsync(client, copy, credentials);
+        Assert.Equal(HttpStatusCode.OK, copyResponse.StatusCode);
+        Assert.False(copyResponse.Headers.Contains("x-amz-version-id"));
+
+        var uploadId = await InitiateMultipartAsync(client, credentials, "unversioned", "multi.bin");
+        var partEtag = await UploadPartAsync(client, credentials, "unversioned", "multi.bin", uploadId, 1, Encoding.UTF8.GetBytes("part"));
+        var completeResponse = await CompleteMultipartAsync(client, credentials, "unversioned", "multi.bin", uploadId, (1, partEtag));
+        Assert.Equal(HttpStatusCode.OK, completeResponse.StatusCode);
+        Assert.False(completeResponse.Headers.Contains("x-amz-version-id"));
+
+        var getResponse = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Get, "https://api.means.local/unversioned/doc.txt"), credentials);
+        Assert.Equal(HttpStatusCode.OK, getResponse.StatusCode);
+        Assert.Equal("second", await getResponse.Content.ReadAsStringAsync());
+        Assert.False(getResponse.Headers.Contains("x-amz-version-id"));
+
+        var headResponse = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Head, "https://api.means.local/unversioned/doc.txt"), credentials);
+        Assert.Equal(HttpStatusCode.OK, headResponse.StatusCode);
+        Assert.False(headResponse.Headers.Contains("x-amz-version-id"));
+
+        var putTags = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/doc.txt?tagging")
+        {
+            Content = new StringContent("<Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag></TagSet></Tagging>", Encoding.UTF8, "application/xml")
+        };
+        Assert.Equal(HttpStatusCode.OK, (await SendSignedAsync(client, putTags, credentials)).StatusCode);
+
+        var listVersionsOff = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Get, "https://api.means.local/unversioned?versions"), credentials);
+        Assert.Equal(HttpStatusCode.OK, listVersionsOff.StatusCode);
+        var listVersionsOffXml = await listVersionsOff.Content.ReadAsStringAsync();
+        Assert.DoesNotContain("<Version>", listVersionsOffXml);
+        Assert.DoesNotContain("<DeleteMarker>", listVersionsOffXml);
+
+        // Enable versioning: Put, Copy, Multipart, and Get should now return x-amz-version-id.
+        var enableVersioning = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned?versioning")
+        {
+            Content = new StringContent("<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>", Encoding.UTF8, "application/xml")
+        };
+        Assert.Equal(HttpStatusCode.OK, (await SendSignedAsync(client, enableVersioning, credentials)).StatusCode);
+
+        var enabledPut = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/doc.txt")
+        {
+            Content = new StringContent("versioned-body", Encoding.UTF8, "text/plain")
+        }, credentials);
+        Assert.Equal(HttpStatusCode.OK, enabledPut.StatusCode);
+        var savedVersionId = enabledPut.Headers.GetValues("x-amz-version-id").Single();
+
+        var enabledCopy = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/copy-versioned.txt");
+        enabledCopy.Headers.TryAddWithoutValidation("x-amz-copy-source", "/unversioned/doc.txt");
+        var enabledCopyResponse = await SendSignedAsync(client, enabledCopy, credentials);
+        Assert.Equal(HttpStatusCode.OK, enabledCopyResponse.StatusCode);
+        Assert.True(enabledCopyResponse.Headers.Contains("x-amz-version-id"));
+
+        var versionedUploadId = await InitiateMultipartAsync(client, credentials, "unversioned", "multi-versioned.bin");
+        var versionedPartEtag = await UploadPartAsync(client, credentials, "unversioned", "multi-versioned.bin", versionedUploadId, 1, Encoding.UTF8.GetBytes("part"));
+        var versionedComplete = await CompleteMultipartAsync(client, credentials, "unversioned", "multi-versioned.bin", versionedUploadId, (1, versionedPartEtag));
+        Assert.Equal(HttpStatusCode.OK, versionedComplete.StatusCode);
+        Assert.True(versionedComplete.Headers.Contains("x-amz-version-id"));
+
+        var enabledGet = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Get, "https://api.means.local/unversioned/doc.txt"), credentials);
+        Assert.Equal(savedVersionId, enabledGet.Headers.GetValues("x-amz-version-id").Single());
+
+        // Suspend versioning: new writes do not create versions, while previous protected versions stay readable.
+        var suspendVersioning = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned?versioning")
+        {
+            Content = new StringContent("<VersioningConfiguration><Status>Suspended</Status></VersioningConfiguration>", Encoding.UTF8, "application/xml")
+        };
+        Assert.Equal(HttpStatusCode.OK, (await SendSignedAsync(client, suspendVersioning, credentials)).StatusCode);
+
+        var suspendedPut = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/unversioned/doc.txt")
+        {
+            Content = new StringContent("suspended-body", Encoding.UTF8, "text/plain")
+        }, credentials);
+        Assert.Equal(HttpStatusCode.OK, suspendedPut.StatusCode);
+        Assert.False(suspendedPut.Headers.Contains("x-amz-version-id"));
+
+        var listVersionsSuspended = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Get, "https://api.means.local/unversioned?versions&prefix=doc.txt"), credentials);
+        var listVersionsSuspendedXml = await listVersionsSuspended.Content.ReadAsStringAsync();
+        Assert.Contains("<VersionId>" + savedVersionId + "</VersionId><IsLatest>false</IsLatest>", listVersionsSuspendedXml);
+        Assert.Equal(1, listVersionsSuspendedXml.Split("<Version>", StringSplitOptions.None).Length - 1);
+
+        var oldProtectedRead = await SendSignedAsync(client, new HttpRequestMessage(HttpMethod.Get, $"https://api.means.local/unversioned/doc.txt?versionId={savedVersionId}"), credentials);
+        Assert.Equal(HttpStatusCode.OK, oldProtectedRead.StatusCode);
+        Assert.Equal("versioned-body", await oldProtectedRead.Content.ReadAsStringAsync());
+    }
+
+    [Fact]
     public async Task CopyObjectMetadataDirectiveAndUploadPartCopyWork()
     {
         await using var factory = new MeansWebApplicationFactory();
@@ -1339,7 +1451,7 @@ public sealed class S3EndpointTests
         SigV4RequestSigner.Sign(
             request,
             credentials,
-            now: new DateTimeOffset(2026, 5, 8, 0, 0, 0, TimeSpan.Zero),
+            now: DateTimeOffset.UtcNow,
             payloadHash: payloadHash);
         return await client.SendAsync(request);
     }

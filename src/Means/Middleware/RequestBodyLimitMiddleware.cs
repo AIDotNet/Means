@@ -1,3 +1,4 @@
+using Means.Configuration;
 using Means.Core;
 using Means.Endpoints.S3;
 using Means.Protocol.S3;
@@ -14,6 +15,20 @@ public static class RequestBodyLimitMiddleware
         return app.Use(async (context, next) =>
         {
             var addressing = context.RequestServices.GetRequiredService<IOptions<S3AddressingOptions>>().Value;
+            if (HttpMethods.IsPut(context.Request.Method)
+                && context.Request.Path.StartsWithSegments("/api/internal/cluster"))
+            {
+                var clusterFeature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+                if (clusterFeature is { IsReadOnly: false })
+                {
+                    var clusterOptions = context.RequestServices.GetRequiredService<IOptions<ClusterOptions>>().Value;
+                    clusterFeature.MaxRequestBodySize = clusterOptions.MaxShardTransferBytes;
+                }
+
+                await next();
+                return;
+            }
+
             if (!IsS3UploadRequest(context, addressing))
             {
                 await next();

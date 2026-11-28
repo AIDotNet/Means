@@ -18,10 +18,9 @@ internal static class S3PolicyEndpoint
         string requestId,
         CancellationToken cancellationToken)
     {
-        await authorizer.RequireAuthenticatedAsync(context, cancellationToken);
-
         if (HttpMethods.IsGet(context.Request.Method))
         {
+            await authorizer.AuthorizeAsync(context, "s3:GetBucketPolicy", bucketName, key: null, requireAuthenticated: true, cancellationToken);
             var policy = await policies.GetPolicyAsync(bucketName, cancellationToken);
             if (policy is null)
             {
@@ -36,6 +35,7 @@ internal static class S3PolicyEndpoint
 
         if (HttpMethods.IsPut(context.Request.Method))
         {
+            await authorizer.AuthorizeAsync(context, "s3:PutBucketPolicy", bucketName, key: null, requireAuthenticated: true, cancellationToken);
             using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
             var json = await reader.ReadToEndAsync(cancellationToken);
             using var _ = JsonDocument.Parse(json);
@@ -46,6 +46,7 @@ internal static class S3PolicyEndpoint
 
         if (HttpMethods.IsDelete(context.Request.Method))
         {
+            await authorizer.AuthorizeAsync(context, "s3:DeleteBucketPolicy", bucketName, key: null, requireAuthenticated: true, cancellationToken);
             await policies.DeletePolicyAsync(bucketName, cancellationToken);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             return;

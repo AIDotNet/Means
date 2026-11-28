@@ -146,10 +146,13 @@ public sealed partial class XlFsStore
         var etag = Convert.ToHexString(multipartMd5.GetHashAndReset()).ToLowerInvariant() + "-" + ordered.Count;
         var now = DateTimeOffset.UtcNow;
         var erasure = ResolveMultipartErasureInfo(ordered);
+        var versioningStatus = await GetBucketVersioningStatusAsync(upload.BucketName, cancellationToken);
+        var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
+        var versionId = isVersioned ? objectId : string.Empty;
         var record = new XlObjectRecord(
             upload.BucketName,
             upload.Key,
-            objectId,
+            versionId,
             objectId,
             etag,
             totalLength,
@@ -164,7 +167,7 @@ public sealed partial class XlFsStore
             FormatVersion,
             upload.BucketName,
             upload.Key,
-            objectId,
+            versionId,
             objectId,
             etag,
             totalLength,
@@ -186,17 +189,23 @@ public sealed partial class XlFsStore
         await WriteManifestCopiesAsync(upload.BucketName, objectId, manifest, manifestShards, cancellationToken);
 
         var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(upload.BucketName, upload.Key), cancellationToken);
+        var existingIsProtectedVersion = existing is not null
+            && await IsProtectedVersionRecordAsync(existing, cancellationToken);
         var mutations = new List<LogDbMutation>
         {
-            new(Keys.Version(upload.BucketName, upload.Key, objectId), Serialize(record), false),
             new(Keys.CurrentObject(upload.BucketName, upload.Key), Serialize(record), false),
             new(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId), null, true)
         };
+        if (isVersioned)
+        {
+            mutations.Add(new(Keys.Version(upload.BucketName, upload.Key, versionId), Serialize(record), false));
+        }
+
         mutations.AddRange(storedParts.Values.Select(part =>
             new LogDbMutation(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber), null, true)));
         await Db.PutBatchAsync(mutations, cancellationToken);
 
-        if (existing is not null && !string.Equals(await GetBucketVersioningStatusAsync(upload.BucketName, cancellationToken), BucketVersioningStatuses.Enabled, StringComparison.Ordinal))
+        if (existing is not null && !existing.IsDeleteMarker && !existingIsProtectedVersion)
         {
             await DeleteObjectFilesQuietlyAsync(existing, CancellationToken.None);
         }

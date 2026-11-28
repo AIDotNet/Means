@@ -1007,7 +1007,9 @@ public sealed partial class XlFsStore
                     {
                         var manifestPath = Path.Combine(disk.RootPath, ObjectManifestRelativePath(bucketName, objectId));
                         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-                        await File.WriteAllBytesAsync(manifestPath, jsonBytes, token);
+                        var tempManifestPath = manifestPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                        await File.WriteAllBytesAsync(tempManifestPath, jsonBytes, token);
+                        File.Move(tempManifestPath, manifestPath, overwrite: true);
                         writtenCopies.Add(shard);
                         return;
                     }
