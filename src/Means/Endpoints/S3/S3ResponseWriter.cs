@@ -74,12 +74,14 @@ internal static class S3ResponseWriter
         string? versionId,
         BucketSettings bucketSettings,
         bool headOnly,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IObjectLockStore? objectLockStore = null)
     {
         if (headOnly)
         {
             var headInfo = await store.HeadObjectAsync(bucketName, key, versionId, cancellationToken);
             WriteObjectHeaders(context, headInfo, bucketSettings);
+            await WriteObjectLockHeadersAsync(context, objectLockStore, bucketName, key, headInfo.VersionId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(headInfo.VersionId))
             {
                 context.Response.Headers["x-amz-version-id"] = headInfo.VersionId;
@@ -112,6 +114,7 @@ internal static class S3ResponseWriter
         await using var data = await store.GetObjectAsync(bucketName, key, versionId, cancellationToken);
         var info = data.Info;
         WriteObjectHeaders(context, info, bucketSettings);
+        await WriteObjectLockHeadersAsync(context, objectLockStore, bucketName, key, info.VersionId, cancellationToken);
         if (!string.IsNullOrWhiteSpace(info.VersionId))
         {
             context.Response.Headers["x-amz-version-id"] = info.VersionId;
@@ -297,6 +300,43 @@ internal static class S3ResponseWriter
         foreach (var item in metadata)
         {
             context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
+        }
+
+        var storageClass = string.IsNullOrWhiteSpace(info.StorageClass) ? StorageClasses.Standard : info.StorageClass;
+        context.Response.Headers["x-amz-storage-class"] = storageClass;
+    }
+
+    private static async Task WriteObjectLockHeadersAsync(
+        HttpContext context,
+        IObjectLockStore? objectLockStore,
+        string bucketName,
+        string key,
+        string? versionId,
+        CancellationToken cancellationToken)
+    {
+        if (objectLockStore is null || string.IsNullOrWhiteSpace(versionId))
+        {
+            return;
+        }
+
+        var lockConfig = await objectLockStore.GetObjectLockConfigurationAsync(bucketName, cancellationToken);
+        if (lockConfig is null)
+        {
+            return;
+        }
+
+        var retention = await objectLockStore.GetObjectRetentionAsync(bucketName, key, versionId, cancellationToken);
+        if (retention is not null)
+        {
+            context.Response.Headers["x-amz-object-lock-mode"] = retention.Mode;
+            context.Response.Headers["x-amz-object-lock-retain-until-date"] =
+                retention.RetainUntilDate.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+        }
+
+        var legalHold = await objectLockStore.GetObjectLegalHoldAsync(bucketName, key, versionId, cancellationToken);
+        if (legalHold is not null)
+        {
+            context.Response.Headers["x-amz-object-lock-legal-hold"] = legalHold.Status;
         }
     }
 

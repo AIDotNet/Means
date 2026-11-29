@@ -14,4 +14,8 @@ public sealed record CopyObjectRequest(
     string MetadataDirective,
     string? ContentType,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null,
+    string? TenantId = null);

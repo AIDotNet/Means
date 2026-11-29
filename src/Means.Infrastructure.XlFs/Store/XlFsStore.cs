@@ -7,6 +7,8 @@ using Microsoft.Extensions.Options;
 namespace Means.Infrastructure.XlFs;
 
 public sealed partial class XlFsStore : IObjectStore,
+    IObjectLockStore,
+    IQuotaStore,
     IAccessKeyStore,
     IBucketPolicyRepository,
     IConsoleStore,
@@ -22,6 +24,7 @@ public sealed partial class XlFsStore : IObjectStore,
     private readonly XlFsOptions _options;
     private readonly IObjectPlacementPlanner _placementPlanner;
     private readonly IClusterShardTransport _shardTransport;
+    private readonly IStorageClassPolicy _storageClassPolicy;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private bool _initialized;
     private MeansLogDb? _db;
@@ -29,19 +32,21 @@ public sealed partial class XlFsStore : IObjectStore,
     private long _auditId;
 
     public XlFsStore(IOptions<XlFsOptions> options)
-        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance)
+        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, DefaultStorageClassPolicy.Instance)
     {
     }
 
     public XlFsStore(
         IOptions<XlFsOptions> options,
         IObjectPlacementPlanner placementPlanner,
-        IClusterShardTransport shardTransport)
+        IClusterShardTransport shardTransport,
+        IStorageClassPolicy? storageClassPolicy = null)
     {
         _options = options.Value;
         _options.ObjectsPath = ResolvePath(_options.ObjectsPath);
         _placementPlanner = placementPlanner;
         _shardTransport = shardTransport;
+        _storageClassPolicy = storageClassPolicy ?? DefaultStorageClassPolicy.Instance;
     }
 
     public async ValueTask DisposeAsync()
@@ -474,7 +479,13 @@ public sealed partial class XlFsStore : IObjectStore,
             record.Metadata,
             record.CacheControl,
             record.ContentDisposition,
-            string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId);
+            string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId,
+            NormalizeStorageClass(record.StorageClass));
+    }
+
+    private static string NormalizeStorageClass(string? storageClass)
+    {
+        return string.IsNullOrWhiteSpace(storageClass) ? StorageClasses.Standard : storageClass;
     }
 
     private ErasureCodingProfile DefaultEcProfile()

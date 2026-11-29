@@ -10,6 +10,8 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(request.BucketName, cancellationToken);
+        var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
+        await ValidateExplicitObjectLockAsync(request.BucketName, request.Retention, request.LegalHold, cancellationToken);
 
         var upload = new XlMultipartUploadRecord(
             request.BucketName,
@@ -19,7 +21,10 @@ public sealed partial class XlFsStore
             DateTimeOffset.UtcNow,
             NormalizeMetadata(request.Metadata),
             request.CacheControl,
-            request.ContentDisposition);
+            request.ContentDisposition,
+            storageClass,
+            request.Retention,
+            request.LegalHold);
 
         await Db.PutJsonAsync(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId), upload, cancellationToken);
         return ToMultipartUploadInfo(upload);
@@ -148,6 +153,17 @@ public sealed partial class XlFsStore
         var erasure = ResolveMultipartErasureInfo(ordered);
         var versioningStatus = await GetBucketVersioningStatusAsync(upload.BucketName, cancellationToken);
         var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
+        var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(upload.BucketName, upload.Key), cancellationToken);
+        await EnforceWriteQuotaAsync(upload.BucketName, totalLength, existing, isVersioned, request.TenantId, cancellationToken);
+
+        var storageClass = NormalizeStorageClass(upload.StorageClass);
+        var (resolvedRetention, resolvedLegalHold) = await ResolveInitialObjectLockAsync(
+            upload.BucketName,
+            upload.Retention,
+            upload.LegalHold,
+            now,
+            cancellationToken);
+
         var versionId = isVersioned ? objectId : string.Empty;
         var record = new XlObjectRecord(
             upload.BucketName,
@@ -162,7 +178,8 @@ public sealed partial class XlFsStore
             upload.Metadata,
             new Dictionary<string, string>(),
             upload.CacheControl,
-            upload.ContentDisposition);
+            upload.ContentDisposition,
+            storageClass);
         var manifest = new XlObjectManifest(
             FormatVersion,
             upload.BucketName,
@@ -179,7 +196,8 @@ public sealed partial class XlFsStore
             upload.Metadata,
             new Dictionary<string, string>(),
             upload.CacheControl,
-            upload.ContentDisposition);
+            upload.ContentDisposition,
+            storageClass);
 
         var manifestShards = manifestParts
             .SelectMany(part => part.Shards)
@@ -188,7 +206,6 @@ public sealed partial class XlFsStore
             .ToArray();
         await WriteManifestCopiesAsync(upload.BucketName, objectId, manifest, manifestShards, cancellationToken);
 
-        var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(upload.BucketName, upload.Key), cancellationToken);
         var existingIsProtectedVersion = existing is not null
             && await IsProtectedVersionRecordAsync(existing, cancellationToken);
         var mutations = new List<LogDbMutation>
@@ -199,6 +216,15 @@ public sealed partial class XlFsStore
         if (isVersioned)
         {
             mutations.Add(new(Keys.Version(upload.BucketName, upload.Key, versionId), Serialize(record), false));
+            if (resolvedRetention is not null)
+            {
+                mutations.Add(new(Keys.ObjectRetention(upload.BucketName, upload.Key, versionId), Serialize(resolvedRetention), false));
+            }
+
+            if (resolvedLegalHold is not null)
+            {
+                mutations.Add(new(Keys.ObjectLegalHold(upload.BucketName, upload.Key, versionId), Serialize(resolvedLegalHold), false));
+            }
         }
 
         mutations.AddRange(storedParts.Values.Select(part =>
@@ -275,7 +301,8 @@ public sealed partial class XlFsStore
             isTruncated && visible.Length > 0 ? visible[^1].PartNumber : 0,
             effectiveMaxParts,
             isTruncated,
-            visible);
+            visible,
+            NormalizeStorageClass(upload.StorageClass));
     }
 
     public async Task<ListMultipartUploadsResult> ListMultipartUploadsAsync(
@@ -340,7 +367,7 @@ public sealed partial class XlFsStore
                     break;
                 }
 
-                uploads.Add(new MultipartUploadSummary(upload.Key, upload.UploadId, upload.InitiatedAt));
+                uploads.Add(new MultipartUploadSummary(upload.Key, upload.UploadId, upload.InitiatedAt, NormalizeStorageClass(upload.StorageClass)));
                 lastReturnedKey = upload.Key;
                 lastReturnedUploadId = upload.UploadId;
                 returned++;
@@ -498,7 +525,8 @@ public sealed partial class XlFsStore
             record.InitiatedAt,
             record.Metadata,
             record.CacheControl,
-            record.ContentDisposition);
+            record.ContentDisposition,
+            NormalizeStorageClass(record.StorageClass));
     }
 
     private static MultipartPartInfo ToMultipartPartInfo(XlMultipartPartRecord record)

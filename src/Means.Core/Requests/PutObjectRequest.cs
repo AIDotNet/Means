@@ -12,4 +12,8 @@ public sealed record PutObjectRequest(
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
     string? ContentDisposition,
-    string? IdempotencyKey = null);
+    string? IdempotencyKey = null,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null,
+    string? TenantId = null);

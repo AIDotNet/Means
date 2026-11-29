@@ -45,7 +45,12 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.BucketNotEmpty, "Bucket is not empty.", 409);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Bucket(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([
+            new LogDbMutation(Keys.Bucket(bucketName), null, true),
+            new LogDbMutation(Keys.BucketObjectLock(bucketName), null, true),
+            new LogDbMutation(Keys.BucketQuota(bucketName), null, true),
+            new LogDbMutation(Keys.BucketTenant(bucketName), null, true)
+        ], cancellationToken);
     }
 
     public async Task<ListObjectsResult> ListObjectsAsync(
@@ -109,7 +114,13 @@ public sealed partial class XlFsStore
                     }
                 }
 
-                objects.Add(new ListedObject(record.Key, record.ETag, record.ContentLength, record.LastModified, record.ContentType));
+                objects.Add(new ListedObject(
+                    record.Key,
+                    record.ETag,
+                    record.ContentLength,
+                    record.LastModified,
+                    record.ContentType,
+                    NormalizeStorageClass(record.StorageClass)));
                 lastMarker = record.Key;
                 afterKey = row.Key;
             }
@@ -239,7 +250,8 @@ public sealed partial class XlFsStore
                 row.IsDeleteMarker,
                 row.ETag,
                 row.ContentLength,
-                row.LastModified)).ToArray(),
+                row.LastModified,
+                NormalizeStorageClass(row.StorageClass))).ToArray(),
             commonPrefixes.ToArray());
     }
 
@@ -294,6 +306,8 @@ public sealed partial class XlFsStore
     public async Task<ObjectInfo> PutObjectAsync(PutObjectRequest request, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(request.BucketName, cancellationToken);
+        var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
+        await ValidateExplicitObjectLockAsync(request.BucketName, request.Retention, request.LegalHold, cancellationToken);
         var objectId = Guid.NewGuid().ToString("N");
         var tempPath = TempPath(objectId + ".put.tmp");
         Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
@@ -312,6 +326,10 @@ public sealed partial class XlFsStore
                 NormalizeMetadata(request.Metadata),
                 request.CacheControl,
                 request.ContentDisposition,
+                storageClass,
+                request.Retention,
+                request.LegalHold,
+                request.TenantId,
                 cancellationToken);
         }
         finally
@@ -407,20 +425,37 @@ public sealed partial class XlFsStore
 
     public async Task DeleteObjectAsync(string bucketName, string key, CancellationToken cancellationToken)
     {
-        _ = await DeleteObjectAsync(bucketName, key, null, cancellationToken);
+        _ = await DeleteObjectAsync(bucketName, key, null, bypassGovernanceRetention: false, cancellationToken);
     }
 
-    public async Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, CancellationToken cancellationToken)
+    public Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, CancellationToken cancellationToken)
+    {
+        return DeleteObjectAsync(bucketName, key, versionId, bypassGovernanceRetention: false, cancellationToken);
+    }
+
+    public async Task<DeleteObjectResult> DeleteObjectAsync(
+        string bucketName,
+        string key,
+        string? versionId,
+        bool bypassGovernanceRetention,
+        CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
         if (!string.IsNullOrWhiteSpace(versionId))
         {
             var record = await Db.GetJsonAsync<XlObjectRecord>(Keys.Version(bucketName, key, versionId), cancellationToken)
                 ?? throw new MeansException(MeansErrorCodes.NoSuchVersion, "Object version does not exist.", 404);
+            if (!record.IsDeleteMarker)
+            {
+                await EnsureCanDeleteVersionAsync(bucketName, key, versionId, bypassGovernanceRetention, cancellationToken);
+            }
+
             var current = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
             var mutations = new List<LogDbMutation>
             {
-                new(Keys.Version(bucketName, key, versionId), null, true)
+                new(Keys.Version(bucketName, key, versionId), null, true),
+                new(Keys.ObjectRetention(bucketName, key, versionId), null, true),
+                new(Keys.ObjectLegalHold(bucketName, key, versionId), null, true)
             };
             if (current?.VersionId == versionId)
             {
@@ -483,9 +518,18 @@ public sealed partial class XlFsStore
         return new DeleteObjectResult(bucketName, key, null, false);
     }
 
+    public Task<BatchDeleteResult> DeleteObjectsAsync(
+        string bucketName,
+        IReadOnlyList<BatchDeleteObjectIdentifier> objects,
+        CancellationToken cancellationToken)
+    {
+        return DeleteObjectsAsync(bucketName, objects, bypassGovernanceRetention: false, cancellationToken);
+    }
+
     public async Task<BatchDeleteResult> DeleteObjectsAsync(
         string bucketName,
         IReadOnlyList<BatchDeleteObjectIdentifier> objects,
+        bool bypassGovernanceRetention,
         CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
@@ -495,7 +539,7 @@ public sealed partial class XlFsStore
         {
             try
             {
-                var result = await DeleteObjectAsync(bucketName, identifier.Key, identifier.VersionId, cancellationToken);
+                var result = await DeleteObjectAsync(bucketName, identifier.Key, identifier.VersionId, bypassGovernanceRetention, cancellationToken);
                 deleted.Add(result);
             }
             catch (OperationCanceledException)
@@ -517,6 +561,9 @@ public sealed partial class XlFsStore
 
     public async Task<ObjectInfo> CopyObjectAsync(CopyObjectRequest request, CancellationToken cancellationToken)
     {
+        var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
+        await EnsureBucketAsync(request.DestinationBucket, cancellationToken);
+        await ValidateExplicitObjectLockAsync(request.DestinationBucket, request.Retention, request.LegalHold, cancellationToken);
         await using var source = await GetObjectAsync(request.SourceBucket, request.SourceKey, request.SourceVersionId, cancellationToken);
         var replace = string.Equals(request.MetadataDirective, CopyMetadataDirectives.Replace, StringComparison.OrdinalIgnoreCase);
         return await PutObjectAsync(new PutObjectRequest(
@@ -526,7 +573,12 @@ public sealed partial class XlFsStore
             string.IsNullOrWhiteSpace(request.ContentType) ? source.Info.ContentType : request.ContentType,
             replace ? request.Metadata : source.Info.Metadata,
             replace ? request.CacheControl : request.CacheControl ?? source.Info.CacheControl,
-            replace ? request.ContentDisposition : request.ContentDisposition ?? source.Info.ContentDisposition), cancellationToken);
+            replace ? request.ContentDisposition : request.ContentDisposition ?? source.Info.ContentDisposition,
+            IdempotencyKey: null,
+            StorageClass: storageClass,
+            Retention: request.Retention,
+            LegalHold: request.LegalHold,
+            TenantId: request.TenantId), cancellationToken);
     }
 
     private async Task<ObjectInfo> CommitObjectFromFileAsync(
@@ -541,9 +593,26 @@ public sealed partial class XlFsStore
         IReadOnlyDictionary<string, string> metadata,
         string? cacheControl,
         string? contentDisposition,
+        string storageClass,
+        ObjectRetention? explicitRetention,
+        ObjectLegalHold? explicitLegalHold,
+        string? tenantId,
         CancellationToken cancellationToken)
     {
+        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
+        var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
+        var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
+
+        await EnforceWriteQuotaAsync(bucketName, length, existing, isVersioned, tenantId, cancellationToken);
+
         var now = DateTimeOffset.UtcNow;
+        var (resolvedRetention, resolvedLegalHold) = await ResolveInitialObjectLockAsync(
+            bucketName,
+            explicitRetention,
+            explicitLegalHold,
+            now,
+            cancellationToken);
+
         var erasureWrite = await TryWriteErasureCodedShardsAsync(
             bucketName,
             objectId,
@@ -562,11 +631,23 @@ public sealed partial class XlFsStore
                 "Insufficient online disks for write quorum.",
                 cancellationToken);
 
-        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
-        var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
         var versionId = isVersioned ? objectId : string.Empty;
 
-        var record = new XlObjectRecord(bucketName, key, versionId, objectId, etag, length, contentType, now, false, metadata, new Dictionary<string, string>(), cacheControl, contentDisposition);
+        var record = new XlObjectRecord(
+            bucketName,
+            key,
+            versionId,
+            objectId,
+            etag,
+            length,
+            contentType,
+            now,
+            false,
+            metadata,
+            new Dictionary<string, string>(),
+            cacheControl,
+            contentDisposition,
+            storageClass);
         var manifest = new XlObjectManifest(
             FormatVersion,
             bucketName,
@@ -583,12 +664,12 @@ public sealed partial class XlFsStore
             metadata,
             new Dictionary<string, string>(),
             cacheControl,
-            contentDisposition);
+            contentDisposition,
+            storageClass);
         try
         {
             await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken);
 
-            var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
             var existingIsProtectedVersion = existing is not null
                 && await IsProtectedVersionRecordAsync(existing, cancellationToken);
             var mutations = new List<LogDbMutation>
@@ -598,6 +679,15 @@ public sealed partial class XlFsStore
             if (isVersioned)
             {
                 mutations.Add(new(Keys.Version(bucketName, key, versionId), Serialize(record), false));
+                if (resolvedRetention is not null)
+                {
+                    mutations.Add(new(Keys.ObjectRetention(bucketName, key, versionId), Serialize(resolvedRetention), false));
+                }
+
+                if (resolvedLegalHold is not null)
+                {
+                    mutations.Add(new(Keys.ObjectLegalHold(bucketName, key, versionId), Serialize(resolvedLegalHold), false));
+                }
             }
 
             await Db.PutBatchAsync(mutations, cancellationToken);

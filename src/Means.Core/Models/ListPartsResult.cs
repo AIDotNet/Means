@@ -12,4 +12,5 @@ public sealed record ListPartsResult(
     int NextPartNumberMarker,
     int MaxParts,
     bool IsTruncated,
-    IReadOnlyList<MultipartPartInfo> Parts);
+    IReadOnlyList<MultipartPartInfo> Parts,
+    string? StorageClass = null);

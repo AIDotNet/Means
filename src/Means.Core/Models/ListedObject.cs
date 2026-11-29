@@ -8,4 +8,5 @@ public sealed record ListedObject(
     string ETag,
     long Size,
     DateTimeOffset LastModified,
-    string ContentType);
+    string ContentType,
+    string? StorageClass = null);

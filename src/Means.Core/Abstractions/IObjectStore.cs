@@ -48,7 +48,11 @@ public interface IObjectStore
 
     Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, CancellationToken cancellationToken);
 
+    Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, bool bypassGovernanceRetention, CancellationToken cancellationToken);
+
     Task<BatchDeleteResult> DeleteObjectsAsync(string bucketName, IReadOnlyList<BatchDeleteObjectIdentifier> objects, CancellationToken cancellationToken);
+
+    Task<BatchDeleteResult> DeleteObjectsAsync(string bucketName, IReadOnlyList<BatchDeleteObjectIdentifier> objects, bool bypassGovernanceRetention, CancellationToken cancellationToken);
 
     Task<ObjectInfo> CopyObjectAsync(CopyObjectRequest request, CancellationToken cancellationToken);
 

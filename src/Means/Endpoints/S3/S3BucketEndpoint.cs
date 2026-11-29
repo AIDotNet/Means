@@ -22,7 +22,6 @@ internal static class S3BucketEndpoint
         "inventory",
         "logging",
         "metrics",
-        "object-lock",
         "ownershipControls",
         "publicAccessBlock",
         "replication",
@@ -36,10 +35,18 @@ internal static class S3BucketEndpoint
         string bucketName,
         string region,
         IObjectStore store,
+        IObjectLockStore objectLockStore,
+        IQuotaStore quotaStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
         var method = context.Request.Method;
+        if (context.Request.Query.ContainsKey("object-lock"))
+        {
+            await HandleObjectLockAsync(context, bucketName, objectLockStore, authorizer, cancellationToken);
+            return;
+        }
+
         if (context.Request.Query.ContainsKey("versioning"))
         {
             await HandleVersioningAsync(context, bucketName, store, authorizer, cancellationToken);
@@ -95,9 +102,21 @@ internal static class S3BucketEndpoint
 
         if (HttpMethods.IsPut(method))
         {
-            await authorizer.AuthorizeAsync(context, S3Actions.CreateBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
+            var actor = await authorizer.AuthorizeAsync(context, S3Actions.CreateBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
             S3RequestParser.EnsureSupportedCannedAcl(context);
+            var objectLockEnabled = S3RequestParser.ParseBucketObjectLockEnabled(context);
             await store.CreateBucketAsync(bucketName, cancellationToken);
+            if (objectLockEnabled)
+            {
+                await objectLockStore.EnableBucketObjectLockAsync(bucketName, cancellationToken);
+            }
+
+            var tenantId = S3RequestParser.ResolveRequestTenantId(context, actor);
+            if (!string.IsNullOrWhiteSpace(tenantId))
+            {
+                await quotaStore.SetBucketTenantAsync(bucketName, tenantId, cancellationToken);
+            }
+
             context.Response.StatusCode = StatusCodes.Status200OK;
             context.Response.Headers.Location = "/" + bucketName;
             context.Response.Headers["x-amz-bucket-region"] = region;
@@ -271,6 +290,7 @@ internal static class S3BucketEndpoint
             throw new MeansException(MeansErrorCodes.InvalidRequest, "DeleteObjects requires POST.", 400);
         }
 
+        var bypassGovernance = S3RequestParser.ParseBypassGovernanceRetention(context);
         var (requested, quiet) = await S3RequestParser.ParseDeleteObjectsAsync(context.Request.Body, cancellationToken);
         var authorized = new List<BatchDeleteObjectIdentifier>(requested.Count);
         var rejected = new List<BatchDeleteError>();
@@ -280,6 +300,11 @@ internal static class S3BucketEndpoint
             {
                 S3RequestParser.ValidateObjectKey(identifier.Key);
                 await authorizer.AuthorizeAsync(context, S3Actions.DeleteObject, bucketName, identifier.Key, requireAuthenticated: false, cancellationToken);
+                if (bypassGovernance)
+                {
+                    await authorizer.AuthorizeAsync(context, S3Actions.BypassGovernanceRetention, bucketName, identifier.Key, requireAuthenticated: true, cancellationToken);
+                }
+
                 authorized.Add(identifier);
             }
             catch (MeansException ex)
@@ -288,13 +313,44 @@ internal static class S3BucketEndpoint
             }
         }
 
-        var result = await store.DeleteObjectsAsync(bucketName, authorized, cancellationToken);
+        var result = await store.DeleteObjectsAsync(bucketName, authorized, bypassGovernance, cancellationToken);
         if (rejected.Count > 0)
         {
             result = result with { Errors = [.. result.Errors, .. rejected] };
         }
 
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.DeleteResult(result, quiet), cancellationToken);
+    }
+
+    private static async Task HandleObjectLockAsync(
+        HttpContext context,
+        string bucketName,
+        IObjectLockStore objectLockStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        if (HttpMethods.IsGet(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.GetBucketObjectLockConfiguration, bucketName, null, requireAuthenticated: false, cancellationToken);
+            var configuration = await objectLockStore.GetObjectLockConfigurationAsync(bucketName, cancellationToken)
+                ?? throw new MeansException(
+                    MeansErrorCodes.ObjectLockConfigurationNotFoundError,
+                    "Object Lock configuration does not exist for this bucket.",
+                    404);
+            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ObjectLockConfiguration(configuration), cancellationToken);
+            return;
+        }
+
+        if (HttpMethods.IsPut(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutBucketObjectLockConfiguration, bucketName, null, requireAuthenticated: true, cancellationToken);
+            var configuration = await S3RequestParser.ParseObjectLockConfigurationAsync(context.Request.Body, cancellationToken);
+            await objectLockStore.PutObjectLockConfigurationAsync(bucketName, configuration, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported object-lock operation.", 400);
     }
 
     private static async Task HandleVersioningAsync(

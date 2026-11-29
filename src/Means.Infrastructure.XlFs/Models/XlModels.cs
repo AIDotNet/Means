@@ -28,7 +28,8 @@ public sealed record XlObjectManifest(
     IReadOnlyDictionary<string, string> Metadata,
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? StorageClass = null);
 
 public sealed record XlErasureInfo(
     string Algorithm,
@@ -66,7 +67,8 @@ public sealed record XlObjectRecord(
     IReadOnlyDictionary<string, string> Metadata,
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? StorageClass = null);
 
 public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt);
 
@@ -78,7 +80,10 @@ public sealed record XlMultipartUploadRecord(
     DateTimeOffset InitiatedAt,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null);
 
 public sealed record XlMultipartPartRecord(
     string BucketName,
@@ -150,11 +155,17 @@ public sealed record XlRequestMetricAggregate(
 [JsonSerializable(typeof(BucketCorsConfiguration))]
 [JsonSerializable(typeof(BucketLifecycleConfiguration))]
 [JsonSerializable(typeof(BucketNotificationConfiguration))]
+[JsonSerializable(typeof(BucketQuota))]
 [JsonSerializable(typeof(BucketSettings))]
 [JsonSerializable(typeof(ClusterNodeInfo))]
 [JsonSerializable(typeof(ErasureCodingProfile))]
+[JsonSerializable(typeof(ObjectLegalHold))]
+[JsonSerializable(typeof(ObjectLockConfiguration))]
+[JsonSerializable(typeof(ObjectLockDefaultRetention))]
+[JsonSerializable(typeof(ObjectRetention))]
 [JsonSerializable(typeof(StorageClusterInfo))]
 [JsonSerializable(typeof(SystemSettings))]
+[JsonSerializable(typeof(TenantQuota))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class XlJsonContext : JsonSerializerContext;

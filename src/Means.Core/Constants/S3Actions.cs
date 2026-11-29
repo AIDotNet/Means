@@ -30,6 +30,13 @@ public static class S3Actions
     public const string PutBucketCORS = "s3:PutBucketCORS";
     public const string GetBucketNotification = "s3:GetBucketNotification";
     public const string PutBucketNotification = "s3:PutBucketNotification";
+    public const string GetBucketObjectLockConfiguration = "s3:GetBucketObjectLockConfiguration";
+    public const string PutBucketObjectLockConfiguration = "s3:PutBucketObjectLockConfiguration";
+    public const string GetObjectRetention = "s3:GetObjectRetention";
+    public const string PutObjectRetention = "s3:PutObjectRetention";
+    public const string GetObjectLegalHold = "s3:GetObjectLegalHold";
+    public const string PutObjectLegalHold = "s3:PutObjectLegalHold";
+    public const string BypassGovernanceRetention = "s3:BypassGovernanceRetention";
     public const string AbortMultipartUpload = "s3:AbortMultipartUpload";
     public const string ListMultipartUploadParts = "s3:ListMultipartUploadParts";
 }

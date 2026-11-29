@@ -20,6 +20,7 @@ public static class S3Endpoint
         "lifecycle",
         "location",
         "notification",
+        "object-lock",
         "policy",
         "versioning"
     ];
@@ -27,6 +28,9 @@ public static class S3Endpoint
     public static async Task HandleAsync(
         HttpContext context,
         IObjectStore store,
+        IObjectLockStore objectLockStore,
+        IQuotaStore quotaStore,
+        IStorageClassPolicy storageClassPolicy,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
         IConsoleStore consoleStore,
@@ -65,6 +69,9 @@ public static class S3Endpoint
                 address,
                 string.IsNullOrWhiteSpace(addressing.Region) ? "us-east-1" : addressing.Region.Trim(),
                 store,
+                objectLockStore,
+                quotaStore,
+                storageClassPolicy,
                 consoleStore,
                 authorizer,
                 cancellationToken);

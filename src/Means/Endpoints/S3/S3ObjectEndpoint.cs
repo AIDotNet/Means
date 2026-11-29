@@ -17,9 +17,7 @@ internal static class S3ObjectEndpoint
     private static readonly string[] UnsupportedSubresources =
     [
         "attributes",
-        "legal-hold",
         "restore",
-        "retention",
         "select",
         "torrent"
     ];
@@ -29,11 +27,25 @@ internal static class S3ObjectEndpoint
         string bucketName,
         string key,
         IObjectStore store,
+        IObjectLockStore objectLockStore,
+        IStorageClassPolicy storageClassPolicy,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
         var method = context.Request.Method;
+        if (context.Request.Query.ContainsKey("retention"))
+        {
+            await HandleObjectRetentionAsync(context, bucketName, key, objectLockStore, authorizer, cancellationToken);
+            return;
+        }
+
+        if (context.Request.Query.ContainsKey("legal-hold"))
+        {
+            await HandleObjectLegalHoldAsync(context, bucketName, key, objectLockStore, authorizer, cancellationToken);
+            return;
+        }
+
         if (context.Request.Query.ContainsKey("tagging"))
         {
             await HandleObjectTaggingAsync(context, bucketName, key, store, authorizer, cancellationToken);
@@ -59,7 +71,7 @@ internal static class S3ObjectEndpoint
 
         if (HttpMethods.IsPost(method) && context.Request.Query.ContainsKey("uploads"))
         {
-            await InitiateMultipartUploadAsync(context, bucketName, key, store, authorizer, cancellationToken);
+            await InitiateMultipartUploadAsync(context, bucketName, key, store, storageClassPolicy, authorizer, cancellationToken);
             return;
         }
 
@@ -95,7 +107,7 @@ internal static class S3ObjectEndpoint
 
         if (HttpMethods.IsPut(method) && context.Request.Headers.ContainsKey("x-amz-copy-source"))
         {
-            await CopyObjectAsync(context, bucketName, key, store, authorizer, cancellationToken);
+            await CopyObjectAsync(context, bucketName, key, store, storageClassPolicy, authorizer, cancellationToken);
             return;
         }
 
@@ -103,7 +115,7 @@ internal static class S3ObjectEndpoint
         {
             await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
             await EnforceWritePreconditionsAsync(context, bucketName, key, store, cancellationToken);
-            await PutObjectAsync(context, bucketName, key, store, authorizer, cancellationToken);
+            await PutObjectAsync(context, bucketName, key, store, storageClassPolicy, authorizer, cancellationToken);
             return;
         }
 
@@ -119,14 +131,21 @@ internal static class S3ObjectEndpoint
                 context.Request.Query["versionId"].FirstOrDefault(),
                 bucketSettings,
                 headOnly: HttpMethods.IsHead(method),
-                cancellationToken);
+                cancellationToken,
+                objectLockStore);
             return;
         }
 
         if (HttpMethods.IsDelete(method))
         {
             await authorizer.AuthorizeAsync(context, S3Actions.DeleteObject, bucketName, key, requireAuthenticated: false, cancellationToken);
-            var result = await store.DeleteObjectAsync(bucketName, key, context.Request.Query["versionId"].FirstOrDefault(), cancellationToken);
+            var bypassGovernance = S3RequestParser.ParseBypassGovernanceRetention(context);
+            if (bypassGovernance)
+            {
+                await authorizer.AuthorizeAsync(context, S3Actions.BypassGovernanceRetention, bucketName, key, requireAuthenticated: true, cancellationToken);
+            }
+
+            var result = await store.DeleteObjectAsync(bucketName, key, context.Request.Query["versionId"].FirstOrDefault(), bypassGovernance, cancellationToken);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             if (!string.IsNullOrWhiteSpace(result.VersionId))
             {
@@ -149,11 +168,14 @@ internal static class S3ObjectEndpoint
         string bucketName,
         string key,
         IObjectStore store,
+        IStorageClassPolicy storageClassPolicy,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
+        var actor = await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var storageClass = S3RequestParser.ParseStorageClass(context, storageClassPolicy);
+        var (retention, legalHold) = S3RequestParser.ParseObjectLockHeaders(context);
         var upload = await store.InitiateMultipartUploadAsync(
             new InitiateMultipartUploadRequest(
                 bucketName,
@@ -161,7 +183,11 @@ internal static class S3ObjectEndpoint
                 context.Request.ContentType ?? "application/octet-stream",
                 S3RequestParser.ExtractMetadata(context),
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
-                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition)),
+                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
+                storageClass,
+                retention,
+                legalHold,
+                S3RequestParser.ResolveRequestTenantId(context, actor)),
             cancellationToken);
 
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.InitiateMultipartUploadResult(upload), cancellationToken);
@@ -224,7 +250,7 @@ internal static class S3ObjectEndpoint
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
+        var actor = await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         var uploadId = S3RequestParser.ParseUploadId(context.Request.Query["uploadId"].FirstOrDefault());
         var parts = await S3RequestParser.ParseCompleteMultipartUploadAsync(context.Request.Body, cancellationToken);
         var completed = await store.CompleteMultipartUploadAsync(
@@ -233,7 +259,8 @@ internal static class S3ObjectEndpoint
                 key,
                 uploadId,
                 parts,
-                S3RequestParser.GetHeader(context, "x-means-idempotency-key")),
+                S3RequestParser.GetHeader(context, "x-means-idempotency-key"),
+                S3RequestParser.ResolveRequestTenantId(context, actor)),
             cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(completed.VersionId))
@@ -279,11 +306,14 @@ internal static class S3ObjectEndpoint
         string bucketName,
         string key,
         IObjectStore store,
+        IStorageClassPolicy storageClassPolicy,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
+        var actor = await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var storageClass = S3RequestParser.ParseStorageClass(context, storageClassPolicy);
+        var (retention, legalHold) = S3RequestParser.ParseObjectLockHeaders(context);
         await using var content = S3RequestParser.OpenUploadBody(context);
         var info = await store.PutObjectAsync(
             new PutObjectRequest(
@@ -294,7 +324,11 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.ExtractMetadata(context),
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
                 S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
-                S3RequestParser.GetHeader(context, "x-means-idempotency-key")),
+                S3RequestParser.GetHeader(context, "x-means-idempotency-key"),
+                storageClass,
+                retention,
+                legalHold,
+                S3RequestParser.ResolveRequestTenantId(context, actor)),
             cancellationToken);
 
         context.Items[S3MetricsItems.IngressBytes] = info.ContentLength;
@@ -312,11 +346,14 @@ internal static class S3ObjectEndpoint
         string bucketName,
         string key,
         IObjectStore store,
+        IStorageClassPolicy storageClassPolicy,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
+        var actor = await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var storageClass = S3RequestParser.ParseStorageClass(context, storageClassPolicy);
+        var (retention, legalHold) = S3RequestParser.ParseObjectLockHeaders(context);
         var (sourceBucket, sourceKey, sourceVersionId) = S3RequestParser.ParseCopySource(context.Request.Headers["x-amz-copy-source"].ToString());
         await authorizer.AuthorizeAsync(context, S3Actions.GetObject, sourceBucket, sourceKey, requireAuthenticated: false, cancellationToken);
 
@@ -331,7 +368,11 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.ParseMetadataDirective(context),
                 context.Request.ContentType,
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
-                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition)),
+                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
+                storageClass,
+                retention,
+                legalHold,
+                S3RequestParser.ResolveRequestTenantId(context, actor)),
             cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(copied.VersionId))
@@ -340,6 +381,78 @@ internal static class S3ObjectEndpoint
         }
 
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.CopyObjectResult(copied), cancellationToken);
+    }
+
+    private static async Task HandleObjectRetentionAsync(
+        HttpContext context,
+        string bucketName,
+        string key,
+        IObjectLockStore objectLockStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        var versionId = context.Request.Query["versionId"].FirstOrDefault();
+        if (HttpMethods.IsGet(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.GetObjectRetention, bucketName, key, requireAuthenticated: false, cancellationToken);
+            var retention = await objectLockStore.GetObjectRetentionAsync(bucketName, key, versionId, cancellationToken)
+                ?? throw new MeansException(
+                    MeansErrorCodes.NoSuchObjectLockConfiguration,
+                    "The specified object does not have an Object Lock retention configuration.",
+                    404);
+            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ObjectRetention(retention), cancellationToken);
+            return;
+        }
+
+        if (HttpMethods.IsPut(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutObjectRetention, bucketName, key, requireAuthenticated: true, cancellationToken);
+            var bypassGovernance = S3RequestParser.ParseBypassGovernanceRetention(context);
+            if (bypassGovernance)
+            {
+                await authorizer.AuthorizeAsync(context, S3Actions.BypassGovernanceRetention, bucketName, key, requireAuthenticated: true, cancellationToken);
+            }
+
+            var retention = await S3RequestParser.ParseObjectRetentionAsync(context.Request.Body, cancellationToken);
+            await objectLockStore.PutObjectRetentionAsync(bucketName, key, versionId, retention, bypassGovernance, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported object retention operation.", 400);
+    }
+
+    private static async Task HandleObjectLegalHoldAsync(
+        HttpContext context,
+        string bucketName,
+        string key,
+        IObjectLockStore objectLockStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        var versionId = context.Request.Query["versionId"].FirstOrDefault();
+        if (HttpMethods.IsGet(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.GetObjectLegalHold, bucketName, key, requireAuthenticated: false, cancellationToken);
+            var legalHold = await objectLockStore.GetObjectLegalHoldAsync(bucketName, key, versionId, cancellationToken)
+                ?? throw new MeansException(
+                    MeansErrorCodes.NoSuchObjectLockConfiguration,
+                    "The specified object does not have an Object Lock legal hold configuration.",
+                    404);
+            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ObjectLegalHold(legalHold), cancellationToken);
+            return;
+        }
+
+        if (HttpMethods.IsPut(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutObjectLegalHold, bucketName, key, requireAuthenticated: true, cancellationToken);
+            var legalHold = await S3RequestParser.ParseObjectLegalHoldAsync(context.Request.Body, cancellationToken);
+            await objectLockStore.PutObjectLegalHoldAsync(bucketName, key, versionId, legalHold, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported object legal-hold operation.", 400);
     }
 
     private static async Task HandleObjectAclAsync(

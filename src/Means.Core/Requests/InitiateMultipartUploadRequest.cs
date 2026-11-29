@@ -10,4 +10,8 @@ public sealed record InitiateMultipartUploadRequest(
     string ContentType,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null,
+    string? TenantId = null);
