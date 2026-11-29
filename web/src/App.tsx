@@ -27,6 +27,7 @@ const BucketsPage = lazyNamedPage(() => import("@/features/buckets/BucketsPage")
 const BucketDetailPage = lazyNamedPage(() => import("@/features/buckets/BucketDetailPage"), "BucketDetailPage")
 const ClusterPage = lazyNamedPage(() => import("@/features/cluster/ClusterPage"), "ClusterPage")
 const HealthPage = lazyNamedPage(() => import("@/features/cluster/HealthPage"), "HealthPage")
+const IamPage = lazyNamedPage(() => import("@/features/iam/IamPage"), "IamPage")
 const AccessKeysPage = lazyNamedPage(() => import("@/features/access-keys/AccessKeysPage"), "AccessKeysPage")
 const SettingsPage = lazyNamedPage(() => import("@/features/settings/SettingsPage"), "SettingsPage")
 const AuditPage = lazyNamedPage(() => import("@/features/audit/AuditPage"), "AuditPage")
@@ -72,6 +73,10 @@ export function App() {
     toast.success(t("app.toast.logoutSuccess"))
   }
 
+  const effectiveRole = session?.role ?? "Admin"
+  const isAdmin = effectiveRole === "Admin"
+  const canAudit = effectiveRole === "Admin" || effectiveRole === "Auditor"
+
   const content = () => {
     if (route.name === "buckets") {
       return <BucketsPage onOpenBucket={(bucketName) => navigate({ name: "bucket", bucketName })} />
@@ -89,16 +94,20 @@ export function App() {
       return <BucketDetailPage bucketName={route.bucketName} />
     }
 
+    if (route.name === "iam") {
+      return isAdmin ? <IamPage /> : <AccessDeniedCard onBack={() => navigate({ name: "dashboard" })} />
+    }
+
     if (route.name === "access-keys") {
-      return <AccessKeysPage />
+      return isAdmin ? <AccessKeysPage /> : <AccessDeniedCard onBack={() => navigate({ name: "dashboard" })} />
     }
 
     if (route.name === "settings") {
-      return <SettingsPage />
+      return isAdmin ? <SettingsPage /> : <AccessDeniedCard onBack={() => navigate({ name: "dashboard" })} />
     }
 
     if (route.name === "audit") {
-      return <AuditPage />
+      return canAudit ? <AuditPage /> : <AccessDeniedCard onBack={() => navigate({ name: "dashboard" })} />
     }
 
     return <DashboardPage />
@@ -116,7 +125,13 @@ export function App() {
     <TooltipProvider>
       <AppErrorBoundary>
         {session ? (
-          <AppShell route={route} userName={session.userName} onNavigate={navigate} onLogout={logout}>
+          <AppShell
+            route={route}
+            userName={session.userName}
+            userRole={session.role}
+            onNavigate={navigate}
+            onLogout={logout}
+          >
             <Suspense fallback={<RouteLoading />}>{content()}</Suspense>
           </AppShell>
         ) : (
@@ -127,6 +142,26 @@ export function App() {
       </AppErrorBoundary>
       <Toaster richColors />
     </TooltipProvider>
+  )
+}
+
+function AccessDeniedCard({ onBack }: { onBack: () => void }) {
+  const { t } = useTranslation()
+
+  return (
+    <div className="grid min-h-[40vh] place-items-center">
+      <div className="max-w-md space-y-3 rounded-xl border bg-card p-6 text-center shadow-xs">
+        <h2 className="text-base font-semibold">{t("app.accessDenied.title")}</h2>
+        <p className="text-sm text-muted-foreground">{t("app.accessDenied.description")}</p>
+        <button
+          type="button"
+          onClick={onBack}
+          className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
+        >
+          {t("app.accessDenied.backToDashboard")}
+        </button>
+      </div>
+    </div>
   )
 }
 

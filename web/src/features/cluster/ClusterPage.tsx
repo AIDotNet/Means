@@ -19,6 +19,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { ReplicationTasksPanel } from "@/components/domain/ReplicationTasksPanel"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Progress } from "@/components/ui/progress"
@@ -72,6 +73,7 @@ export function ClusterPage() {
   const [state, setState] = useState<ClusterPageState | null>(null)
   const [loading, setLoading] = useState(true)
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null)
+  const [refreshToken, setRefreshToken] = useState(0)
 
   const load = async (showLoading: boolean) => {
     if (showLoading) {
@@ -85,6 +87,7 @@ export function ClusterPage() {
         api.backgroundTasks(),
       ])
       setState({ topology, diagnostics, tasks })
+      setRefreshToken((count) => count + 1)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("cluster.errors.loadFailed"))
     } finally {
@@ -208,6 +211,8 @@ export function ClusterPage() {
         onRun={runTask}
         loading={loading && !state}
       />
+
+      <ReplicationTasksPanel refreshToken={refreshToken} />
 
       <div className="grid gap-3 xl:grid-cols-[1.2fr_0.8fr]">
         <TopologyMap topology={topology} loading={loading && !state} />

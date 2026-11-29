@@ -4,6 +4,7 @@ export type AppRoute =
   | { name: "health" }
   | { name: "buckets" }
   | { name: "bucket"; bucketName: string }
+  | { name: "iam" }
   | { name: "access-keys" }
   | { name: "settings" }
   | { name: "audit" }
@@ -32,6 +33,10 @@ export function parseRoute(pathname: string): AppRoute {
 
   if (segments[0] === "buckets") {
     return { name: "buckets" }
+  }
+
+  if (segments[0] === "iam") {
+    return { name: "iam" }
   }
 
   if (segments[0] === "access-keys") {

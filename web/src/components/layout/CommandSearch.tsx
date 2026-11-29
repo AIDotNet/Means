@@ -8,6 +8,7 @@ import {
   ServerIcon,
   SettingsIcon,
   ShieldCheckIcon,
+  UsersIcon,
 } from "lucide-react"
 
 import {
@@ -32,6 +33,7 @@ import { useTranslation } from "@/i18n"
 
 type CommandSearchProps = {
   open: boolean
+  userRole?: string
   onOpenChange: (open: boolean) => void
   onNavigate: (route: AppRoute) => void
 }
@@ -42,70 +44,96 @@ type QuickRoute = {
   route: AppRoute
   icon: ComponentType<{ className?: string }>
   keywords: string
+  adminOnly?: boolean
+  auditorOnly?: boolean
 }
 
 export function CommandSearch({
   open,
+  userRole,
   onOpenChange,
   onNavigate,
 }: CommandSearchProps) {
   const { t } = useTranslation()
   const [query, setQuery] = useState("")
   const [buckets, setBuckets] = useState<BucketUsage[]>([])
+  const normalizedRole = userRole ?? "Admin"
+  const isAdmin = normalizedRole === "Admin"
+  const canAudit = normalizedRole === "Admin" || normalizedRole === "Auditor"
 
   const quickRoutes = useMemo<QuickRoute[]>(
-    () => [
-      {
-        label: t("commandSearch.routes.dashboard.label"),
-        description: t("commandSearch.routes.dashboard.description"),
-        route: { name: "dashboard" },
-        icon: ChartNoAxesColumnIcon,
-        keywords: t("commandSearch.routes.dashboard.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.buckets.label"),
-        description: t("commandSearch.routes.buckets.description"),
-        route: { name: "buckets" },
-        icon: ArchiveIcon,
-        keywords: t("commandSearch.routes.buckets.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.cluster.label"),
-        description: t("commandSearch.routes.cluster.description"),
-        route: { name: "cluster" },
-        icon: ServerIcon,
-        keywords: t("commandSearch.routes.cluster.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.health.label"),
-        description: t("commandSearch.routes.health.description"),
-        route: { name: "health" },
-        icon: HardDriveIcon,
-        keywords: t("commandSearch.routes.health.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.accessKeys.label"),
-        description: t("commandSearch.routes.accessKeys.description"),
-        route: { name: "access-keys" },
-        icon: KeyRoundIcon,
-        keywords: t("commandSearch.routes.accessKeys.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.audit.label"),
-        description: t("commandSearch.routes.audit.description"),
-        route: { name: "audit" },
-        icon: ShieldCheckIcon,
-        keywords: t("commandSearch.routes.audit.keywords"),
-      },
-      {
-        label: t("commandSearch.routes.settings.label"),
-        description: t("commandSearch.routes.settings.description"),
-        route: { name: "settings" },
-        icon: SettingsIcon,
-        keywords: t("commandSearch.routes.settings.keywords"),
-      },
-    ],
-    [t]
+    () =>
+      [
+        {
+          label: t("commandSearch.routes.dashboard.label"),
+          description: t("commandSearch.routes.dashboard.description"),
+          route: { name: "dashboard" } as AppRoute,
+          icon: ChartNoAxesColumnIcon,
+          keywords: t("commandSearch.routes.dashboard.keywords"),
+        },
+        {
+          label: t("commandSearch.routes.buckets.label"),
+          description: t("commandSearch.routes.buckets.description"),
+          route: { name: "buckets" } as AppRoute,
+          icon: ArchiveIcon,
+          keywords: t("commandSearch.routes.buckets.keywords"),
+        },
+        {
+          label: t("commandSearch.routes.cluster.label"),
+          description: t("commandSearch.routes.cluster.description"),
+          route: { name: "cluster" } as AppRoute,
+          icon: ServerIcon,
+          keywords: t("commandSearch.routes.cluster.keywords"),
+        },
+        {
+          label: t("commandSearch.routes.health.label"),
+          description: t("commandSearch.routes.health.description"),
+          route: { name: "health" } as AppRoute,
+          icon: HardDriveIcon,
+          keywords: t("commandSearch.routes.health.keywords"),
+        },
+        {
+          label: t("commandSearch.routes.iam.label"),
+          description: t("commandSearch.routes.iam.description"),
+          route: { name: "iam" } as AppRoute,
+          icon: UsersIcon,
+          keywords: t("commandSearch.routes.iam.keywords"),
+          adminOnly: true,
+        },
+        {
+          label: t("commandSearch.routes.accessKeys.label"),
+          description: t("commandSearch.routes.accessKeys.description"),
+          route: { name: "access-keys" } as AppRoute,
+          icon: KeyRoundIcon,
+          keywords: t("commandSearch.routes.accessKeys.keywords"),
+          adminOnly: true,
+        },
+        {
+          label: t("commandSearch.routes.audit.label"),
+          description: t("commandSearch.routes.audit.description"),
+          route: { name: "audit" } as AppRoute,
+          icon: ShieldCheckIcon,
+          keywords: t("commandSearch.routes.audit.keywords"),
+          auditorOnly: true,
+        },
+        {
+          label: t("commandSearch.routes.settings.label"),
+          description: t("commandSearch.routes.settings.description"),
+          route: { name: "settings" } as AppRoute,
+          icon: SettingsIcon,
+          keywords: t("commandSearch.routes.settings.keywords"),
+          adminOnly: true,
+        },
+      ].filter((item) => {
+        if (item.adminOnly && !isAdmin) {
+          return false
+        }
+        if (item.auditorOnly && !canAudit) {
+          return false
+        }
+        return true
+      }),
+    [canAudit, isAdmin, t]
   )
 
   useEffect(() => {

@@ -1,8 +1,11 @@
 ﻿import i18n from "@/i18n"
 
+export type ConsoleUserRole = "Admin" | "Operator" | "Auditor" | "ReadOnly"
+
 export type Session = {
   authenticated: boolean
   userName: string
+  role?: ConsoleUserRole | string
 }
 
 export type BucketUsage = {
@@ -429,10 +432,19 @@ export type AccessKeyInfo = {
   enabled: boolean
   createdAt: string
   hasPolicy: boolean
+  tenantId?: string | null
+  userName?: string | null
 }
 
 export type AccessKeySecretResult = AccessKeyInfo & {
   secretKey: string
+}
+
+export type AccessKeyRotationResult = {
+  previousAccessKey: string
+  previousKeyDisabled: boolean
+  newKey: AccessKeySecretResult
+  rotatedAt: string
 }
 
 export type AuditEntry = {
@@ -443,6 +455,201 @@ export type AuditEntry = {
   resource: string
   status: string
   message: string | null
+  sequenceNumber?: number
+  previousHash?: string | null
+  entryHash?: string | null
+}
+
+export type AuditChainVerificationResult = {
+  isValid: boolean
+  totalEntries: number
+  verifiedEntries: number
+  firstBrokenSequence: number | null
+  firstBrokenReason: string | null
+  latestEntryHash: string | null
+}
+
+export type IamUser = {
+  userName: string
+  arn: string
+  enabled: boolean
+  createdAt: string
+  tenantId: string | null
+  attachedPolicies: string[]
+  inlinePolicyJson: string | null
+  accessKeys: string[]
+  consoleRole: ConsoleUserRole | null
+}
+
+export type CreateIamUserRequest = {
+  userName: string
+  tenantId?: string | null
+  attachedPolicies?: string[] | null
+  inlinePolicyJson?: string | null
+  consoleRole?: ConsoleUserRole | null
+  consolePassword?: string | null
+}
+
+export type IamRole = {
+  roleName: string
+  arn: string
+  assumeRolePolicyJson: string
+  enabled: boolean
+  createdAt: string
+  tenantId: string | null
+  attachedPolicies: string[] | null
+  inlinePolicyJson: string | null
+  maxSessionDurationSeconds: number
+}
+
+export type CreateIamRoleRequest = {
+  roleName: string
+  assumeRolePolicyJson: string
+  tenantId?: string | null
+  attachedPolicies?: string[] | null
+  inlinePolicyJson?: string | null
+  maxSessionDurationSeconds?: number | null
+}
+
+export type IamPolicy = {
+  policyName: string
+  arn: string
+  policyJson: string
+  createdAt: string
+  updatedAt: string
+  tenantId: string | null
+  description: string | null
+}
+
+export type PutIamPolicyRequest = {
+  policyJson: string
+  tenantId?: string | null
+  description?: string | null
+}
+
+export type IamTenant = {
+  tenantId: string
+  name: string
+  enabled: boolean
+  createdAt: string
+  updatedAt: string | null
+  description: string | null
+}
+
+export type CreateIamTenantRequest = {
+  tenantId: string
+  name: string
+  description?: string | null
+}
+
+export type QuotaMode = "Hard" | "Soft"
+
+export type QuotaUsage = {
+  usedBytes: number
+  usedObjects: number
+}
+
+export type BucketQuota = {
+  maxBytes: number | null
+  maxObjects: number | null
+  mode: QuotaMode | string
+}
+
+export type BucketQuotaResponse = {
+  bucketName: string
+  quota: BucketQuota | null
+  usage: QuotaUsage
+}
+
+export type TenantQuota = {
+  tenantId: string
+  maxBytes: number | null
+  maxObjects: number | null
+  mode: QuotaMode | string
+}
+
+export type TenantQuotaResponse = {
+  tenantId: string
+  quota: TenantQuota | null
+  usage: QuotaUsage
+}
+
+export type QuotaRequest = {
+  maxBytes: number | null
+  maxObjects: number | null
+  mode: QuotaMode
+}
+
+export type BucketEncryptionAlgorithm = "AES256" | "aws:kms"
+
+export type BucketEncryption = {
+  enabled: boolean
+  sseAlgorithm: BucketEncryptionAlgorithm | string | null
+  kmsMasterKeyId: string | null
+  bucketKeyEnabled: boolean
+}
+
+export type BucketEncryptionRequest = {
+  sseAlgorithm: BucketEncryptionAlgorithm | string
+  kmsMasterKeyId?: string | null
+  bucketKeyEnabled: boolean
+}
+
+export type ReplicationDestination = {
+  bucket: string
+  storageClass?: string | null
+  endpoint?: string | null
+  region?: string | null
+  accessKey?: string | null
+  secretKey?: string | null
+}
+
+export type BucketReplicationRule = {
+  id: string
+  priority: number
+  status: "Enabled" | "Disabled" | string
+  prefix: string
+  tags?: Record<string, string> | null
+  deleteMarkerReplicationStatus: "Enabled" | "Disabled" | string
+  destination: ReplicationDestination
+}
+
+export type BucketReplicationConfiguration = {
+  role: string
+  rules: BucketReplicationRule[]
+}
+
+export type ReplicationTaskRecord = {
+  taskId: string
+  sourceBucket: string
+  key: string
+  versionId: string | null
+  ruleId: string
+  destinationBucket: string
+  destinationEndpoint: string | null
+  isDeleteMarker: boolean
+  status: "PENDING" | "COMPLETED" | "FAILED" | string
+  attemptCount: number
+  maxAttempts: number
+  createdAt: string
+  updatedAt: string
+  nextAttemptAt: string | null
+  lastError: string | null
+}
+
+export type ReplicationSummary = {
+  pendingCount: number
+  completedCount: number
+  failedCount: number
+  tasks: ReplicationTaskRecord[]
+}
+
+export type StorageClassProfile = {
+  name: string
+  tier: string
+  defaultCompression: boolean
+  erasureProfileId: string | null
+  description: string
 }
 
 export type PresignedTransfer = {
@@ -786,6 +993,14 @@ export const api = {
     request<void>(`/api/console/access-keys/${encodeURIComponent(accessKey)}/policy`, {
       method: "DELETE",
     }),
+  rotateAccessKey: (accessKey: string, disableOldKey = true) =>
+    request<AccessKeyRotationResult>(
+      `/api/console/access-keys/${encodeURIComponent(accessKey)}/rotate`,
+      {
+        method: "POST",
+        body: { disableOldKey },
+      }
+    ),
   settings: () => request<SystemSettings>("/api/console/settings"),
   updateSettings: (maxUploadSizeBytes: number, publicOrigin?: string | null) =>
     request<SystemSettings>("/api/console/settings", {
@@ -793,4 +1008,151 @@ export const api = {
       body: { maxUploadSizeBytes, publicOrigin: publicOrigin || null },
     }),
   audit: () => request<AuditEntry[]>("/api/console/audit"),
+  verifyAuditChain: () => request<AuditChainVerificationResult>("/api/console/audit/verify"),
+  storageClasses: () => request<StorageClassProfile[]>("/api/console/storage-classes"),
+  bucketEncryption: (bucketName: string) =>
+    request<BucketEncryption>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/encryption`
+    ),
+  putBucketEncryption: (bucketName: string, payload: BucketEncryptionRequest) =>
+    request<BucketEncryption>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/encryption`,
+      {
+        method: "PUT",
+        body: payload,
+      }
+    ),
+  deleteBucketEncryption: (bucketName: string) =>
+    request<void>(`/api/console/buckets/${encodeURIComponent(bucketName)}/encryption`, {
+      method: "DELETE",
+    }),
+  bucketQuota: (bucketName: string) =>
+    request<BucketQuotaResponse>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/quota`
+    ),
+  putBucketQuota: (bucketName: string, payload: QuotaRequest) =>
+    request<BucketQuotaResponse>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/quota`,
+      {
+        method: "PUT",
+        body: payload,
+      }
+    ),
+  deleteBucketQuota: (bucketName: string) =>
+    request<void>(`/api/console/buckets/${encodeURIComponent(bucketName)}/quota`, {
+      method: "DELETE",
+    }),
+  bucketReplication: (bucketName: string) =>
+    request<BucketReplicationConfiguration>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/replication`
+    ),
+  putBucketReplication: (bucketName: string, payload: BucketReplicationConfiguration) =>
+    request<BucketReplicationConfiguration>(
+      `/api/console/buckets/${encodeURIComponent(bucketName)}/replication`,
+      {
+        method: "PUT",
+        body: payload,
+      }
+    ),
+  deleteBucketReplication: (bucketName: string) =>
+    request<void>(`/api/console/buckets/${encodeURIComponent(bucketName)}/replication`, {
+      method: "DELETE",
+    }),
+  replicationTasks: (status?: string, limit?: number) => {
+    const params = new URLSearchParams()
+    if (status) {
+      params.set("status", status)
+    }
+    if (limit) {
+      params.set("limit", String(limit))
+    }
+    const query = params.toString()
+    return request<ReplicationSummary>(
+      query ? `/api/console/replication/tasks?${query}` : "/api/console/replication/tasks"
+    )
+  },
+  retryReplicationTask: (taskId: string) =>
+    request<ReplicationTaskRecord>(
+      `/api/console/replication/tasks/${encodeURIComponent(taskId)}/retry`,
+      { method: "POST" }
+    ),
+  iamUsers: (tenantId?: string) =>
+    request<IamUser[]>(
+      tenantId
+        ? `/api/console/iam/users?tenantId=${encodeURIComponent(tenantId)}`
+        : "/api/console/iam/users"
+    ),
+  createIamUser: (payload: CreateIamUserRequest) =>
+    request<IamUser>("/api/console/iam/users", {
+      method: "POST",
+      body: payload,
+    }),
+  deleteIamUser: (userName: string) =>
+    request<void>(`/api/console/iam/users/${encodeURIComponent(userName)}`, {
+      method: "DELETE",
+    }),
+  createIamUserAccessKey: (userName: string, accessKey?: string, policyJson?: string) =>
+    request<AccessKeySecretResult>(
+      `/api/console/iam/users/${encodeURIComponent(userName)}/access-keys`,
+      {
+        method: "POST",
+        body: { accessKey: accessKey || null, policyJson: policyJson || null },
+      }
+    ),
+  iamRoles: (tenantId?: string) =>
+    request<IamRole[]>(
+      tenantId
+        ? `/api/console/iam/roles?tenantId=${encodeURIComponent(tenantId)}`
+        : "/api/console/iam/roles"
+    ),
+  createIamRole: (payload: CreateIamRoleRequest) =>
+    request<IamRole>("/api/console/iam/roles", {
+      method: "POST",
+      body: payload,
+    }),
+  deleteIamRole: (roleName: string) =>
+    request<void>(`/api/console/iam/roles/${encodeURIComponent(roleName)}`, {
+      method: "DELETE",
+    }),
+  iamPolicies: (tenantId?: string) =>
+    request<IamPolicy[]>(
+      tenantId
+        ? `/api/console/iam/policies?tenantId=${encodeURIComponent(tenantId)}`
+        : "/api/console/iam/policies"
+    ),
+  putIamPolicy: (policyName: string, payload: PutIamPolicyRequest) =>
+    request<IamPolicy>(`/api/console/iam/policies/${encodeURIComponent(policyName)}`, {
+      method: "PUT",
+      body: payload,
+    }),
+  deleteIamPolicy: (policyName: string) =>
+    request<void>(`/api/console/iam/policies/${encodeURIComponent(policyName)}`, {
+      method: "DELETE",
+    }),
+  iamTenants: () => request<IamTenant[]>("/api/console/iam/tenants"),
+  createIamTenant: (payload: CreateIamTenantRequest) =>
+    request<IamTenant>("/api/console/iam/tenants", {
+      method: "POST",
+      body: payload,
+    }),
+  deleteIamTenant: (tenantId: string) =>
+    request<void>(`/api/console/iam/tenants/${encodeURIComponent(tenantId)}`, {
+      method: "DELETE",
+    }),
+  tenantQuota: (tenantId: string) =>
+    request<TenantQuotaResponse>(
+      `/api/console/tenants/${encodeURIComponent(tenantId)}/quota`
+    ),
+  putTenantQuota: (tenantId: string, payload: QuotaRequest) =>
+    request<TenantQuotaResponse>(
+      `/api/console/tenants/${encodeURIComponent(tenantId)}/quota`,
+      {
+        method: "PUT",
+        body: payload,
+      }
+    ),
+  deleteTenantQuota: (tenantId: string) =>
+    request<void>(`/api/console/tenants/${encodeURIComponent(tenantId)}/quota`, {
+      method: "DELETE",
+    }),
 }

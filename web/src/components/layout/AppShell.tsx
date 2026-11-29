@@ -15,6 +15,7 @@ import {
   SettingsIcon,
   ShieldCheckIcon,
   SunIcon,
+  UsersIcon,
 } from "lucide-react"
 import {
   useEffect,
@@ -79,6 +80,8 @@ type NavItem = {
   route: AppRoute
   icon: ComponentType<{ className?: string }>
   badge?: string
+  adminOnly?: boolean
+  auditorOnly?: boolean
 }
 
 type NavGroup = {
@@ -89,6 +92,7 @@ type NavGroup = {
 type AppShellProps = {
   route: AppRoute
   userName: string
+  userRole?: string
   children: ReactNode
   onNavigate: (route: AppRoute) => void
   onLogout: () => void
@@ -97,6 +101,7 @@ type AppShellProps = {
 export function AppShell({
   route,
   userName,
+  userRole,
   children,
   onNavigate,
   onLogout,
@@ -104,7 +109,10 @@ export function AppShell({
   const { t } = useTranslation()
   const { theme, setTheme } = useTheme()
   const [commandOpen, setCommandOpen] = useState(false)
-  const navGroups = getNavGroups(t)
+  const effectiveRole = userRole ?? "Admin"
+  const isAdmin = effectiveRole === "Admin"
+  const canAudit = effectiveRole === "Admin" || effectiveRole === "Auditor"
+  const navGroups = getNavGroups(t, isAdmin, canAudit)
   const currentRoute = routeSummary(route, t)
   const isActive = (item: AppRoute) =>
     item.name === route.name ||
@@ -137,7 +145,7 @@ export function AppShell({
         <SidebarHeader className="gap-2 border-b border-sidebar-border/70 px-2.5 py-2.5">
           <SidebarMenu>
             <SidebarMenuItem>
-              <WorkspaceMenu onNavigate={onNavigate} />
+              <WorkspaceMenu isAdmin={isAdmin} onNavigate={onNavigate} />
             </SidebarMenuItem>
           </SidebarMenu>
 
@@ -198,6 +206,8 @@ export function AppShell({
             <SidebarMenuItem>
               <UserDropdown
                 userName={userName}
+                userRole={effectiveRole}
+                isAdmin={isAdmin}
                 onNavigate={onNavigate}
                 onLogout={onLogout}
               >
@@ -208,9 +218,12 @@ export function AppShell({
                       {userName}
                     </span>
                     <span className="truncate text-xs text-sidebar-foreground/60">
-                      {t("appShell.userMenu.currentUser")}
+                      {t(`appShell.roles.${effectiveRole.toLowerCase()}`, {
+                        defaultValue: effectiveRole,
+                      })}
                     </span>
                   </span>
+                  <RoleBadge role={effectiveRole} className="group-data-[collapsible=icon]:hidden" />
                 </SidebarMenuButton>
               </UserDropdown>
             </SidebarMenuItem>
@@ -286,6 +299,8 @@ export function AppShell({
             </Button>
             <UserDropdown
               userName={userName}
+              userRole={effectiveRole}
+              isAdmin={isAdmin}
               onNavigate={onNavigate}
               onLogout={onLogout}
             >
@@ -296,6 +311,7 @@ export function AppShell({
               >
                 <UserAvatar userName={userName} />
                 <span className="max-w-32 truncate">{userName}</span>
+                <RoleBadge role={effectiveRole} />
               </Button>
             </UserDropdown>
           </div>
@@ -310,6 +326,7 @@ export function AppShell({
 
       <CommandSearch
         open={commandOpen}
+        userRole={effectiveRole}
         onOpenChange={setCommandOpen}
         onNavigate={onNavigate}
       />
@@ -318,8 +335,10 @@ export function AppShell({
 }
 
 function WorkspaceMenu({
+  isAdmin,
   onNavigate,
 }: {
+  isAdmin: boolean
   onNavigate: (route: AppRoute) => void
 }) {
   const { t } = useTranslation()
@@ -365,10 +384,18 @@ function WorkspaceMenu({
             <NetworkIcon />
             {t("appShell.nav.cluster")}
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => onNavigate({ name: "settings" })}>
-            <SettingsIcon />
-            {t("appShell.nav.settings")}
-          </DropdownMenuItem>
+          {isAdmin ? (
+            <DropdownMenuItem onClick={() => onNavigate({ name: "iam" })}>
+              <UsersIcon />
+              {t("appShell.nav.iam")}
+            </DropdownMenuItem>
+          ) : null}
+          {isAdmin ? (
+            <DropdownMenuItem onClick={() => onNavigate({ name: "settings" })}>
+              <SettingsIcon />
+              {t("appShell.nav.settings")}
+            </DropdownMenuItem>
+          ) : null}
         </DropdownMenuGroup>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -538,11 +565,15 @@ function RouteBreadcrumb({
 
 function UserDropdown({
   userName,
+  userRole,
+  isAdmin,
   onNavigate,
   onLogout,
   children,
 }: {
   userName: string
+  userRole: string
+  isAdmin: boolean
   onNavigate: (route: AppRoute) => void
   onLogout: () => void
   children: ReactNode
@@ -554,24 +585,44 @@ function UserDropdown({
       <DropdownMenuTrigger asChild>{children}</DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-56">
         <DropdownMenuLabel>
-          <span className="block text-xs font-normal text-muted-foreground">
-            {t("appShell.userMenu.currentUser")}
+          <span className="flex items-center justify-between gap-2 text-xs font-normal text-muted-foreground">
+            <span>{t("appShell.userMenu.currentUser")}</span>
+            <RoleBadge role={userRole} />
           </span>
           <span className="mt-1 block truncate text-sm font-medium">
             {userName}
           </span>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => onNavigate({ name: "settings" })}>
-          <SettingsIcon />
-          {t("appShell.userMenu.settings")}
-        </DropdownMenuItem>
+        {isAdmin ? (
+          <DropdownMenuItem onClick={() => onNavigate({ name: "settings" })}>
+            <SettingsIcon />
+            {t("appShell.userMenu.settings")}
+          </DropdownMenuItem>
+        ) : null}
         <DropdownMenuItem variant="destructive" onClick={onLogout}>
           <LogOutIcon />
           {t("appShell.userMenu.logout")}
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
+  )
+}
+
+function RoleBadge({ role, className }: { role: string; className?: string }) {
+  const { t } = useTranslation()
+  const normalized = role.toLowerCase()
+  const variant =
+    normalized === "admin"
+      ? "default"
+      : normalized === "operator"
+        ? "secondary"
+        : "outline"
+
+  return (
+    <Badge variant={variant} className={`px-1.5 py-0 text-[10px] ${className ?? ""}`}>
+      {t(`appShell.roles.${normalized}`, { defaultValue: role })}
+    </Badge>
   )
 }
 
@@ -586,8 +637,8 @@ function UserAvatar({ userName }: { userName: string }) {
   )
 }
 
-function getNavGroups(t: Translate): NavGroup[] {
-  return [
+function getNavGroups(t: Translate, isAdmin: boolean, canAudit: boolean): NavGroup[] {
+  const groups: NavGroup[] = [
     {
       label: t("appShell.sections.overview"),
       items: [
@@ -613,6 +664,7 @@ function getNavGroups(t: Translate): NavGroup[] {
           description: t("appShell.navDescriptions.accessKeys"),
           route: { name: "access-keys" },
           icon: KeyRoundIcon,
+          adminOnly: true,
         },
       ],
     },
@@ -638,20 +690,44 @@ function getNavGroups(t: Translate): NavGroup[] {
       label: t("appShell.sections.governance"),
       items: [
         {
+          label: t("appShell.nav.iam"),
+          description: t("appShell.navDescriptions.iam"),
+          route: { name: "iam" },
+          icon: UsersIcon,
+          adminOnly: true,
+        },
+        {
           label: t("appShell.nav.audit"),
           description: t("appShell.navDescriptions.audit"),
           route: { name: "audit" },
           icon: ShieldCheckIcon,
+          auditorOnly: true,
         },
         {
           label: t("appShell.nav.settings"),
           description: t("appShell.navDescriptions.settings"),
           route: { name: "settings" },
           icon: SettingsIcon,
+          adminOnly: true,
         },
       ],
     },
   ]
+
+  return groups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => {
+        if (item.adminOnly && !isAdmin) {
+          return false
+        }
+        if (item.auditorOnly && !canAudit) {
+          return false
+        }
+        return true
+      }),
+    }))
+    .filter((group) => group.items.length > 0)
 }
 
 function routeSummary(route: AppRoute, t: Translate) {
@@ -695,6 +771,10 @@ function routeLabel(route: AppRoute, t: Translate) {
 
   if (route.name === "bucket") {
     return route.bucketName
+  }
+
+  if (route.name === "iam") {
+    return t("appShell.nav.iam")
   }
 
   if (route.name === "access-keys") {

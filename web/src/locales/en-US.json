@@ -26,6 +26,11 @@
     "requestFailed": "Request failed",
     "checkingSession": "Checking session...",
     "loadingPage": "Loading page...",
+    "accessDenied": {
+      "title": "Access restricted",
+      "description": "Your current console role does not have permission to view this page.",
+      "backToDashboard": "Back to dashboard"
+    },
     "toast": {
       "loginSuccess": "Signed in",
       "logoutSuccess": "Signed out"
@@ -56,6 +61,7 @@
       "audit": "Audit",
       "buckets": "Buckets",
       "dashboard": "Dashboard",
+      "iam": "IAM & Tenants",
       "settings": "Settings",
       "cluster": "Cluster",
       "health": "Health"
@@ -67,7 +73,14 @@
       "cluster": "Topology, pools, maintenance",
       "dashboard": "Capacity and request overview",
       "health": "Nodes, disks, repair",
+      "iam": "Users, roles, policies, tenants",
       "settings": "Endpoints, limits, storage"
+    },
+    "roles": {
+      "admin": "Admin",
+      "operator": "Operator",
+      "auditor": "Auditor",
+      "readonly": "Read-only"
     },
     "product": {
       "subtitle": "Object storage console",
@@ -112,6 +125,7 @@
     },
     "title": "Access key created",
     "toast": {
+      "accessKeyCopied": "Access key copied",
       "secretCopied": "Secret key copied"
     }
   },
@@ -121,11 +135,21 @@
       "creating": "Creating...",
       "editPolicy": "Edit policy",
       "disable": "Disable access key",
-      "enable": "Enable access key"
+      "enable": "Enable access key",
+      "rotate": "Rotate key",
+      "rotating": "Rotating..."
     },
     "deleteDialog": {
       "description": "After deletion, S3 requests using this key will no longer authenticate.",
       "title": "Delete access key"
+    },
+    "rotateDialog": {
+      "title": "Rotate access key",
+      "description": "Generate a replacement access key and secret key with the same bindings and policy.",
+      "disableOldKey": "Disable old key immediately",
+      "disableOldKeyHint": "Uncheck to keep the existing key active temporarily during client cutover.",
+      "resultTitle": "Access key rotated",
+      "resultDescription": "Save the new access key and secret key now. The secret cannot be viewed again after closing this dialog."
     },
     "errors": {
       "createFailed": "Failed to create access key",
@@ -133,6 +157,7 @@
       "loadFailed": "Failed to load access keys",
       "policySaveFailed": "Failed to save access key policy",
       "policyDeleteFailed": "Failed to delete access key policy",
+      "rotateFailed": "Failed to rotate access key",
       "statusFailed": "Failed to update access key status"
     },
     "form": {
@@ -169,7 +194,8 @@
       "policySaved": "Access key policy saved",
       "policyDeleted": "Access key policy deleted",
       "disabled": "Access key disabled",
-      "enabled": "Access key enabled"
+      "enabled": "Access key enabled",
+      "rotated": "Access key rotated"
     },
     "policyDialog": {
       "title": "Access key policy",
@@ -178,12 +204,25 @@
   },
   "audit": {
     "errors": {
-      "loadFailed": "Failed to load audit records"
+      "loadFailed": "Failed to load audit records",
+      "verifyFailed": "Failed to verify audit log integrity"
     },
     "page": {
       "description": "Review console operations, resource changes, and execution results.",
       "eyebrow": "Security",
       "title": "Audit log"
+    },
+    "verify": {
+      "action": "Verify integrity",
+      "verifying": "Verifying...",
+      "toastValid": "Audit chain verified ({{verified}}/{{total}} entries)",
+      "toastInvalid": "Audit chain integrity check failed",
+      "bannerValidTitle": "Hash chain integrity verified",
+      "bannerInvalidTitle": "Hash chain integrity compromised",
+      "bannerValidDescription": "Every entry matches its SHA-256 hash link with no tampering detected.",
+      "bannerInvalidDescription": "First broken entry at sequence #{{sequence}}: {{reason}}",
+      "countSummary": "{{verified}} / {{total}} verified",
+      "latestHash": "Latest hash: {{hash}}"
     }
   },
   "auditTimeline": {
@@ -225,7 +264,10 @@
       "policy": "Policy",
       "settings": "Settings",
       "versions": "Versions",
-      "lifecycle": "Lifecycle"
+      "lifecycle": "Lifecycle",
+      "encryption": "Encryption",
+      "quota": "Quota",
+      "replication": "Replication"
     },
     "toast": {
       "policyDeleted": "Policy deleted",
@@ -287,6 +329,93 @@
         "expire90Abort7": "Expire after 90 days + abort MPU after 7 days",
         "noncurrent30": "Cleanup noncurrent versions after 30 days",
         "prefixTempExpire7": "Expire temp/ prefix after 7 days"
+      }
+    },
+    "encryption": {
+      "title": "Default bucket encryption",
+      "description": "Automatically encrypt new objects uploaded to this bucket using SSE-S3 or SSE-KMS.",
+      "status": {
+        "enabled": "Enabled"
+      },
+      "algorithms": {
+        "aes256": "AES256 (SSE-S3 managed encryption)",
+        "kms": "aws:kms (SSE-KMS key management)"
+      },
+      "fields": {
+        "algorithm": "Encryption algorithm",
+        "kmsKeyId": "KMS master key ID (optional)",
+        "kmsKeyIdPlaceholder": "alias/my-key or key ARN",
+        "bucketKeyEnabled": "Enable Bucket Key",
+        "bucketKeyHint": "Reduce KMS request overhead by deriving object keys from a bucket-level key."
+      },
+      "actions": {
+        "delete": "Remove encryption"
+      },
+      "toast": {
+        "saved": "Bucket encryption saved",
+        "deleted": "Bucket encryption removed"
+      },
+      "errors": {
+        "loadFailed": "Failed to load bucket encryption",
+        "saveFailed": "Failed to save bucket encryption",
+        "deleteFailed": "Failed to remove bucket encryption"
+      }
+    },
+    "quota": {
+      "usageTitle": "Current usage",
+      "usageDescription": "Live storage and object count consumption tracked against bucket limits.",
+      "configTitle": "Quota policy",
+      "configDescription": "Enforce hard or soft limits on total bytes and object count in this bucket.",
+      "toast": {
+        "saved": "Bucket quota saved",
+        "deleted": "Bucket quota removed"
+      },
+      "errors": {
+        "loadFailed": "Failed to load bucket quota",
+        "saveFailed": "Failed to save bucket quota",
+        "deleteFailed": "Failed to remove bucket quota"
+      }
+    },
+    "replication": {
+      "title": "Bucket replication",
+      "description": "Asynchronously replicate objects and optional delete markers to local or remote S3 destinations.",
+      "ruleCount": "{{count}} rules",
+      "empty": "No replication rules configured. Click \"Add rule\" to create one.",
+      "ruleTitle": "Rule #{{index}}",
+      "actions": {
+        "addRule": "Add rule",
+        "removeRule": "Remove",
+        "deleteConfig": "Delete configuration"
+      },
+      "fields": {
+        "role": "IAM Role ARN (optional)",
+        "id": "Rule ID",
+        "priority": "Priority",
+        "status": "Status",
+        "prefix": "Prefix filter",
+        "prefixPlaceholder": "Leave blank for all objects",
+        "deleteMarkers": "Delete marker replication",
+        "destinationBucket": "Destination bucket",
+        "storageClass": "Storage class",
+        "defaultStorageClass": "Preserve source storage class",
+        "remoteEndpoint": "Remote endpoint (optional)",
+        "remoteEndpointPlaceholder": "https://s3.remote.example.com",
+        "remoteRegion": "Remote region (optional)",
+        "remoteAccessKey": "Remote access key",
+        "remoteSecretKey": "Remote secret key",
+        "optional": "Optional"
+      },
+      "toast": {
+        "saved": "Replication configuration saved",
+        "deleted": "Replication configuration deleted"
+      },
+      "errors": {
+        "loadFailed": "Failed to load replication configuration",
+        "saveFailed": "Failed to save replication configuration",
+        "deleteFailed": "Failed to delete replication configuration",
+        "rulesRequired": "Add at least one replication rule or use Delete configuration.",
+        "ruleIdRequired": "Every replication rule must have an ID.",
+        "destinationBucketRequired": "Every replication rule must specify a destination bucket."
       }
     }
   },
@@ -353,6 +482,11 @@
         "description": "Manage S3 access keys.",
         "keywords": "access key secret api credential",
         "label": "Access keys"
+      },
+      "iam": {
+        "description": "Manage IAM users, roles, policies, tenants, and quotas.",
+        "keywords": "iam user role policy tenant quota rbac sts",
+        "label": "IAM & Tenants"
       },
       "audit": {
         "description": "Review console operation audit records.",
@@ -814,6 +948,262 @@
       "succeeded": "Succeeded",
       "failed": "Failed",
       "cancelled": "Cancelled"
+    },
+    "replication": {
+      "title": "Replication tasks",
+      "loading": "Loading replication tasks...",
+      "empty": "No replication tasks recorded",
+      "counts": {
+        "pending": "{{count}} pending",
+        "completed": "{{count}} completed",
+        "failed": "{{count}} failed"
+      },
+      "filters": {
+        "all": "All statuses"
+      },
+      "statuses": {
+        "pending": "Pending",
+        "completed": "Completed",
+        "failed": "Failed"
+      },
+      "columns": {
+        "source": "Source object",
+        "destination": "Destination",
+        "rule": "Rule",
+        "status": "Status",
+        "attempts": "Attempts",
+        "updatedAt": "Updated",
+        "action": "Action"
+      },
+      "actions": {
+        "retry": "Retry"
+      },
+      "toast": {
+        "retried": "Replication task requeued for retry"
+      },
+      "errors": {
+        "loadFailed": "Failed to load replication tasks",
+        "retryFailed": "Failed to retry replication task"
+      }
+    }
+  },
+  "iam": {
+    "page": {
+      "eyebrow": "Identity & Tenancy",
+      "title": "IAM & Tenants",
+      "description": "Manage IAM users, STS roles, reusable policies, multi-tenant namespaces, and tenant quotas."
+    },
+    "errors": {
+      "loadFailed": "Failed to load IAM resources"
+    },
+    "tabs": {
+      "users": "Users",
+      "roles": "Roles",
+      "policies": "Policies",
+      "tenants": "Tenants & Quotas"
+    },
+    "common": {
+      "global": "Global",
+      "noPoliciesAvailable": "No managed IAM policies created yet."
+    },
+    "users": {
+      "title": "IAM users",
+      "description": "Create identities with attached policies, S3 access keys, and optional console RBAC credentials.",
+      "empty": "No IAM users",
+      "actions": {
+        "create": "Create user",
+        "createKey": "Create access key"
+      },
+      "columns": {
+        "user": "User",
+        "tenant": "Tenant",
+        "consoleRole": "Console role",
+        "policies": "Policies",
+        "accessKeys": "Keys",
+        "createdAt": "Created"
+      },
+      "createDialog": {
+        "title": "Create IAM user",
+        "description": "Configure tenant scope, attached IAM policies, and optional console login access.",
+        "userName": "Username",
+        "userNamePlaceholder": "alice",
+        "tenant": "Tenant",
+        "attachedPolicies": "Attached policies",
+        "consoleRole": "Console RBAC role (optional)",
+        "noConsoleAccess": "No console login",
+        "consolePassword": "Console password",
+        "consolePasswordPlaceholder": "Enter password"
+      },
+      "deleteDialog": {
+        "title": "Delete IAM user",
+        "description": "Deleting this user removes its IAM identity and console login."
+      },
+      "toast": {
+        "created": "IAM user created",
+        "deleted": "IAM user deleted",
+        "keyCreated": "Access key created for {{userName}}"
+      },
+      "errors": {
+        "nameRequired": "Username is required",
+        "passwordRequired": "Console password is required when assigning a console role",
+        "createFailed": "Failed to create IAM user",
+        "createKeyFailed": "Failed to create access key for user",
+        "deleteFailed": "Failed to delete IAM user"
+      }
+    },
+    "roles": {
+      "title": "IAM roles",
+      "description": "Define roles assumable through AWS STS AssumeRole with trust and permission policies.",
+      "empty": "No IAM roles",
+      "sessionSeconds": "{{seconds}}s",
+      "actions": {
+        "create": "Create role"
+      },
+      "columns": {
+        "role": "Role",
+        "tenant": "Tenant",
+        "policies": "Policies",
+        "maxSession": "Max session",
+        "createdAt": "Created"
+      },
+      "createDialog": {
+        "title": "Create IAM role",
+        "description": "Specify the trust policy JSON, session duration, and attached permission policies.",
+        "roleName": "Role name",
+        "roleNamePlaceholder": "backup-reader",
+        "tenant": "Tenant",
+        "maxSessionDuration": "Max session duration (seconds, 900 - 43200)",
+        "attachedPolicies": "Attached policies",
+        "assumeRolePolicy": "AssumeRole trust policy (JSON)"
+      },
+      "deleteDialog": {
+        "title": "Delete IAM role",
+        "description": "Deleting this role prevents future STS AssumeRole calls targeting it."
+      },
+      "toast": {
+        "created": "IAM role created",
+        "deleted": "IAM role deleted"
+      },
+      "errors": {
+        "nameRequired": "Role name is required",
+        "invalidTrustJson": "Trust policy must be valid JSON",
+        "invalidDuration": "Session duration must be between 900 and 43200 seconds",
+        "createFailed": "Failed to create IAM role",
+        "deleteFailed": "Failed to delete IAM role"
+      }
+    },
+    "policies": {
+      "title": "IAM policies",
+      "description": "Reusable JSON permission policies that can be attached to IAM users and roles.",
+      "empty": "No IAM policies",
+      "actions": {
+        "create": "Create policy",
+        "edit": "Edit policy"
+      },
+      "columns": {
+        "policy": "Policy",
+        "tenant": "Tenant",
+        "description": "Description",
+        "updatedAt": "Updated"
+      },
+      "dialog": {
+        "createTitle": "Create IAM policy",
+        "editTitle": "Edit IAM policy",
+        "description": "Define an IAM JSON policy document with Allow/Deny statements.",
+        "policyName": "Policy name",
+        "policyNamePlaceholder": "s3-readonly",
+        "tenant": "Tenant",
+        "descriptionField": "Description (optional)",
+        "descriptionPlaceholder": "Read-only access to archive buckets",
+        "document": "Policy document (JSON)"
+      },
+      "deleteDialog": {
+        "title": "Delete IAM policy",
+        "description": "Deleting this policy removes it from the IAM policy store."
+      },
+      "toast": {
+        "saved": "IAM policy saved",
+        "deleted": "IAM policy deleted"
+      },
+      "errors": {
+        "nameRequired": "Policy name is required",
+        "saveFailed": "Failed to save IAM policy",
+        "deleteFailed": "Failed to delete IAM policy"
+      }
+    },
+    "tenants": {
+      "title": "Tenants & quotas",
+      "description": "Organize users, access keys, and buckets into isolated tenant namespaces with storage quotas.",
+      "empty": "No tenants",
+      "actions": {
+        "create": "Create tenant",
+        "quota": "Quota"
+      },
+      "columns": {
+        "tenantId": "Tenant ID",
+        "name": "Name",
+        "description": "Description",
+        "status": "Status",
+        "createdAt": "Created"
+      },
+      "createDialog": {
+        "title": "Create tenant",
+        "description": "Create a logical tenant namespace for isolating identities and quotas.",
+        "tenantId": "Tenant ID",
+        "tenantIdPlaceholder": "acme-prod",
+        "name": "Display name",
+        "namePlaceholder": "Acme Production",
+        "descriptionField": "Description (optional)",
+        "descriptionPlaceholder": "Production workload namespace"
+      },
+      "deleteDialog": {
+        "title": "Delete tenant",
+        "description": "Deleting this tenant removes the tenant namespace record."
+      },
+      "toast": {
+        "created": "Tenant created",
+        "deleted": "Tenant deleted"
+      },
+      "errors": {
+        "fieldsRequired": "Tenant ID and display name are required",
+        "createFailed": "Failed to create tenant",
+        "deleteFailed": "Failed to delete tenant"
+      }
+    },
+    "quotas": {
+      "unlimited": "Unlimited",
+      "dialog": {
+        "title": "Tenant quota",
+        "description": "Configure storage and object count limits for tenant {{tenantId}}."
+      },
+      "usage": {
+        "storage": "Storage used",
+        "objects": "Objects used"
+      },
+      "fields": {
+        "mode": "Enforcement mode",
+        "maxBytes": "Max storage capacity",
+        "maxObjects": "Max object count"
+      },
+      "modes": {
+        "hard": "Hard (reject writes exceeding limit)",
+        "soft": "Soft (warn/audit when exceeding limit)"
+      },
+      "actions": {
+        "remove": "Remove quota"
+      },
+      "toast": {
+        "saved": "Tenant quota saved",
+        "deleted": "Tenant quota removed"
+      },
+      "errors": {
+        "loadFailed": "Failed to load tenant quota",
+        "saveFailed": "Failed to save tenant quota",
+        "deleteFailed": "Failed to remove tenant quota",
+        "invalidBytes": "Max storage must be a positive number",
+        "invalidObjects": "Max objects must be a positive integer",
+        "atLeastOneLimit": "Specify at least one limit (max storage or max objects)"
+      }
     }
   },
   "health": {
