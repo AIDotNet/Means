@@ -9,6 +9,7 @@ namespace Means.Infrastructure.XlFs;
 public sealed partial class XlFsStore : IObjectStore,
     IAccessKeyStore,
     IBucketEncryptionStore,
+    IIamStore,
     IBucketPolicyRepository,
     IConsoleStore,
     IClusterStore,
@@ -20,15 +21,19 @@ public sealed partial class XlFsStore : IObjectStore,
 {
     private const int FormatVersion = 1;
     private const long MinimumMultipartPartSize = 5L * 1024 * 1024;
+    private static readonly string AuditGenesisHash = new('0', 64);
     private readonly XlFsOptions _options;
     private readonly IObjectPlacementPlanner _placementPlanner;
     private readonly IClusterShardTransport _shardTransport;
     private IServerSideEncryptionProvider? _encryptionProvider;
     private readonly SemaphoreSlim _initLock = new(1, 1);
+    private readonly SemaphoreSlim _auditLock = new(1, 1);
     private bool _initialized;
     private MeansLogDb? _db;
     private IReadOnlyList<XlDisk> _disks = [];
     private long _auditId;
+    private long _auditSequence;
+    private string _lastAuditHash = AuditGenesisHash;
 
     public XlFsStore(IOptions<XlFsOptions> options)
         : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null)
@@ -56,6 +61,7 @@ public sealed partial class XlFsStore : IObjectStore,
         }
 
         _initLock.Dispose();
+        _auditLock.Dispose();
     }
 
     public Task InitializeAsync(CancellationToken cancellationToken)
@@ -110,6 +116,7 @@ public sealed partial class XlFsStore : IObjectStore,
                 new LocalKmsKeyProvider(
                     fallbackKeyFilePath: Path.Combine(_disks[0].RootPath, ".means.sys", "meta", "kms-master.key")));
             await EnsureBootstrapAccessKeyAsync(cancellationToken);
+            await InitializeAuditChainStateAsync(cancellationToken);
 
             _initialized = true;
         }

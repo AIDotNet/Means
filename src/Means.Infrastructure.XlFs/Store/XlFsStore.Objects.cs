@@ -12,7 +12,7 @@ public sealed partial class XlFsStore
         var rows = await Db.ScanPrefixAsync(Keys.BucketPrefix, 100_000, null, cancellationToken);
         return rows.Select(row => Deserialize<XlBucketRecord>(row.Value))
             .OrderBy(bucket => bucket.Name, StringComparer.Ordinal)
-            .Select(bucket => new BucketInfo(bucket.Name, bucket.CreatedAt))
+            .Select(bucket => new BucketInfo(bucket.Name, bucket.CreatedAt, bucket.TenantId))
             .ToArray();
     }
 
@@ -26,14 +26,14 @@ public sealed partial class XlFsStore
 
         var bucket = new XlBucketRecord(bucketName, DateTimeOffset.UtcNow);
         await Db.PutJsonAsync(Keys.Bucket(bucketName), bucket, cancellationToken);
-        return new BucketInfo(bucket.Name, bucket.CreatedAt);
+        return new BucketInfo(bucket.Name, bucket.CreatedAt, bucket.TenantId);
     }
 
     public async Task<BucketInfo?> GetBucketAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
         var bucket = await Db.GetJsonAsync<XlBucketRecord>(Keys.Bucket(bucketName), cancellationToken);
-        return bucket is null ? null : new BucketInfo(bucket.Name, bucket.CreatedAt);
+        return bucket is null ? null : new BucketInfo(bucket.Name, bucket.CreatedAt, bucket.TenantId);
     }
 
     public async Task DeleteBucketAsync(string bucketName, CancellationToken cancellationToken)

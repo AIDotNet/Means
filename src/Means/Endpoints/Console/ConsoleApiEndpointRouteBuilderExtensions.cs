@@ -3,6 +3,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using Means.Configuration;
 using Means.Core;
+using Means.Endpoints.Iam;
 using Means.Infrastructure.XlFs;
 using Means.Protocol.S3;
 using Means.Security;
@@ -28,54 +29,86 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var authenticated = api.MapGroup("").RequireAuthorization();
         authenticated.MapPost("/auth/logout", LogoutAsync);
         authenticated.MapGet("/auth/session", Session);
-        authenticated.MapGet("/overview", OverviewAsync);
-        authenticated.MapGet("/dashboard-stats", DashboardStatsAsync);
-        authenticated.MapGet("/cluster", ClusterAsync);
-        authenticated.MapGet("/diagnostics", DiagnosticsAsync);
-        authenticated.MapGet("/background-tasks", BackgroundTasksAsync);
-        authenticated.MapPost("/background-tasks/{taskId}/run", RunBackgroundTaskAsync);
-        authenticated.MapGet("/ec-profiles", ListErasureCodingProfilesAsync);
-        authenticated.MapPut("/ec-profiles/{profileId}", SaveErasureCodingProfileAsync);
-        authenticated.MapDelete("/ec-profiles/{profileId}", DeleteErasureCodingProfileAsync);
-        authenticated.MapGet("/buckets", BucketsAsync);
-        authenticated.MapPost("/buckets", CreateBucketAsync);
-        authenticated.MapDelete("/buckets/{bucketName}", DeleteBucketAsync);
-        authenticated.MapGet("/buckets/{bucketName}/summary", BucketSummaryAsync);
-        authenticated.MapGet("/buckets/{bucketName}/settings", BucketSettingsAsync);
-        authenticated.MapPut("/buckets/{bucketName}/settings", UpdateBucketSettingsAsync);
-        authenticated.MapGet("/buckets/{bucketName}/versioning", GetBucketVersioningAsync);
-        authenticated.MapPut("/buckets/{bucketName}/versioning", PutBucketVersioningAsync);
-        authenticated.MapGet("/buckets/{bucketName}/lifecycle", GetBucketLifecycleAsync);
-        authenticated.MapPut("/buckets/{bucketName}/lifecycle", PutBucketLifecycleAsync);
-        authenticated.MapDelete("/buckets/{bucketName}/lifecycle", DeleteBucketLifecycleAsync);
-        authenticated.MapGet("/buckets/{bucketName}/encryption", GetBucketEncryptionAsync);
-        authenticated.MapPut("/buckets/{bucketName}/encryption", PutBucketEncryptionAsync);
-        authenticated.MapDelete("/buckets/{bucketName}/encryption", DeleteBucketEncryptionAsync);
-        authenticated.MapGet("/buckets/{bucketName}/policy", GetPolicyAsync);
-        authenticated.MapPut("/buckets/{bucketName}/policy", PutPolicyAsync);
-        authenticated.MapDelete("/buckets/{bucketName}/policy", DeletePolicyAsync);
-        authenticated.MapGet("/buckets/{bucketName}/objects", ListObjectsAsync);
-        authenticated.MapGet("/buckets/{bucketName}/objects/versions", ListObjectVersionsAsync);
-        authenticated.MapGet("/buckets/{bucketName}/objects/detail", HeadObjectAsync);
-        authenticated.MapDelete("/buckets/{bucketName}/objects", DeleteObjectAsync);
-        authenticated.MapPost("/buckets/{bucketName}/objects/batch-delete", BatchDeleteObjectsAsync);
-        authenticated.MapPost("/buckets/{bucketName}/objects/copy", CopyObjectAsync);
-        authenticated.MapPost("/buckets/{bucketName}/objects/presign-upload", PresignUpload);
-        authenticated.MapPost("/buckets/{bucketName}/objects/presign-download", PresignDownload);
-        authenticated.MapPost("/buckets/{bucketName}/objects/multipart/initiate", InitiateMultipartUploadAsync);
-        authenticated.MapPost("/buckets/{bucketName}/objects/multipart/presign-part", PresignMultipartPart);
-        authenticated.MapPost("/buckets/{bucketName}/objects/multipart/complete", CompleteMultipartUploadAsync);
-        authenticated.MapPost("/buckets/{bucketName}/objects/multipart/abort", AbortMultipartUploadAsync);
-        authenticated.MapGet("/access-keys", AccessKeysAsync);
-        authenticated.MapPost("/access-keys", CreateAccessKeyAsync);
-        authenticated.MapDelete("/access-keys/{accessKey}", DeleteAccessKeyAsync);
-        authenticated.MapPut("/access-keys/{accessKey}/status", SetAccessKeyStatusAsync);
-        authenticated.MapGet("/access-keys/{accessKey}/policy", GetAccessKeyPolicyAsync);
-        authenticated.MapPut("/access-keys/{accessKey}/policy", PutAccessKeyPolicyAsync);
-        authenticated.MapDelete("/access-keys/{accessKey}/policy", DeleteAccessKeyPolicyAsync);
-        authenticated.MapGet("/settings", SettingsAsync);
-        authenticated.MapPut("/settings", UpdateSettingsAsync);
-        authenticated.MapGet("/audit", AuditAsync);
+        // Read-only routes: Admin, Operator, Auditor, ReadOnly
+        var readOnly = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.ReadOnly);
+        readOnly.MapGet("/overview", OverviewAsync);
+        readOnly.MapGet("/dashboard-stats", DashboardStatsAsync);
+        readOnly.MapGet("/cluster", ClusterAsync);
+        readOnly.MapGet("/diagnostics", DiagnosticsAsync);
+        readOnly.MapGet("/background-tasks", BackgroundTasksAsync);
+        readOnly.MapGet("/ec-profiles", ListErasureCodingProfilesAsync);
+        readOnly.MapGet("/buckets", BucketsAsync);
+        readOnly.MapGet("/buckets/{bucketName}/summary", BucketSummaryAsync);
+        readOnly.MapGet("/buckets/{bucketName}/settings", BucketSettingsAsync);
+        readOnly.MapGet("/buckets/{bucketName}/versioning", GetBucketVersioningAsync);
+        readOnly.MapGet("/buckets/{bucketName}/lifecycle", GetBucketLifecycleAsync);
+        readOnly.MapGet("/buckets/{bucketName}/encryption", GetBucketEncryptionAsync);
+        readOnly.MapGet("/buckets/{bucketName}/policy", GetPolicyAsync);
+        readOnly.MapGet("/buckets/{bucketName}/objects", ListObjectsAsync);
+        readOnly.MapGet("/buckets/{bucketName}/objects/versions", ListObjectVersionsAsync);
+        readOnly.MapGet("/buckets/{bucketName}/objects/detail", HeadObjectAsync);
+
+        // Operator routes: Admin, Operator
+        var operatorGroup = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.Operator);
+        operatorGroup.MapPost("/background-tasks/{taskId}/run", RunBackgroundTaskAsync);
+        operatorGroup.MapPost("/buckets", CreateBucketAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}", DeleteBucketAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/settings", UpdateBucketSettingsAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/versioning", PutBucketVersioningAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/lifecycle", PutBucketLifecycleAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/lifecycle", DeleteBucketLifecycleAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/encryption", PutBucketEncryptionAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/encryption", DeleteBucketEncryptionAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/policy", PutPolicyAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/policy", DeletePolicyAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/objects", DeleteObjectAsync);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/batch-delete", BatchDeleteObjectsAsync);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/copy", CopyObjectAsync);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/presign-upload", PresignUpload);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/presign-download", PresignDownload);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/multipart/initiate", InitiateMultipartUploadAsync);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/multipart/presign-part", PresignMultipartPart);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/multipart/complete", CompleteMultipartUploadAsync);
+        operatorGroup.MapPost("/buckets/{bucketName}/objects/multipart/abort", AbortMultipartUploadAsync);
+
+        // Auditor routes: Admin, Auditor
+        var auditorGroup = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.Auditor);
+        auditorGroup.MapGet("/audit", AuditAsync);
+        auditorGroup.MapGet("/audit/verify", VerifyAuditChainAsync);
+
+        // Admin routes: Admin only
+        var adminGroup = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.Admin);
+        adminGroup.MapPut("/ec-profiles/{profileId}", SaveErasureCodingProfileAsync);
+        adminGroup.MapDelete("/ec-profiles/{profileId}", DeleteErasureCodingProfileAsync);
+        adminGroup.MapGet("/access-keys", AccessKeysAsync);
+        adminGroup.MapPost("/access-keys", CreateAccessKeyAsync);
+        adminGroup.MapDelete("/access-keys/{accessKey}", DeleteAccessKeyAsync);
+        adminGroup.MapPut("/access-keys/{accessKey}/status", SetAccessKeyStatusAsync);
+        adminGroup.MapGet("/access-keys/{accessKey}/policy", GetAccessKeyPolicyAsync);
+        adminGroup.MapPut("/access-keys/{accessKey}/policy", PutAccessKeyPolicyAsync);
+        adminGroup.MapDelete("/access-keys/{accessKey}/policy", DeleteAccessKeyPolicyAsync);
+        adminGroup.MapPost("/access-keys/{accessKey}/rotate", RotateAccessKeyAsync);
+        adminGroup.MapGet("/settings", SettingsAsync);
+        adminGroup.MapPut("/settings", UpdateSettingsAsync);
+
+        // Console IAM management routes: Admin only
+        var iamGroup = adminGroup.MapGroup("/iam");
+        iamGroup.MapGet("/users", ListIamUsersAsync);
+        iamGroup.MapPost("/users", CreateIamUserAsync);
+        iamGroup.MapGet("/users/{userName}", GetIamUserAsync);
+        iamGroup.MapDelete("/users/{userName}", DeleteIamUserAsync);
+        iamGroup.MapPost("/users/{userName}/access-keys", CreateIamUserAccessKeyAsync);
+        iamGroup.MapGet("/roles", ListIamRolesAsync);
+        iamGroup.MapPost("/roles", CreateIamRoleAsync);
+        iamGroup.MapGet("/roles/{roleName}", GetIamRoleAsync);
+        iamGroup.MapDelete("/roles/{roleName}", DeleteIamRoleAsync);
+        iamGroup.MapGet("/policies", ListIamPoliciesAsync);
+        iamGroup.MapGet("/policies/{policyName}", GetIamPolicyAsync);
+        iamGroup.MapPut("/policies/{policyName}", PutIamPolicyAsync);
+        iamGroup.MapDelete("/policies/{policyName}", DeleteIamPolicyAsync);
+        iamGroup.MapGet("/tenants", ListIamTenantsAsync);
+        iamGroup.MapPost("/tenants", CreateIamTenantAsync);
+        iamGroup.MapDelete("/tenants/{tenantId}", DeleteIamTenantAsync);
         return endpoints;
     }
 
@@ -83,6 +116,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         HttpContext context,
         LoginRequest? request,
         IConsoleStore consoleStore,
+        IIamStore iamStore,
         IOptions<ConsoleOptions> options,
         LoginAttemptTracker attempts,
         CancellationToken cancellationToken)
@@ -101,7 +135,22 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             return TooManyAttempts(context, status.RetryAfter);
         }
 
-        if (!ConsoleCredentials.Verify(configured, userName, password))
+        AuthenticatedConsoleUser? authenticated = null;
+        if (!ConsoleCredentials.TryAuthenticate(configured, userName, password, out authenticated))
+        {
+            var iamUser = await iamStore.AuthenticateConsoleUserAsync(userName, password, cancellationToken);
+            if (iamUser is { ConsoleRole: not null } && !string.IsNullOrWhiteSpace(iamUser.ConsolePasswordHash))
+            {
+                authenticated = new AuthenticatedConsoleUser(
+                    iamUser.UserName,
+                    iamUser.ConsoleRole.Value,
+                    ConsoleCredentials.ComputeUserSecurityStamp(iamUser.UserName, iamUser.ConsolePasswordHash, iamUser.ConsoleRole.Value),
+                    ConsoleCredentials.IamAuthSource,
+                    iamUser.TenantId);
+            }
+        }
+
+        if (authenticated is null)
         {
             status = attempts.RecordFailure(clientIp, userName, now, configured);
             await AppendAuditAsync(
@@ -121,12 +170,18 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
         attempts.RecordSuccess(clientIp, userName);
 
-        var claims = new[]
+        var claims = new List<Claim>
         {
-            new Claim(ClaimTypes.Name, configured.AdminUser),
-            new Claim(ClaimTypes.Role, "ConsoleAdmin"),
-            new Claim(ConsoleCredentials.SecurityStampClaim, ConsoleCredentials.ComputeSecurityStamp(configured))
+            new(ClaimTypes.Name, authenticated.UserName),
+            new(ClaimTypes.Role, authenticated.Role.ToString()),
+            new(ConsoleCredentials.SecurityStampClaim, authenticated.SecurityStamp),
+            new(ConsoleCredentials.AuthSourceClaim, authenticated.AuthSource)
         };
+        if (!string.IsNullOrWhiteSpace(authenticated.TenantId))
+        {
+            claims.Add(new Claim(ConsoleCredentials.TenantClaim, authenticated.TenantId));
+        }
+
         var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
         await context.SignInAsync(
             CookieAuthenticationDefaults.AuthenticationScheme,
@@ -137,8 +192,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
                 ExpiresUtc = DateTimeOffset.UtcNow.AddHours(Math.Clamp(configured.SessionHours, 1, 24))
             });
 
-        await AppendAuditAsync(consoleStore, configured.AdminUser, "auth.login", "console", "success", null, cancellationToken);
-        return Results.Ok(new SessionResponse(true, configured.AdminUser));
+        await AppendAuditAsync(consoleStore, authenticated.UserName, "auth.login", "console", "success", $"Role={authenticated.Role}.", cancellationToken);
+        return Results.Ok(new SessionResponse(true, authenticated.UserName, authenticated.Role.ToString()));
     }
 
     private static async Task<IResult> LogoutAsync(HttpContext context, IConsoleStore consoleStore, CancellationToken cancellationToken)
@@ -151,7 +206,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
     private static IResult Session(HttpContext context)
     {
-        return Results.Ok(new SessionResponse(true, Actor(context)));
+        var role = context.User.FindFirst(ClaimTypes.Role)?.Value ?? nameof(ConsoleUserRole.Admin);
+        return Results.Ok(new SessionResponse(true, Actor(context), role));
     }
 
     private static async Task<IResult> OverviewAsync(
@@ -890,10 +946,13 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         HttpContext context,
         CreateAccessKeyRequest request,
         IConsoleStore consoleStore,
+        IIamStore iamStore,
         CancellationToken cancellationToken)
     {
         ValidateOptionalPolicyJson(request.Policy);
-        var created = await consoleStore.CreateAccessKeyAsync(request.AccessKey, request.Policy, cancellationToken);
+        var created = !string.IsNullOrWhiteSpace(request.TenantId) || !string.IsNullOrWhiteSpace(request.UserName)
+            ? await iamStore.CreateTenantAccessKeyAsync(request.AccessKey, request.Policy, request.TenantId, request.UserName, cancellationToken)
+            : await consoleStore.CreateAccessKeyAsync(request.AccessKey, request.Policy, cancellationToken);
         var note = created.HasPolicy
             ? "Secret was returned once. Policy was attached."
             : "Secret was returned once.";
@@ -967,6 +1026,194 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         await consoleStore.DeleteAccessKeyPolicyAsync(accessKey, cancellationToken);
         await AppendAuditAsync(consoleStore, Actor(context), "access-key.policy.delete", accessKey, "success", null, cancellationToken);
         return Results.NoContent();
+    }
+
+    private static async Task<IResult> RotateAccessKeyAsync(
+        HttpContext context,
+        string accessKey,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var request = await IamEndpointRouteBuilderExtensions.ReadOptionalJsonAsync(
+            context,
+            MeansJsonContext.Default.RotateAccessKeyRequest,
+            cancellationToken);
+        var result = await consoleStore.RotateAccessKeyAsync(accessKey, request?.DisableOldKey ?? true, cancellationToken);
+        return Results.Ok(result);
+    }
+
+    private static async Task<IResult> ListIamUsersAsync(string? tenantId, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        var users = await iamStore.ListUsersAsync(tenantId, cancellationToken);
+        return Results.Ok(users.Select(IamUserDto.From).ToArray());
+    }
+
+    private static async Task<IResult> CreateIamUserAsync(
+        HttpContext context,
+        CreateIamUserRequest request,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var created = await iamStore.CreateUserAsync(
+            request.UserName,
+            request.TenantId,
+            request.AttachedPolicies,
+            request.InlinePolicyJson,
+            request.ConsoleRole,
+            request.ConsolePassword,
+            cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.user.create", created.UserName, "success", created.TenantId, cancellationToken);
+        return Results.Created($"/api/console/iam/users/{created.UserName}", IamUserDto.From(created));
+    }
+
+    private static async Task<IResult> GetIamUserAsync(string userName, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        var user = await iamStore.GetUserAsync(userName, cancellationToken)
+            ?? throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM user '{userName}' does not exist.", 404);
+        return Results.Ok(IamUserDto.From(user));
+    }
+
+    private static async Task<IResult> DeleteIamUserAsync(
+        HttpContext context,
+        string userName,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        await iamStore.DeleteUserAsync(userName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.user.delete", userName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> CreateIamUserAccessKeyAsync(
+        HttpContext context,
+        string userName,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var request = await IamEndpointRouteBuilderExtensions.ReadOptionalJsonAsync(
+            context,
+            MeansJsonContext.Default.CreateUserAccessKeyRequest,
+            cancellationToken);
+        var created = await iamStore.CreateUserAccessKeyAsync(userName, request?.AccessKey, request?.PolicyJson, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.access-key.create", created.AccessKey, "success", $"User={userName}", cancellationToken);
+        return Results.Created($"/api/console/access-keys/{created.AccessKey}", created);
+    }
+
+    private static async Task<IResult> ListIamRolesAsync(string? tenantId, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        return Results.Ok(await iamStore.ListRolesAsync(tenantId, cancellationToken));
+    }
+
+    private static async Task<IResult> CreateIamRoleAsync(
+        HttpContext context,
+        CreateIamRoleRequest request,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var created = await iamStore.CreateRoleAsync(
+            request.RoleName,
+            request.AssumeRolePolicyJson,
+            request.TenantId,
+            request.AttachedPolicies,
+            request.InlinePolicyJson,
+            request.MaxSessionDurationSeconds ?? 3600,
+            cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.role.create", created.RoleName, "success", created.TenantId, cancellationToken);
+        return Results.Created($"/api/console/iam/roles/{created.RoleName}", created);
+    }
+
+    private static async Task<IResult> GetIamRoleAsync(string roleName, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        var role = await iamStore.GetRoleAsync(roleName, cancellationToken)
+            ?? throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM role '{roleName}' does not exist.", 404);
+        return Results.Ok(role);
+    }
+
+    private static async Task<IResult> DeleteIamRoleAsync(
+        HttpContext context,
+        string roleName,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        await iamStore.DeleteRoleAsync(roleName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.role.delete", roleName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ListIamPoliciesAsync(string? tenantId, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        return Results.Ok(await iamStore.ListPoliciesAsync(tenantId, cancellationToken));
+    }
+
+    private static async Task<IResult> GetIamPolicyAsync(string policyName, IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        var policy = await iamStore.GetIamPolicyAsync(policyName, cancellationToken)
+            ?? throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM policy '{policyName}' does not exist.", 404);
+        return Results.Ok(policy);
+    }
+
+    private static async Task<IResult> PutIamPolicyAsync(
+        HttpContext context,
+        string policyName,
+        PutIamPolicyRequest request,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var saved = await iamStore.PutIamPolicyAsync(policyName, request.PolicyJson, request.TenantId, request.Description, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.policy.put", saved.PolicyName, "success", saved.TenantId, cancellationToken);
+        return Results.Ok(saved);
+    }
+
+    private static async Task<IResult> DeleteIamPolicyAsync(
+        HttpContext context,
+        string policyName,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        await iamStore.DeleteIamPolicyAsync(policyName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.policy.delete", policyName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> ListIamTenantsAsync(IIamStore iamStore, CancellationToken cancellationToken)
+    {
+        return Results.Ok(await iamStore.ListTenantsAsync(cancellationToken));
+    }
+
+    private static async Task<IResult> CreateIamTenantAsync(
+        HttpContext context,
+        CreateIamTenantRequest request,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var created = await iamStore.CreateTenantAsync(request.TenantId, request.Name, request.Description, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.tenant.create", created.TenantId, "success", created.Name, cancellationToken);
+        return Results.Created($"/api/console/iam/tenants/{created.TenantId}", created);
+    }
+
+    private static async Task<IResult> DeleteIamTenantAsync(
+        HttpContext context,
+        string tenantId,
+        IIamStore iamStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        await iamStore.DeleteTenantAsync(tenantId, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "iam.tenant.delete", tenantId, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> VerifyAuditChainAsync(IConsoleStore consoleStore, CancellationToken cancellationToken)
+    {
+        return Results.Ok(await consoleStore.VerifyAuditChainAsync(cancellationToken));
     }
 
     private static void ValidateOptionalPolicyJson(string? policy)
@@ -1393,7 +1640,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
 public sealed record LoginRequest(string UserName, string Password);
 
-public sealed record SessionResponse(bool Authenticated, string UserName);
+public sealed record SessionResponse(bool Authenticated, string UserName, string Role = "Admin");
 
 public sealed record OverviewResponse(
     long BucketCount,
@@ -1550,7 +1797,7 @@ public sealed record CompletedMultipartPartConsoleRequest(int PartNumber, string
 
 public sealed record AbortMultipartConsoleRequest(string Key, string UploadId);
 
-public sealed record CreateAccessKeyRequest(string? AccessKey, string? Policy = null);
+public sealed record CreateAccessKeyRequest(string? AccessKey, string? Policy = null, string? TenantId = null, string? UserName = null);
 
 public sealed record SetAccessKeyStatusRequest(bool Enabled);
 

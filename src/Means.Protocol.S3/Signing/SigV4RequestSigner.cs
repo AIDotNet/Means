@@ -33,6 +33,16 @@ public static class SigV4RequestSigner
         request.Headers.TryAddWithoutValidation("x-amz-content-sha256", payloadHash);
 
         var signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+        if (!string.IsNullOrEmpty(credentials.SessionToken))
+        {
+            request.Headers.Remove("x-amz-security-token");
+            request.Headers.TryAddWithoutValidation("x-amz-security-token", credentials.SessionToken);
+            signedHeaders = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token";
+        }
+        else if (request.Headers.Contains("x-amz-security-token"))
+        {
+            signedHeaders = "host;x-amz-content-sha256;x-amz-date;x-amz-security-token";
+        }
         var headers = BuildHeaderLookup(request);
         var query = QueryCollectionFromUri(request.RequestUri);
         var canonicalRequest = SigV4CanonicalRequest.Build(
@@ -63,6 +73,10 @@ public static class SigV4RequestSigner
         query["X-Amz-Date"] = new StringValues(amzDate);
         query["X-Amz-Expires"] = new StringValues(((int)expires.TotalSeconds).ToString(CultureInfo.InvariantCulture));
         query["X-Amz-SignedHeaders"] = new StringValues("host");
+        if (!string.IsNullOrEmpty(credentials.SessionToken))
+        {
+            query["X-Amz-Security-Token"] = new StringValues(credentials.SessionToken);
+        }
 
         var headers = new Dictionary<string, string>(StringComparer.Ordinal)
         {

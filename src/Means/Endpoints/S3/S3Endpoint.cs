@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Means.Core;
+using Means.Endpoints.Sts;
 using Means.Protocol.S3;
 using Microsoft.Extensions.Options;
 
@@ -31,6 +32,7 @@ public static class S3Endpoint
         IBucketEncryptionStore encryptionStore,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
+        IIamStore iamStore,
         IConsoleStore consoleStore,
         BucketPolicyEvaluator policyEvaluator,
         SigV4RequestVerifier verifier,
@@ -47,8 +49,21 @@ public static class S3Endpoint
         try
         {
             address = S3AddressResolver.Resolve(context.Request, addressing);
+            if (address.BucketName is null
+                && await StsEndpointRouteBuilderExtensions.TryHandleStsFromS3RootAsync(
+                    context,
+                    accessKeys,
+                    iamStore,
+                    consoleStore,
+                    policyEvaluator,
+                    verifier,
+                    cancellationToken))
+            {
+                return;
+            }
+
             isListOperation = IsListOperation(context, address);
-            var authorizer = new S3RequestAuthorizer(accessKeys, policies, policyEvaluator, verifier);
+            var authorizer = new S3RequestAuthorizer(accessKeys, iamStore, store, policies, policyEvaluator, verifier);
 
             if (HttpMethods.IsOptions(context.Request.Method) && address.BucketName is not null)
             {
@@ -68,6 +83,7 @@ public static class S3Endpoint
                 string.IsNullOrWhiteSpace(addressing.Region) ? "us-east-1" : addressing.Region.Trim(),
                 store,
                 encryptionStore,
+                iamStore,
                 consoleStore,
                 authorizer,
                 cancellationToken);

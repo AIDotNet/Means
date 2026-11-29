@@ -85,6 +85,12 @@ public sealed class XlFsOptions
     public long HotObjectCacheMaxObjectBytes { get; set; } = 1L * 1024 * 1024;
 
     public int ReplicaRepairMaxAttempts { get; set; } = 5;
+
+    /// <summary>
+    /// Optional path to an append-only NDJSON audit log file sink.
+    /// When configured, each hash-chained audit entry is also appended as a single JSON line.
+    /// </summary>
+    public string? AuditLogFilePath { get; set; }
 }
 
 public static class XlMetaSyncModes

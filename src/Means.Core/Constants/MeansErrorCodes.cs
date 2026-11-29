@@ -11,6 +11,8 @@ public static class MeansErrorCodes
     public const string BucketNotEmpty = "BucketNotEmpty";
     public const string EntityTooLarge = "EntityTooLarge";
     public const string EntityTooSmall = "EntityTooSmall";
+    public const string EntityAlreadyExists = "EntityAlreadyExists";
+    public const string ExpiredToken = "ExpiredToken";
     public const string IncompleteBody = "IncompleteBody";
     public const string InvalidArgument = "InvalidArgument";
     public const string InvalidDigest = "InvalidDigest";
@@ -19,9 +21,11 @@ public static class MeansErrorCodes
     public const string InvalidRange = "InvalidRange";
     public const string InvalidRequest = "InvalidRequest";
     public const string InvalidTag = "InvalidTag";
+    public const string InvalidToken = "InvalidToken";
     public const string MalformedXML = "MalformedXML";
     public const string NoSuchCORSConfiguration = "NoSuchCORSConfiguration";
     public const string NoSuchBucket = "NoSuchBucket";
+    public const string NoSuchEntity = "NoSuchEntity";
     public const string NoSuchKey = "NoSuchKey";
     public const string NoSuchLifecycleConfiguration = "NoSuchLifecycleConfiguration";
     public const string NoSuchUpload = "NoSuchUpload";
@@ -32,5 +36,6 @@ public static class MeansErrorCodes
     public const string ServerSideEncryptionConfigurationNotFoundError = "ServerSideEncryptionConfigurationNotFoundError";
     public const string SignatureDoesNotMatch = "SignatureDoesNotMatch";
     public const string SlowDown = "SlowDown";
+    public const string ValidationError = "ValidationError";
     public const string XAmzContentChecksumMismatch = "XAmzContentChecksumMismatch";
 }

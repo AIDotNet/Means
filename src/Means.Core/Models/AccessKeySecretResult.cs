@@ -9,4 +9,6 @@ public sealed record AccessKeySecretResult(
     string SecretKey,
     bool Enabled,
     DateTimeOffset CreatedAt,
-    bool HasPolicy = false);
+    bool HasPolicy = false,
+    string? TenantId = null,
+    string? UserName = null);

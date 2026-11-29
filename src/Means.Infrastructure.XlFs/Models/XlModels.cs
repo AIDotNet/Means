@@ -71,7 +71,7 @@ public sealed record XlObjectRecord(
     string? ContentDisposition,
     ObjectEncryptionMetadata? Encryption = null);
 
-public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt);
+public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt, string? TenantId = null);
 
 public sealed record XlMultipartUploadRecord(
     string BucketName,
@@ -119,7 +119,9 @@ public sealed record XlAccessKeyRecord(
     string SecretKey,
     bool Enabled,
     DateTimeOffset CreatedAt,
-    string? PolicyJson = null);
+    string? PolicyJson = null,
+    string? TenantId = null,
+    string? UserName = null);
 
 public sealed record XlStoragePoolRecord(
     string PoolId,
@@ -153,6 +155,16 @@ public sealed record XlRequestMetricAggregate(
 [JsonSerializable(typeof(XlStoragePoolRecord))]
 [JsonSerializable(typeof(XlRequestMetricAggregate))]
 [JsonSerializable(typeof(AuditEntry))]
+[JsonSerializable(typeof(AuditChainVerificationResult))]
+[JsonSerializable(typeof(AccessKeyRotationResult))]
+[JsonSerializable(typeof(AccessKeySecretResult))]
+[JsonSerializable(typeof(ConsoleUserRole))]
+[JsonSerializable(typeof(ConsoleUserAccount))]
+[JsonSerializable(typeof(IamTenant))]
+[JsonSerializable(typeof(IamUser))]
+[JsonSerializable(typeof(IamRole))]
+[JsonSerializable(typeof(IamPolicy))]
+[JsonSerializable(typeof(StsSessionCredential))]
 [JsonSerializable(typeof(BucketCorsConfiguration))]
 [JsonSerializable(typeof(BucketEncryptionConfiguration))]
 [JsonSerializable(typeof(BucketLifecycleConfiguration))]
