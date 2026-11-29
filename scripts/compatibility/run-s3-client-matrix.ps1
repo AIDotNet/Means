@@ -3,7 +3,8 @@
     [string]$Bucket = "means-compat",
     [string]$AccessKey = "meansadmin",
     [string]$SecretKey = "meansadminsecret",
-    [string]$Region = "us-east-1"
+    [string]$Region = "us-east-1",
+    [switch]$SkipJsSdk
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,29 +37,80 @@ if (Get-Command aws -ErrorAction SilentlyContinue) {
     Add-Result "aws-cli" "skipped" "aws command not found"
 }
 
-if (Get-Command python -ErrorAction SilentlyContinue) {
+if (-not $SkipJsSdk) {
+    $jsMatrixScript = Join-Path $PSScriptRoot "run-aws-sdk-v3-matrix.mjs"
+    if (-not (Test-Path $jsMatrixScript)) {
+        Add-Result "aws-sdk-js-v3" "skipped" "run-aws-sdk-v3-matrix.mjs not found"
+    } elseif (Get-Command node -ErrorAction SilentlyContinue) {
+        try {
+            $jsOutput = & node $jsMatrixScript --endpoint $Endpoint --access-key $AccessKey --secret-key $SecretKey --region $Region --json 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Add-Result "aws-sdk-js-v3" "passed"
+            } elseif (($jsOutput | Out-String) -match "Unable to resolve '@aws-sdk/client-s3'") {
+                Add-Result "aws-sdk-js-v3" "skipped" "@aws-sdk/client-s3 not installed (run npm ci in SDKs/examples/typescript)"
+            } else {
+                Add-Result "aws-sdk-js-v3" "failed" ($jsOutput | Out-String).Trim()
+            }
+        } catch {
+            Add-Result "aws-sdk-js-v3" "failed" $_.Exception.Message
+        }
+    } else {
+        Add-Result "aws-sdk-js-v3" "skipped" "node command not found"
+    }
+}
+
+$pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue
+if (-not $pythonCmd) {
+    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+}
+
+if ($pythonCmd) {
     $script = @"
-import os, sys
+import sys, urllib.request
 try:
     import boto3
+    from botocore.config import Config
 except Exception as exc:
     print(f'boto3 unavailable: {exc}')
     sys.exit(2)
-s3 = boto3.client('s3', endpoint_url='$Endpoint', aws_access_key_id='$AccessKey', aws_secret_access_key='$SecretKey', region_name='$Region')
-s3.put_object(Bucket='$Bucket', Key='boto3.txt', Body=b'boto3')
-s3.head_object(Bucket='$Bucket', Key='boto3.txt')
+
+s3 = boto3.client(
+    's3',
+    endpoint_url='$Endpoint',
+    aws_access_key_id='$AccessKey',
+    aws_secret_access_key='$SecretKey',
+    region_name='$Region',
+    config=Config(s3={'addressing_style': 'path'}),
+)
+try:
+    s3.create_bucket(Bucket='$Bucket')
+except Exception:
+    pass
+s3.put_object(Bucket='$Bucket', Key='boto3.txt', Body=b'boto3-compat-payload', ContentType='text/plain')
+head = s3.head_object(Bucket='$Bucket', Key='boto3.txt')
+assert head['ContentLength'] == len(b'boto3-compat-payload')
+listed = s3.list_objects_v2(Bucket='$Bucket', Prefix='boto3')
+assert any(obj['Key'] == 'boto3.txt' for obj in listed.get('Contents', []))
+presigned = s3.generate_presigned_url('get_object', Params={'Bucket': '$Bucket', 'Key': 'boto3.txt'}, ExpiresIn=300)
+with urllib.request.urlopen(presigned) as resp:
+    assert resp.status == 200
+    assert resp.read() == b'boto3-compat-payload'
 s3.delete_object(Bucket='$Bucket', Key='boto3.txt')
 "@
     try {
-        $script | python -
-        if ($LASTEXITCODE -eq 2) { Add-Result "boto3" "skipped" "boto3 module not installed" }
-        elseif ($LASTEXITCODE -eq 0) { Add-Result "boto3" "passed" }
-        else { Add-Result "boto3" "failed" "python exited with $LASTEXITCODE" }
+        $pyOutput = $script | & $pythonCmd.Source - 2>&1
+        if ($LASTEXITCODE -eq 2) {
+            Add-Result "boto3" "skipped" "boto3 module not installed"
+        } elseif ($LASTEXITCODE -eq 0) {
+            Add-Result "boto3" "passed"
+        } else {
+            Add-Result "boto3" "failed" "python exited with ${LASTEXITCODE}: $(($pyOutput | Out-String).Trim())"
+        }
     } catch {
         Add-Result "boto3" "failed" $_.Exception.Message
     }
 } else {
-    Add-Result "boto3" "skipped" "python command not found"
+    Add-Result "boto3" "skipped" "python/python3 command not found"
 }
 
 foreach ($tool in @("rclone", "mc", "s3fs")) {
@@ -69,5 +121,16 @@ foreach ($tool in @("rclone", "mc", "s3fs")) {
     }
 }
 
-try { aws --endpoint-url $Endpoint s3api delete-bucket --bucket $Bucket | Out-Null } catch {}
+try {
+    if (Get-Command aws -ErrorAction SilentlyContinue) {
+        aws --endpoint-url $Endpoint s3api delete-bucket --bucket $Bucket | Out-Null
+    }
+} catch {}
+
 $results | ConvertTo-Json -Depth 4
+
+$failedSuites = @($results.GetEnumerator() | Where-Object { $_.Value.status -eq "failed" })
+if ($failedSuites.Count -gt 0) {
+    Write-Error "S3 compatibility matrix failed for: $(($failedSuites | ForEach-Object { $_.Key }) -join ', ')"
+    exit 1
+}

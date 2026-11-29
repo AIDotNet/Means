@@ -2,33 +2,65 @@
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - 'src/Means/Endpoints/S3/**'
+      - 'src/Means.Protocol.S3/**'
+      - 'tests/Means.IntegrationTests/AwsSdkCompatibilityTests.cs'
+      - 'scripts/compatibility/**'
+      - '.github/workflows/s3-compatibility.yml'
 
 jobs:
-  aws-cli-smoke:
+  s3-sdk-matrix:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install AWS CLI
-        run: sudo apt-get update && sudo apt-get install -y awscli
-      - name: Build server
-        run: dotnet build Means.slnx
+          cache: npm
+          cache-dependency-path: SDKs/examples/typescript/package-lock.json
+      - name: Install AWS CLI and boto3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y awscli python3-boto3
+      - name: Install AWS SDK for JavaScript v3 dependencies
+        working-directory: SDKs/examples/typescript
+        run: npm ci --no-audit --no-fund
+      - name: Build solution
+        run: dotnet build Means.slnx --nologo
+      - name: Official AWS SDK for .NET (AWSSDK.S3) matrix
+        run: dotnet test tests/Means.IntegrationTests --no-build --filter AwsSdkCompatibilityTests --nologo
       - name: Start Means
         run: |
           export ASPNETCORE_ENVIRONMENT=Development
-          dotnet run --project src/Means/Means.csproj --urls http://127.0.0.1:5000 > means.log 2>&1 &
+          dotnet run --no-build --project src/Means/Means.csproj --urls http://127.0.0.1:5000 > means.log 2>&1 &
           echo $! > means.pid
           for i in $(seq 1 60); do
-            curl -fsS http://127.0.0.1:5000/metrics && exit 0
+            curl -fsS http://127.0.0.1:5000/metrics >/dev/null && exit 0
             sleep 1
           done
           cat means.log
           exit 1
-      - name: AWS CLI smoke
+      - name: AWS SDK for JavaScript v3 matrix
+        run: node scripts/compatibility/run-aws-sdk-v3-matrix.mjs --endpoint http://127.0.0.1:5000/s3
+      - name: AWS CLI and boto3 matrix
         shell: pwsh
-        run: ./scripts/compatibility/run-s3-client-matrix.ps1 -Endpoint http://127.0.0.1:5000/s3
+        run: ./scripts/compatibility/run-s3-client-matrix.ps1 -Endpoint http://127.0.0.1:5000/s3 -SkipJsSdk
+      - name: Stop Means
+        if: always()
+        run: |
+          if [ -f means.pid ]; then
+            kill "$(cat means.pid)" 2>/dev/null || true
+          fi
+      - name: Dump Means logs on failure
+        if: failure()
+        run: |
+          if [ -f means.log ]; then
+            tail -n 200 means.log
+          fi

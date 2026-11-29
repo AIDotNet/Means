@@ -267,6 +267,33 @@ public static partial class StructuredRequestLoggingMiddleware
                 return HttpMethods.IsPut(method) ? "PutBucketVersioning" : "GetBucketVersioning";
             }
 
+            if (query.ContainsKey("encryption"))
+            {
+                return method switch
+                {
+                    "GET" => "GetBucketEncryption",
+                    "PUT" => "PutBucketEncryption",
+                    "DELETE" => "DeleteBucketEncryption",
+                    _ => "BucketEncryption" + method
+                };
+            }
+
+            if (query.ContainsKey("replication"))
+            {
+                return method switch
+                {
+                    "GET" => "GetBucketReplication",
+                    "PUT" => "PutBucketReplication",
+                    "DELETE" => "DeleteBucketReplication",
+                    _ => "BucketReplication" + method
+                };
+            }
+
+            if (query.ContainsKey("object-lock"))
+            {
+                return HttpMethods.IsPut(method) ? "PutObjectLockConfiguration" : "GetObjectLockConfiguration";
+            }
+
             if (query.ContainsKey("lifecycle"))
             {
                 return method switch
@@ -353,6 +380,16 @@ public static partial class StructuredRequestLoggingMiddleware
                 "DELETE" => "DeleteObjectTagging",
                 _ => "ObjectTagging" + method
             };
+        }
+
+        if (query.ContainsKey("retention"))
+        {
+            return HttpMethods.IsPut(method) ? "PutObjectRetention" : "GetObjectRetention";
+        }
+
+        if (query.ContainsKey("legal-hold"))
+        {
+            return HttpMethods.IsPut(method) ? "PutObjectLegalHold" : "GetObjectLegalHold";
         }
 
         if (query.ContainsKey("uploads") && HttpMethods.IsPost(method))
