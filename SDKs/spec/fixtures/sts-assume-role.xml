@@ -1,0 +1,17 @@
+<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <AssumedRoleUser>
+      <AssumedRoleId>AROAEXAMPLE123456:analytics-session</AssumedRoleId>
+      <Arn>arn:aws:sts::means:assumed-role/readonly-role/analytics-session</Arn>
+    </AssumedRoleUser>
+    <Credentials>
+      <AccessKeyId>ASIAEXAMPLE123456789</AccessKeyId>
+      <SecretAccessKey>wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY</SecretAccessKey>
+      <SessionToken>FwoGZXIvYXdzEBYaDEXAMPLETOKEN==</SessionToken>
+      <Expiration>2026-05-08T01:00:00.000Z</Expiration>
+    </Credentials>
+  </AssumeRoleResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-0000-0000-000000000001</RequestId>
+  </ResponseMetadata>
+</AssumeRoleResponse>

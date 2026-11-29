@@ -12,6 +12,7 @@ import {
   type MeansRequestSigner,
   type PutObjectInput,
   type PutObjectResult,
+  type StsCredentials,
   type UploadObjectMultipartInput
 } from "@means/sdk";
 import { createHash, createHmac } from "node:crypto";
@@ -24,6 +25,7 @@ export * from "@means/sdk";
 export interface MeansCredentials {
   accessKey: string;
   secretKey: string;
+  sessionToken?: string;
 }
 
 export interface SigV4SignerOptions {
@@ -243,13 +245,20 @@ export class SigV4Signer implements MeansRequestSigner {
     const headers = new Headers(request.headers);
     headers.set("x-amz-date", amzDate);
     headers.set("x-amz-content-sha256", "UNSIGNED-PAYLOAD");
+    if (this.credentials.sessionToken) {
+      headers.set("x-amz-security-token", this.credentials.sessionToken);
+    }
 
-    const signedHeaders = "host;x-amz-content-sha256;x-amz-date";
+    const headerLookup = buildHeaderLookup(request.url, headers);
+    const signedHeaders = Object.keys(headerLookup)
+      .filter((name) => name === "host" || name.startsWith("x-amz-"))
+      .sort()
+      .join(";");
     const canonicalRequest = buildCanonicalRequest({
       method: request.method,
       pathname: request.url.pathname,
       searchParams: request.url.searchParams,
-      headers: buildHeaderLookup(request.url, headers),
+      headers: headerLookup,
       signedHeaders,
       payloadHash: "UNSIGNED-PAYLOAD",
       includeSignature: true
@@ -288,6 +297,9 @@ export class SigV4Signer implements MeansRequestSigner {
     query.set("X-Amz-Date", amzDate);
     query.set("X-Amz-Expires", expiresSeconds.toString());
     query.set("X-Amz-SignedHeaders", "host");
+    if (this.credentials.sessionToken) {
+      query.set("X-Amz-Security-Token", this.credentials.sessionToken);
+    }
 
     const canonicalRequest = buildCanonicalRequest({
       method,
@@ -345,6 +357,14 @@ export function createSigV4Signer(options: SigV4SignerOptions): SigV4Signer {
 
 export function createMeansNodeClient(options: MeansNodeClientOptions): MeansNodeClient {
   return new MeansNodeClient(options);
+}
+
+export function fromStsCredentials(credentials: StsCredentials): MeansCredentials {
+  return {
+    accessKey: credentials.accessKeyId,
+    secretKey: credentials.secretAccessKey,
+    sessionToken: credentials.sessionToken
+  };
 }
 
 export function buildSignedObjectUrl(options: BuildObjectUrlOptions): URL {

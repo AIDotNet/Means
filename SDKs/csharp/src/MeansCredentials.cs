@@ -36,7 +36,7 @@ public sealed class MeansCredentials
     public string SecretKey { get; }
 
     /// <summary>
-    /// Optional session token. Means v1 does not require this for long-lived access keys.
+    /// Optional STS session token sent via <c>x-amz-security-token</c> (or <c>X-Amz-Security-Token</c> for presigned URLs).
     /// </summary>
     public string? SessionToken { get; }
 }

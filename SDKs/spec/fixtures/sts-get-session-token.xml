@@ -1,0 +1,13 @@
+<GetSessionTokenResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <GetSessionTokenResult>
+    <Credentials>
+      <AccessKeyId>ASIAEXAMPLE987654321</AccessKeyId>
+      <SecretAccessKey>wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLESESSION</SecretAccessKey>
+      <SessionToken>FwoGZXIvYXdzEBYaDEXAMPLESESSIONTOKEN==</SessionToken>
+      <Expiration>2026-05-08T01:00:00.000Z</Expiration>
+    </Credentials>
+  </GetSessionTokenResult>
+  <ResponseMetadata>
+    <RequestId>00000000-0000-0000-0000-000000000002</RequestId>
+  </ResponseMetadata>
+</GetSessionTokenResponse>

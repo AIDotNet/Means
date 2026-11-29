@@ -20,6 +20,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Means.Protocol.S3\Means.Protocol.S3.csproj" />
+    <ProjectReference Include="..\..\SDKs\csharp\Means.Client.csproj" />
   </ItemGroup>
 
 </Project>

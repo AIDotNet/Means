@@ -18,6 +18,8 @@ authentication:
       - sigv4-header
       - sigv4-query
       - anonymous-policy
+    sessionTokenHeader: x-amz-security-token
+    sessionTokenQueryParam: X-Amz-Security-Token
     presign:
       maxExpiresSeconds: 604800
   browser:
@@ -48,6 +50,8 @@ operations:
     method: PUT
     path: "/{bucket}"
     auth: signed
+    requestHeaders:
+      x-amz-bucket-object-lock-enabled: optional
   headBucket:
     method: HEAD
     path: "/{bucket}"
@@ -204,6 +208,9 @@ operations:
       Content-Type: optional
       Cache-Control: optional
       Content-Disposition: optional
+      x-amz-object-lock-mode: optional
+      x-amz-object-lock-retain-until-date: optional
+      x-amz-object-lock-legal-hold: optional
       x-amz-meta-*: optional
     responseHeaders:
       ETag: required
@@ -221,6 +228,9 @@ operations:
       Accept-Ranges: required
       Content-Encoding: optional
       Vary: optional
+      x-amz-object-lock-mode: optional
+      x-amz-object-lock-retain-until-date: optional
+      x-amz-object-lock-legal-hold: optional
       x-amz-meta-*: optional
   headObject:
     method: HEAD
@@ -234,12 +244,17 @@ operations:
       Content-Length: required
       Content-Type: required
       Accept-Ranges: required
+      x-amz-object-lock-mode: optional
+      x-amz-object-lock-retain-until-date: optional
+      x-amz-object-lock-legal-hold: optional
       x-amz-meta-*: optional
   deleteObject:
     method: DELETE
     path: "/{bucket}/{key}"
     query:
       versionId: optional
+    requestHeaders:
+      x-amz-bypass-governance-retention: optional
     auth: signed-or-policy
   getObjectTagging:
     method: GET
@@ -409,13 +424,158 @@ operations:
       partNumber: required
       uploadId: required
     auth: local-signing
+  getObjectLockConfiguration:
+    method: GET
+    path: "/{bucket}"
+    query:
+      object-lock: ""
+    auth: signed
+    responseXml: ObjectLockConfiguration
+  putObjectLockConfiguration:
+    method: PUT
+    path: "/{bucket}"
+    query:
+      object-lock: ""
+    auth: signed
+    requestXml: ObjectLockConfiguration
+  getObjectRetention:
+    method: GET
+    path: "/{bucket}/{key}"
+    query:
+      retention: ""
+      versionId: optional
+    auth: signed-or-policy
+    responseXml: Retention
+  putObjectRetention:
+    method: PUT
+    path: "/{bucket}/{key}"
+    query:
+      retention: ""
+      versionId: optional
+    requestHeaders:
+      x-amz-bypass-governance-retention: optional
+    auth: signed-or-policy
+    requestXml: Retention
+  getObjectLegalHold:
+    method: GET
+    path: "/{bucket}/{key}"
+    query:
+      legal-hold: ""
+      versionId: optional
+    auth: signed-or-policy
+    responseXml: LegalHold
+  putObjectLegalHold:
+    method: PUT
+    path: "/{bucket}/{key}"
+    query:
+      legal-hold: ""
+      versionId: optional
+    auth: signed-or-policy
+    requestXml: LegalHold
+  assumeRole:
+    method: POST
+    path: "/sts"
+    contentType: application/x-www-form-urlencoded
+    formFields:
+      Action: AssumeRole
+      Version: "2011-06-15"
+      RoleArn: required
+      RoleSessionName: required
+      DurationSeconds: optional
+      Policy: optional
+    auth: signed
+    responseXml: AssumeRoleResponse
+  getSessionToken:
+    method: POST
+    path: "/sts"
+    contentType: application/x-www-form-urlencoded
+    formFields:
+      Action: GetSessionToken
+      Version: "2011-06-15"
+      DurationSeconds: optional
+    auth: signed
+    responseXml: GetSessionTokenResponse
+  listIamUsers:
+    method: GET
+    path: "/api/iam/users"
+    query:
+      tenantId: optional
+    auth: signed
+    responseContentType: application/json
+  createIamUser:
+    method: POST
+    path: "/api/iam/users"
+    auth: signed
+    requestContentType: application/json
+    responseContentType: application/json
+  getIamUser:
+    method: GET
+    path: "/api/iam/users/{userName}"
+    auth: signed
+    responseContentType: application/json
+  deleteIamUser:
+    method: DELETE
+    path: "/api/iam/users/{userName}"
+    auth: signed
+  listIamRoles:
+    method: GET
+    path: "/api/iam/roles"
+    query:
+      tenantId: optional
+    auth: signed
+    responseContentType: application/json
+  createIamRole:
+    method: POST
+    path: "/api/iam/roles"
+    auth: signed
+    requestContentType: application/json
+    responseContentType: application/json
+  getIamRole:
+    method: GET
+    path: "/api/iam/roles/{roleName}"
+    auth: signed
+    responseContentType: application/json
+  deleteIamRole:
+    method: DELETE
+    path: "/api/iam/roles/{roleName}"
+    auth: signed
+  listIamPolicies:
+    method: GET
+    path: "/api/iam/policies"
+    query:
+      tenantId: optional
+    auth: signed
+    responseContentType: application/json
+  getIamPolicy:
+    method: GET
+    path: "/api/iam/policies/{policyName}"
+    auth: signed
+    responseContentType: application/json
+  putIamPolicy:
+    method: PUT
+    path: "/api/iam/policies/{policyName}"
+    auth: signed
+    requestContentType: application/json
+    responseContentType: application/json
+  deleteIamPolicy:
+    method: DELETE
+    path: "/api/iam/policies/{policyName}"
+    auth: signed
+  rotateAccessKey:
+    method: POST
+    path: "/api/iam/access-keys/{accessKey}/rotate"
+    auth: signed
+    requestContentType: application/json
+    responseContentType: application/json
 errors:
   - AccessDenied
   - BucketAlreadyExists
   - BucketNotEmpty
   - EntityTooLarge
   - EntityTooSmall
+  - ExpiredToken
   - InvalidArgument
+  - InvalidObjectState
   - InvalidPart
   - InvalidPartOrder
   - InvalidRange
@@ -428,6 +588,7 @@ errors:
   - NoSuchUpload
   - NoSuchVersion
   - NotImplemented
+  - ObjectLockConfigurationNotFoundError
   - PreconditionFailed
   - SignatureDoesNotMatch
 multipartUpload:
@@ -534,3 +695,27 @@ compression:
   etag:
     original: strong-md5
     compressed: weak-with-encoding-suffix
+objectLock:
+  modes:
+    - GOVERNANCE
+    - COMPLIANCE
+  legalHoldStatuses:
+    - ON
+    - OFF
+  bucketEnableHeader: x-amz-bucket-object-lock-enabled
+  bypassGovernanceHeader: x-amz-bypass-governance-retention
+  objectHeaders:
+    - x-amz-object-lock-mode
+    - x-amz-object-lock-retain-until-date
+    - x-amz-object-lock-legal-hold
+sts:
+  endpointPath: "/sts"
+  version: "2011-06-15"
+  actions:
+    - AssumeRole
+    - GetSessionToken
+  xmlNamespace: "https://sts.amazonaws.com/doc/2011-06-15/"
+iam:
+  basePath: "/api/iam"
+  contentType: application/json
+  auth: sigv4-header

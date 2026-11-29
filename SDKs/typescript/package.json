@@ -9,6 +9,7 @@
   ],
   "scripts": {
     "build": "npm run build -w @means/sdk && npm run build -w @means/sdk-node",
+    "test": "npm run build && node --test tests/*.test.mjs",
     "clean": "npm run clean -w @means/sdk && npm run clean -w @means/sdk-node"
   },
   "devDependencies": {

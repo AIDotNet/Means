@@ -275,6 +275,112 @@ internal static class S3XmlParser
         return result;
     }
 
+    internal static ObjectLockConfiguration ParseObjectLockConfiguration(string xml)
+    {
+        var document = XDocument.Parse(xml);
+        var root = document.Root ?? throw new InvalidOperationException("ObjectLockConfiguration response did not contain a root element.");
+        var configuration = new ObjectLockConfiguration
+        {
+            ObjectLockEnabled = EmptyToNull(ElementValue(root, "ObjectLockEnabled")) ?? "Enabled"
+        };
+
+        var ruleElement = root.Elements().FirstOrDefault(element => element.Name.LocalName == "Rule");
+        var retentionElement = ruleElement?.Elements().FirstOrDefault(element => element.Name.LocalName == "DefaultRetention");
+        if (retentionElement is not null)
+        {
+            configuration.Rule = new ObjectLockRule
+            {
+                DefaultRetention = new ObjectLockDefaultRetention
+                {
+                    Mode = EmptyToNull(ElementValue(retentionElement, "Mode")) ?? "GOVERNANCE",
+                    Days = ParseInt(ElementValue(retentionElement, "Days")),
+                    Years = ParseInt(ElementValue(retentionElement, "Years"))
+                }
+            };
+        }
+
+        return configuration;
+    }
+
+    internal static ObjectRetentionResult ParseObjectRetention(string xml, string bucketName, string key, string? versionId)
+    {
+        var document = XDocument.Parse(xml);
+        var root = document.Root ?? throw new InvalidOperationException("Retention response did not contain a root element.");
+        return new ObjectRetentionResult
+        {
+            BucketName = bucketName,
+            Key = key,
+            VersionId = versionId,
+            Mode = EmptyToNull(ElementValue(root, "Mode")),
+            RetainUntilDate = ParseDate(ElementValue(root, "RetainUntilDate"))
+        };
+    }
+
+    internal static ObjectLegalHoldResult ParseObjectLegalHold(string xml, string bucketName, string key, string? versionId)
+    {
+        var document = XDocument.Parse(xml);
+        var root = document.Root ?? throw new InvalidOperationException("LegalHold response did not contain a root element.");
+        return new ObjectLegalHoldResult
+        {
+            BucketName = bucketName,
+            Key = key,
+            VersionId = versionId,
+            Status = EmptyToNull(ElementValue(root, "Status")) ?? "OFF"
+        };
+    }
+
+    internal static AssumeRoleResult ParseAssumeRole(string xml)
+    {
+        var document = XDocument.Parse(xml);
+        var root = document.Root ?? throw new InvalidOperationException("AssumeRole response did not contain a root element.");
+        var resultElement = root.Elements().FirstOrDefault(element => element.Name.LocalName == "AssumeRoleResult") ?? root;
+        var credentialsElement = resultElement.Elements().FirstOrDefault(element => element.Name.LocalName == "Credentials");
+        var userElement = resultElement.Elements().FirstOrDefault(element => element.Name.LocalName == "AssumedRoleUser");
+        var metadataElement = root.Elements().FirstOrDefault(element => element.Name.LocalName == "ResponseMetadata");
+
+        return new AssumeRoleResult
+        {
+            Credentials = ParseStsCredentials(credentialsElement),
+            AssumedRoleUser = new AssumedRoleUser
+            {
+                AssumedRoleId = userElement is null ? "" : ElementValue(userElement, "AssumedRoleId") ?? "",
+                Arn = userElement is null ? "" : ElementValue(userElement, "Arn") ?? ""
+            },
+            RequestId = metadataElement is null ? null : EmptyToNull(ElementValue(metadataElement, "RequestId"))
+        };
+    }
+
+    internal static GetSessionTokenResult ParseGetSessionToken(string xml)
+    {
+        var document = XDocument.Parse(xml);
+        var root = document.Root ?? throw new InvalidOperationException("GetSessionToken response did not contain a root element.");
+        var resultElement = root.Elements().FirstOrDefault(element => element.Name.LocalName == "GetSessionTokenResult") ?? root;
+        var credentialsElement = resultElement.Elements().FirstOrDefault(element => element.Name.LocalName == "Credentials");
+        var metadataElement = root.Elements().FirstOrDefault(element => element.Name.LocalName == "ResponseMetadata");
+
+        return new GetSessionTokenResult
+        {
+            Credentials = ParseStsCredentials(credentialsElement),
+            RequestId = metadataElement is null ? null : EmptyToNull(ElementValue(metadataElement, "RequestId"))
+        };
+    }
+
+    private static StsCredentials ParseStsCredentials(XElement? element)
+    {
+        if (element is null)
+        {
+            return new StsCredentials();
+        }
+
+        return new StsCredentials
+        {
+            AccessKeyId = ElementValue(element, "AccessKeyId") ?? "",
+            SecretAccessKey = ElementValue(element, "SecretAccessKey") ?? "",
+            SessionToken = ElementValue(element, "SessionToken") ?? "",
+            Expiration = ParseDate(ElementValue(element, "Expiration"))
+        };
+    }
+
     internal static string? NormalizeETag(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))

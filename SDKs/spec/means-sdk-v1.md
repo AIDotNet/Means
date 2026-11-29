@@ -21,6 +21,7 @@ Default scope:
 - Service: `s3`
 - Region: `us-east-1`
 - Payload hash: `UNSIGNED-PAYLOAD` for SDK-generated requests
+- Session token (STS temporary credentials): `x-amz-security-token` header for SigV4 header signing and `X-Amz-Security-Token` query parameter for presigned URLs
 - Presigned URL maximum expiration: `604800` seconds, which is seven days
 
 ## Naming Rules
@@ -77,6 +78,27 @@ All SDKs expose the same logical operations:
 - `createPresignedGetUrl`
 - `createPresignedPutUrl`
 - `createPresignedUploadPartUrl`
+- `getObjectLockConfiguration`
+- `putObjectLockConfiguration`
+- `getObjectRetention`
+- `putObjectRetention`
+- `getObjectLegalHold`
+- `putObjectLegalHold`
+- `assumeRole`
+- `getSessionToken`
+- `listIamUsers`
+- `createIamUser`
+- `getIamUser`
+- `deleteIamUser`
+- `listIamRoles`
+- `createIamRole`
+- `getIamRole`
+- `deleteIamRole`
+- `listIamPolicies`
+- `getIamPolicy`
+- `putIamPolicy`
+- `deleteIamPolicy`
+- `rotateAccessKey`
 
 Language-specific casing may follow the host language: C# uses PascalCase async methods, TypeScript uses camelCase methods.
 
@@ -117,6 +139,34 @@ Lifecycle configuration supports these rule actions:
 SDKs expose object tagging as a key/value map and support optional `versionId` for versioned tags.
 
 Bucket CORS and bucket notification are exposed as raw XML configuration methods in v1. The SDK validates the root element before sending, but it does not attempt to model every AWS XML variant.
+
+## Object Lock
+
+SDKs support S3-compatible Object Lock (WORM retention and legal hold):
+
+- `createBucket` supports `objectLockEnabledForBucket`, which sends `x-amz-bucket-object-lock-enabled: true`.
+- `getObjectLockConfiguration` / `putObjectLockConfiguration` use `GET/PUT /{bucket}?object-lock` with `<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`.
+- `getObjectRetention` / `putObjectRetention` use `GET/PUT /{bucket}/{key}?retention[&versionId=...]` with `<Retention>` (`GOVERNANCE` or `COMPLIANCE`) and optional `x-amz-bypass-governance-retention: true`.
+- `getObjectLegalHold` / `putObjectLegalHold` use `GET/PUT /{bucket}/{key}?legal-hold[&versionId=...]` with `<LegalHold>` (`ON` or `OFF`).
+- `putObject` supports optional `x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`, and `x-amz-object-lock-legal-hold` headers; `deleteObject` supports optional `x-amz-bypass-governance-retention: true`.
+
+## STS Temporary Credentials
+
+SDKs support STS token issuance at `POST /sts` using `application/x-www-form-urlencoded` requests (`Version=2011-06-15`):
+
+- `assumeRole` (`Action=AssumeRole`, `RoleArn`, `RoleSessionName`, optional `DurationSeconds`, optional `Policy`) parses `<AssumeRoleResponse>` into temporary `credentials` and `assumedRoleUser`.
+- `getSessionToken` (`Action=GetSessionToken`, optional `DurationSeconds`) parses `<GetSessionTokenResponse>` into temporary `credentials`.
+
+When temporary credentials carry a `sessionToken` (`SessionToken` in C#), SigV4 signers automatically include `x-amz-security-token` in signed headers and `X-Amz-Security-Token` in presigned URL query parameters.
+
+## IAM Management API
+
+SDKs expose SigV4-signed JSON management endpoints under `/api/iam`:
+
+- Users: `GET/POST /api/iam/users`, `GET/DELETE /api/iam/users/{userName}`
+- Roles: `GET/POST /api/iam/roles`, `GET/DELETE /api/iam/roles/{roleName}`
+- Policies: `GET /api/iam/policies`, `GET/PUT/DELETE /api/iam/policies/{policyName}`
+- Access key rotation: `POST /api/iam/access-keys/{accessKey}/rotate`
 
 ## Access Key Policy
 

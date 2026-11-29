@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -60,13 +61,48 @@ public sealed class MeansClient : IDisposable
     /// <summary>
     /// Creates a bucket.
     /// </summary>
-    public async Task<BucketSummary> CreateBucketAsync(string bucketName, CancellationToken cancellationToken = default)
+    public Task<BucketSummary> CreateBucketAsync(string bucketName, CancellationToken cancellationToken = default)
     {
-        ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null);
+        return CreateBucketAsync(bucketName, objectLockEnabledForBucket: false, cancellationToken);
+    }
+
+    /// <summary>
+    /// Creates a bucket with optional Object Lock enablement.
+    /// </summary>
+    public Task<BucketSummary> CreateBucketAsync(
+        string bucketName,
+        bool objectLockEnabledForBucket,
+        CancellationToken cancellationToken = default)
+    {
+        return CreateBucketAsync(
+            new CreateBucketOptions
+            {
+                BucketName = bucketName,
+                ObjectLockEnabledForBucket = objectLockEnabledForBucket
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Creates a bucket using the supplied options.
+    /// </summary>
+    public async Task<BucketSummary> CreateBucketAsync(CreateBucketOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
+        {
+            throw new ArgumentNullException(nameof(options));
+        }
+
+        ValidateBucketName(options.BucketName);
+        using var request = CreateRequest(HttpMethod.Put, options.BucketName, key: null);
+        if (options.ObjectLockEnabledForBucket)
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-bucket-object-lock-enabled", "true");
+        }
+
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new BucketSummary(bucketName, response.Headers.Date);
+        return new BucketSummary(options.BucketName, response.Headers.Date);
     }
 
     /// <summary>
@@ -250,10 +286,110 @@ public sealed class MeansClient : IDisposable
         await DeleteBucketXmlConfigurationAsync(bucketName, "notification", cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<ObjectLockConfigurationResult> GetObjectLockConfigurationAsync(string bucketName, CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, new[] { new KeyValuePair<string, string>("object-lock", "") });
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new ObjectLockConfigurationResult
+        {
+            BucketName = bucketName,
+            Configuration = S3XmlParser.ParseObjectLockConfiguration(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    public async Task PutObjectLockConfigurationAsync(
+        string bucketName,
+        ObjectLockConfiguration configuration,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        ValidateObjectLockConfiguration(configuration);
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, new[] { new KeyValuePair<string, string>("object-lock", "") });
+        request.Content = new StringContent(BuildObjectLockConfigurationXml(configuration), Encoding.UTF8, "application/xml");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
+    public async Task<ObjectRetentionResult> GetObjectRetentionAsync(
+        string bucketName,
+        string key,
+        string? versionId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        ValidateObjectKey(key);
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key, SubresourceVersionQuery("retention", versionId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        var result = S3XmlParser.ParseObjectRetention(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId);
+        result.StatusCode = response.StatusCode;
+        result.RequestId = HeaderValue(response, "x-amz-request-id");
+        return result;
+    }
+
+    public async Task PutObjectRetentionAsync(
+        string bucketName,
+        string key,
+        ObjectRetention retention,
+        string? versionId = null,
+        bool bypassGovernanceRetention = false,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        ValidateObjectKey(key);
+        ValidateObjectRetention(retention);
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key, SubresourceVersionQuery("retention", versionId));
+        if (bypassGovernanceRetention)
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-bypass-governance-retention", "true");
+        }
+
+        request.Content = new StringContent(BuildObjectRetentionXml(retention), Encoding.UTF8, "application/xml");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
+    public async Task<ObjectLegalHoldResult> GetObjectLegalHoldAsync(
+        string bucketName,
+        string key,
+        string? versionId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        ValidateObjectKey(key);
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key, SubresourceVersionQuery("legal-hold", versionId));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        var result = S3XmlParser.ParseObjectLegalHold(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId);
+        result.StatusCode = response.StatusCode;
+        result.RequestId = HeaderValue(response, "x-amz-request-id");
+        return result;
+    }
+
+    public async Task PutObjectLegalHoldAsync(
+        string bucketName,
+        string key,
+        string status,
+        string? versionId = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateBucketName(bucketName);
+        ValidateObjectKey(key);
+        var normalizedStatus = NormalizeLegalHoldStatus(status);
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key, SubresourceVersionQuery("legal-hold", versionId));
+        request.Content = new StringContent(BuildObjectLegalHoldXml(normalizedStatus), Encoding.UTF8, "application/xml");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Uploads an object stream.
     /// </summary>
-    public async Task<PutObjectResult> PutObjectAsync(
+    public Task<PutObjectResult> PutObjectAsync(
         string bucketName,
         string key,
         Stream content,
@@ -263,38 +399,77 @@ public sealed class MeansClient : IDisposable
         string? contentDisposition = null,
         CancellationToken cancellationToken = default)
     {
-        ValidateBucketName(bucketName);
-        ValidateObjectKey(key);
-        if (content is null)
+        return PutObjectAsync(
+            new PutObjectOptions
+            {
+                BucketName = bucketName,
+                Key = key,
+                Content = content,
+                ContentType = contentType,
+                Metadata = metadata,
+                CacheControl = cacheControl,
+                ContentDisposition = contentDisposition
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Uploads an object stream using the supplied options, including optional Object Lock headers.
+    /// </summary>
+    public async Task<PutObjectResult> PutObjectAsync(PutObjectOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
         {
-            throw new ArgumentNullException(nameof(content));
+            throw new ArgumentNullException(nameof(options));
         }
 
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key);
-        request.Content = new StreamContent(content);
-        if (!string.IsNullOrWhiteSpace(contentType))
+        ValidateBucketName(options.BucketName);
+        ValidateObjectKey(options.Key);
+        if (options.Content is null)
         {
-            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(contentType);
+            throw new ArgumentNullException(nameof(options.Content));
         }
 
-        if (!string.IsNullOrWhiteSpace(cacheControl))
+        using var request = CreateRequest(HttpMethod.Put, options.BucketName, options.Key);
+        request.Content = new StreamContent(options.Content);
+        if (!string.IsNullOrWhiteSpace(options.ContentType))
         {
-            request.Headers.CacheControl = CacheControlHeaderValue.Parse(cacheControl);
+            request.Content.Headers.ContentType = MediaTypeHeaderValue.Parse(options.ContentType);
         }
 
-        if (!string.IsNullOrWhiteSpace(contentDisposition))
+        if (!string.IsNullOrWhiteSpace(options.CacheControl))
         {
-            request.Content.Headers.ContentDisposition = ContentDispositionHeaderValue.Parse(contentDisposition);
+            request.Headers.CacheControl = CacheControlHeaderValue.Parse(options.CacheControl);
         }
 
-        AddMetadataHeaders(request, metadata);
+        if (!string.IsNullOrWhiteSpace(options.ContentDisposition))
+        {
+            request.Content.Headers.ContentDisposition = ContentDispositionHeaderValue.Parse(options.ContentDisposition);
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.ObjectLockMode))
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-object-lock-mode", NormalizeObjectLockMode(options.ObjectLockMode!));
+        }
+
+        if (options.ObjectLockRetainUntilDate is not null)
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-object-lock-retain-until-date", FormatIso8601Utc(options.ObjectLockRetainUntilDate.Value));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.ObjectLockLegalHoldStatus))
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-object-lock-legal-hold", NormalizeLegalHoldStatus(options.ObjectLockLegalHoldStatus!));
+        }
+
+        AddMetadataHeaders(request, options.Metadata);
 
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
         return new PutObjectResult
         {
-            BucketName = bucketName,
-            Key = key,
+            BucketName = options.BucketName,
+            Key = options.Key,
             StatusCode = response.StatusCode,
             ETag = S3XmlParser.NormalizeETag(HeaderValue(response, "ETag")),
             LastModified = response.Content.Headers.LastModified ?? response.Headers.Date,
@@ -401,11 +576,29 @@ public sealed class MeansClient : IDisposable
     /// <summary>
     /// Deletes an object or a specific object version.
     /// </summary>
-    public async Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, CancellationToken cancellationToken = default)
+    public Task<DeleteObjectResult> DeleteObjectAsync(string bucketName, string key, string? versionId, CancellationToken cancellationToken = default)
+    {
+        return DeleteObjectAsync(bucketName, key, versionId, bypassGovernanceRetention: false, cancellationToken);
+    }
+
+    /// <summary>
+    /// Deletes an object or a specific object version, optionally bypassing GOVERNANCE retention.
+    /// </summary>
+    public async Task<DeleteObjectResult> DeleteObjectAsync(
+        string bucketName,
+        string key,
+        string? versionId,
+        bool bypassGovernanceRetention,
+        CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
         ValidateObjectKey(key);
         using var request = CreateRequest(HttpMethod.Delete, bucketName, key, VersionQuery(versionId));
+        if (bypassGovernanceRetention)
+        {
+            request.Headers.TryAddWithoutValidation("x-amz-bypass-governance-retention", "true");
+        }
+
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
         return new DeleteObjectResult
@@ -1075,6 +1268,384 @@ public sealed class MeansClient : IDisposable
         return Task.FromResult(CreatePresignedPutUrl(bucketName, key, expires));
     }
 
+    /// <summary>
+    /// Assumes an IAM role via STS and returns temporary security credentials.
+    /// </summary>
+    public Task<AssumeRoleResult> AssumeRoleAsync(
+        string roleArn,
+        string roleSessionName,
+        int? durationSeconds = null,
+        string? policy = null,
+        CancellationToken cancellationToken = default)
+    {
+        return AssumeRoleAsync(
+            new AssumeRoleOptions
+            {
+                RoleArn = roleArn,
+                RoleSessionName = roleSessionName,
+                DurationSeconds = durationSeconds,
+                Policy = policy
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Assumes an IAM role via STS and returns temporary security credentials.
+    /// </summary>
+    public async Task<AssumeRoleResult> AssumeRoleAsync(AssumeRoleOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
+        {
+            throw new ArgumentNullException(nameof(options));
+        }
+
+        if (string.IsNullOrWhiteSpace(options.RoleArn))
+        {
+            throw new ArgumentException("Role ARN is required.", nameof(options));
+        }
+
+        if (string.IsNullOrWhiteSpace(options.RoleSessionName))
+        {
+            throw new ArgumentException("Role session name is required.", nameof(options));
+        }
+
+        if (options.DurationSeconds is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Duration seconds must be greater than zero.");
+        }
+
+        var form = new List<KeyValuePair<string, string>>
+        {
+            new("Action", "AssumeRole"),
+            new("Version", "2011-06-15"),
+            new("RoleArn", options.RoleArn),
+            new("RoleSessionName", options.RoleSessionName)
+        };
+        if (options.DurationSeconds is not null)
+        {
+            form.Add(new("DurationSeconds", options.DurationSeconds.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        if (!string.IsNullOrWhiteSpace(options.Policy))
+        {
+            form.Add(new("Policy", options.Policy!));
+        }
+
+        using var request = CreateEndpointRequest(HttpMethod.Post, "sts");
+        request.Content = new StringContent(BuildFormUrlEncoded(form), Encoding.UTF8, "application/x-www-form-urlencoded");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        var result = S3XmlParser.ParseAssumeRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+        result.StatusCode = response.StatusCode;
+        result.RequestId ??= HeaderValue(response, "x-amz-request-id");
+        return result;
+    }
+
+    /// <summary>
+    /// Requests short-lived STS session credentials for the caller.
+    /// </summary>
+    public Task<GetSessionTokenResult> GetSessionTokenAsync(int? durationSeconds = null, CancellationToken cancellationToken = default)
+    {
+        return GetSessionTokenAsync(
+            durationSeconds is null ? null : new GetSessionTokenOptions { DurationSeconds = durationSeconds },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Requests short-lived STS session credentials for the caller.
+    /// </summary>
+    public async Task<GetSessionTokenResult> GetSessionTokenAsync(
+        GetSessionTokenOptions? options,
+        CancellationToken cancellationToken = default)
+    {
+        if (options?.DurationSeconds is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Duration seconds must be greater than zero.");
+        }
+
+        var form = new List<KeyValuePair<string, string>>
+        {
+            new("Action", "GetSessionToken"),
+            new("Version", "2011-06-15")
+        };
+        if (options?.DurationSeconds is not null)
+        {
+            form.Add(new("DurationSeconds", options.DurationSeconds.Value.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        using var request = CreateEndpointRequest(HttpMethod.Post, "sts");
+        request.Content = new StringContent(BuildFormUrlEncoded(form), Encoding.UTF8, "application/x-www-form-urlencoded");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        var result = S3XmlParser.ParseGetSessionToken(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+        result.StatusCode = response.StatusCode;
+        result.RequestId ??= HeaderValue(response, "x-amz-request-id");
+        return result;
+    }
+
+    /// <summary>
+    /// Lists IAM users via <c>GET /api/iam/users</c>.
+    /// </summary>
+    public async Task<ListIamUsersResult> ListIamUsersAsync(string? tenantId = null, CancellationToken cancellationToken = default)
+    {
+        var query = string.IsNullOrWhiteSpace(tenantId)
+            ? null
+            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/users", query);
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new ListIamUsersResult
+        {
+            Users = IamJsonSerializer.ParseIamUsers(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Creates an IAM user via <c>POST /api/iam/users</c>.
+    /// </summary>
+    public async Task<IamUserResult> CreateIamUserAsync(CreateIamUserOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
+        {
+            throw new ArgumentNullException(nameof(options));
+        }
+
+        ValidateIamName(options.UserName, nameof(options), "IAM user name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Post, "api/iam/users");
+        request.Content = new StringContent(IamJsonSerializer.SerializeCreateIamUser(options), Encoding.UTF8, "application/json");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamUserResult
+        {
+            User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.UserName),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Gets an IAM user via <c>GET /api/iam/users/{userName}</c>.
+    /// </summary>
+    public async Task<IamUserResult> GetIamUserAsync(string userName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(userName, nameof(userName), "IAM user name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/users/" + EscapePathSegment(userName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamUserResult
+        {
+            User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), userName),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Deletes an IAM user via <c>DELETE /api/iam/users/{userName}</c>.
+    /// </summary>
+    public async Task DeleteIamUserAsync(string userName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(userName, nameof(userName), "IAM user name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Delete, "api/iam/users/" + EscapePathSegment(userName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lists IAM roles via <c>GET /api/iam/roles</c>.
+    /// </summary>
+    public async Task<ListIamRolesResult> ListIamRolesAsync(string? tenantId = null, CancellationToken cancellationToken = default)
+    {
+        var query = string.IsNullOrWhiteSpace(tenantId)
+            ? null
+            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/roles", query);
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new ListIamRolesResult
+        {
+            Roles = IamJsonSerializer.ParseIamRoles(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Creates an IAM role via <c>POST /api/iam/roles</c>.
+    /// </summary>
+    public async Task<IamRoleResult> CreateIamRoleAsync(CreateIamRoleOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
+        {
+            throw new ArgumentNullException(nameof(options));
+        }
+
+        ValidateIamName(options.RoleName, nameof(options), "IAM role name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Post, "api/iam/roles");
+        request.Content = new StringContent(IamJsonSerializer.SerializeCreateIamRole(options), Encoding.UTF8, "application/json");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamRoleResult
+        {
+            Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.RoleName),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Gets an IAM role via <c>GET /api/iam/roles/{roleName}</c>.
+    /// </summary>
+    public async Task<IamRoleResult> GetIamRoleAsync(string roleName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(roleName, nameof(roleName), "IAM role name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/roles/" + EscapePathSegment(roleName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamRoleResult
+        {
+            Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), roleName),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Deletes an IAM role via <c>DELETE /api/iam/roles/{roleName}</c>.
+    /// </summary>
+    public async Task DeleteIamRoleAsync(string roleName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(roleName, nameof(roleName), "IAM role name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Delete, "api/iam/roles/" + EscapePathSegment(roleName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lists IAM policies via <c>GET /api/iam/policies</c>.
+    /// </summary>
+    public async Task<ListIamPoliciesResult> ListIamPoliciesAsync(string? tenantId = null, CancellationToken cancellationToken = default)
+    {
+        var query = string.IsNullOrWhiteSpace(tenantId)
+            ? null
+            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/policies", query);
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new ListIamPoliciesResult
+        {
+            Policies = IamJsonSerializer.ParseIamPolicies(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Gets an IAM policy via <c>GET /api/iam/policies/{policyName}</c>.
+    /// </summary>
+    public async Task<IamPolicyResult> GetIamPolicyAsync(string policyName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(policyName, nameof(policyName), "IAM policy name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/policies/" + EscapePathSegment(policyName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamPolicyResult
+        {
+            Policy = IamJsonSerializer.ParseIamPolicy(await response.Content.ReadAsStringAsync().ConfigureAwait(false), policyName),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Creates or updates an IAM policy via <c>PUT /api/iam/policies/{policyName}</c>.
+    /// </summary>
+    public Task<IamPolicyResult> PutIamPolicyAsync(
+        string policyName,
+        string document,
+        string? description = null,
+        string? tenantId = null,
+        CancellationToken cancellationToken = default)
+    {
+        return PutIamPolicyAsync(
+            new PutIamPolicyOptions
+            {
+                PolicyName = policyName,
+                Document = document,
+                Description = description,
+                TenantId = tenantId
+            },
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Creates or updates an IAM policy via <c>PUT /api/iam/policies/{policyName}</c>.
+    /// </summary>
+    public async Task<IamPolicyResult> PutIamPolicyAsync(PutIamPolicyOptions options, CancellationToken cancellationToken = default)
+    {
+        if (options is null)
+        {
+            throw new ArgumentNullException(nameof(options));
+        }
+
+        ValidateIamName(options.PolicyName, nameof(options), "IAM policy name is required.");
+        if (string.IsNullOrWhiteSpace(options.Document))
+        {
+            throw new ArgumentException("IAM policy document is required.", nameof(options));
+        }
+
+        using var request = CreateEndpointRequest(HttpMethod.Put, "api/iam/policies/" + EscapePathSegment(options.PolicyName));
+        request.Content = new StringContent(IamJsonSerializer.SerializePutIamPolicy(options), Encoding.UTF8, "application/json");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        return new IamPolicyResult
+        {
+            Policy = IamJsonSerializer.ParseIamPolicy(
+                await response.Content.ReadAsStringAsync().ConfigureAwait(false),
+                options.PolicyName,
+                options.Document),
+            StatusCode = response.StatusCode,
+            RequestId = HeaderValue(response, "x-amz-request-id")
+        };
+    }
+
+    /// <summary>
+    /// Deletes an IAM policy via <c>DELETE /api/iam/policies/{policyName}</c>.
+    /// </summary>
+    public async Task DeleteIamPolicyAsync(string policyName, CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(policyName, nameof(policyName), "IAM policy name is required.");
+        using var request = CreateEndpointRequest(HttpMethod.Delete, "api/iam/policies/" + EscapePathSegment(policyName));
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Rotates an access key via <c>POST /api/iam/access-keys/{accessKey}/rotate</c>.
+    /// </summary>
+    public async Task<RotateAccessKeyResult> RotateAccessKeyAsync(
+        string accessKey,
+        RotateAccessKeyOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateIamName(accessKey, nameof(accessKey), "Access key is required.");
+        if (options?.GracePeriodSeconds is < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "Grace period seconds cannot be negative.");
+        }
+
+        using var request = CreateEndpointRequest(HttpMethod.Post, "api/iam/access-keys/" + EscapePathSegment(accessKey) + "/rotate");
+        request.Content = new StringContent(IamJsonSerializer.SerializeRotateAccessKey(options), Encoding.UTF8, "application/json");
+        using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
+        await EnsureSuccessAsync(response).ConfigureAwait(false);
+        var result = IamJsonSerializer.ParseRotateAccessKey(await response.Content.ReadAsStringAsync().ConfigureAwait(false), accessKey);
+        result.StatusCode = response.StatusCode;
+        result.RequestId = HeaderValue(response, "x-amz-request-id");
+        return result;
+    }
+
     public void Dispose()
     {
         if (_ownsHttpClient)
@@ -1105,6 +1676,14 @@ public sealed class MeansClient : IDisposable
     {
         var request = new HttpRequestMessage(method, BuildUri(bucketName, key, query));
         return request;
+    }
+
+    private HttpRequestMessage CreateEndpointRequest(
+        HttpMethod method,
+        string relativePath,
+        IReadOnlyList<KeyValuePair<string, string>>? query = null)
+    {
+        return new HttpRequestMessage(method, BuildEndpointPathUri(relativePath, query));
     }
 
     private async Task<BucketXmlConfigurationResult> GetBucketXmlConfigurationAsync(
@@ -1201,6 +1780,17 @@ public sealed class MeansClient : IDisposable
         return builder.Uri;
     }
 
+    private Uri BuildEndpointPathUri(string relativePath, IReadOnlyList<KeyValuePair<string, string>>? query)
+    {
+        var endpoint = _options.Endpoint;
+        var builder = new UriBuilder(endpoint);
+        var endpointPath = endpoint.AbsolutePath == "/" ? "" : endpoint.AbsolutePath.TrimEnd('/');
+        var path = CombinePath(endpointPath, relativePath.TrimStart('/'));
+        builder.Path = string.IsNullOrEmpty(path) ? "/" : path;
+        builder.Query = query is not null && query.Count > 0 ? BuildQuery(query) : "";
+        return builder.Uri;
+    }
+
     private static ObjectHeadResult ReadObjectHeaders(HttpResponseMessage response, string bucketName, string key)
     {
         var result = new ObjectHeadResult
@@ -1217,6 +1807,9 @@ public sealed class MeansClient : IDisposable
             ContentEncoding = response.Content.Headers.ContentEncoding.FirstOrDefault(),
             AcceptRanges = HeaderValue(response, "Accept-Ranges"),
             VersionId = HeaderValue(response, "x-amz-version-id"),
+            ObjectLockMode = HeaderValue(response, "x-amz-object-lock-mode"),
+            ObjectLockRetainUntilDate = S3XmlParser.ParseDate(HeaderValue(response, "x-amz-object-lock-retain-until-date")),
+            ObjectLockLegalHoldStatus = HeaderValue(response, "x-amz-object-lock-legal-hold"),
             RequestId = HeaderValue(response, "x-amz-request-id")
         };
 
@@ -1284,9 +1877,14 @@ public sealed class MeansClient : IDisposable
 
     private static IReadOnlyList<KeyValuePair<string, string>> TaggingQuery(string? versionId)
     {
+        return SubresourceVersionQuery("tagging", versionId);
+    }
+
+    private static IReadOnlyList<KeyValuePair<string, string>> SubresourceVersionQuery(string subresource, string? versionId)
+    {
         var query = new List<KeyValuePair<string, string>>
         {
-            new("tagging", "")
+            new(subresource, "")
         };
         AddQuery(query, "versionId", string.IsNullOrWhiteSpace(versionId) ? null : versionId);
         return query;
@@ -1534,6 +2132,154 @@ public sealed class MeansClient : IDisposable
 
         builder.Append("</CompleteMultipartUpload>");
         return builder.ToString();
+    }
+
+    private static void ValidateIamName(string value, string paramName, string message)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException(message, paramName);
+        }
+    }
+
+    private static string NormalizeObjectLockMode(string mode)
+    {
+        if (string.Equals(mode, "GOVERNANCE", StringComparison.OrdinalIgnoreCase))
+        {
+            return "GOVERNANCE";
+        }
+
+        if (string.Equals(mode, "COMPLIANCE", StringComparison.OrdinalIgnoreCase))
+        {
+            return "COMPLIANCE";
+        }
+
+        throw new ArgumentException("Object Lock mode must be GOVERNANCE or COMPLIANCE.", nameof(mode));
+    }
+
+    private static string NormalizeLegalHoldStatus(string status)
+    {
+        if (string.Equals(status, "ON", StringComparison.OrdinalIgnoreCase))
+        {
+            return "ON";
+        }
+
+        if (string.Equals(status, "OFF", StringComparison.OrdinalIgnoreCase))
+        {
+            return "OFF";
+        }
+
+        throw new ArgumentException("Object legal hold status must be ON or OFF.", nameof(status));
+    }
+
+    private static void ValidateObjectLockConfiguration(ObjectLockConfiguration configuration)
+    {
+        if (configuration is null)
+        {
+            throw new ArgumentNullException(nameof(configuration));
+        }
+
+        if (!string.Equals(configuration.ObjectLockEnabled, "Enabled", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("ObjectLockEnabled must be Enabled.", nameof(configuration));
+        }
+
+        var retention = configuration.Rule?.DefaultRetention;
+        if (retention is null)
+        {
+            return;
+        }
+
+        _ = NormalizeObjectLockMode(retention.Mode);
+        if (retention.Days is not null && retention.Years is not null)
+        {
+            throw new ArgumentException("DefaultRetention cannot specify both Days and Years.", nameof(configuration));
+        }
+
+        if (retention.Days is null && retention.Years is null)
+        {
+            throw new ArgumentException("DefaultRetention must specify either Days or Years.", nameof(configuration));
+        }
+
+        if (retention.Days is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(configuration), "DefaultRetention Days must be greater than zero.");
+        }
+
+        if (retention.Years is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(configuration), "DefaultRetention Years must be greater than zero.");
+        }
+    }
+
+    private static void ValidateObjectRetention(ObjectRetention retention)
+    {
+        if (retention is null)
+        {
+            throw new ArgumentNullException(nameof(retention));
+        }
+
+        _ = NormalizeObjectLockMode(retention.Mode);
+        if (retention.RetainUntilDate == default)
+        {
+            throw new ArgumentException("RetainUntilDate is required.", nameof(retention));
+        }
+    }
+
+    private static string BuildObjectLockConfigurationXml(ObjectLockConfiguration configuration)
+    {
+        var builder = new StringBuilder("<ObjectLockConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ObjectLockEnabled>Enabled</ObjectLockEnabled>");
+        var retention = configuration.Rule?.DefaultRetention;
+        if (retention is not null)
+        {
+            builder.Append("<Rule><DefaultRetention><Mode>")
+                .Append(NormalizeObjectLockMode(retention.Mode))
+                .Append("</Mode>");
+            if (retention.Days is not null)
+            {
+                builder.Append("<Days>")
+                    .Append(retention.Days.Value.ToString(CultureInfo.InvariantCulture))
+                    .Append("</Days>");
+            }
+            else if (retention.Years is not null)
+            {
+                builder.Append("<Years>")
+                    .Append(retention.Years.Value.ToString(CultureInfo.InvariantCulture))
+                    .Append("</Years>");
+            }
+
+            builder.Append("</DefaultRetention></Rule>");
+        }
+
+        builder.Append("</ObjectLockConfiguration>");
+        return builder.ToString();
+    }
+
+    private static string BuildObjectRetentionXml(ObjectRetention retention)
+    {
+        return "<Retention xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Mode>"
+            + NormalizeObjectLockMode(retention.Mode)
+            + "</Mode><RetainUntilDate>"
+            + FormatIso8601Utc(retention.RetainUntilDate)
+            + "</RetainUntilDate></Retention>";
+    }
+
+    private static string BuildObjectLegalHoldXml(string status)
+    {
+        return "<LegalHold xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Status>"
+            + NormalizeLegalHoldStatus(status)
+            + "</Status></LegalHold>";
+    }
+
+    private static string FormatIso8601Utc(DateTimeOffset value)
+    {
+        return value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+    }
+
+    private static string BuildFormUrlEncoded(IEnumerable<KeyValuePair<string, string>> fields)
+    {
+        return string.Join("&",
+            fields.Select(pair => $"{Uri.EscapeDataString(pair.Key)}={Uri.EscapeDataString(pair.Value)}"));
     }
 
     private static string XmlEscape(string value)

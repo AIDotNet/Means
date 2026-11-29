@@ -213,6 +213,12 @@ public class ObjectHeadResult
 
     public string? VersionId { get; set; }
 
+    public string? ObjectLockMode { get; set; }
+
+    public DateTimeOffset? ObjectLockRetainUntilDate { get; set; }
+
+    public string? ObjectLockLegalHoldStatus { get; set; }
+
     public string? RequestId { get; set; }
 
     public Dictionary<string, string> Metadata { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -640,4 +646,361 @@ public sealed class PresignedRequest
     {
         return Url.ToString();
     }
+}
+
+/// <summary>
+/// Options for creating a bucket.
+/// </summary>
+public sealed class CreateBucketOptions
+{
+    public string BucketName { get; set; } = "";
+
+    public bool ObjectLockEnabledForBucket { get; set; }
+}
+
+/// <summary>
+/// Options for uploading an object, including optional Object Lock headers.
+/// </summary>
+public sealed class PutObjectOptions
+{
+    public string BucketName { get; set; } = "";
+
+    public string Key { get; set; } = "";
+
+    public Stream Content { get; set; } = Stream.Null;
+
+    public string? ContentType { get; set; }
+
+    public IReadOnlyDictionary<string, string>? Metadata { get; set; }
+
+    public string? CacheControl { get; set; }
+
+    public string? ContentDisposition { get; set; }
+
+    public string? ObjectLockMode { get; set; }
+
+    public DateTimeOffset? ObjectLockRetainUntilDate { get; set; }
+
+    public string? ObjectLockLegalHoldStatus { get; set; }
+}
+
+/// <summary>
+/// Default retention settings inside a bucket Object Lock configuration.
+/// </summary>
+public sealed class ObjectLockDefaultRetention
+{
+    public string Mode { get; set; } = "GOVERNANCE";
+
+    public int? Days { get; set; }
+
+    public int? Years { get; set; }
+}
+
+/// <summary>
+/// Rule wrapper inside an Object Lock configuration.
+/// </summary>
+public sealed class ObjectLockRule
+{
+    public ObjectLockDefaultRetention? DefaultRetention { get; set; }
+}
+
+/// <summary>
+/// Bucket-level Object Lock configuration.
+/// </summary>
+public sealed class ObjectLockConfiguration
+{
+    public string ObjectLockEnabled { get; set; } = "Enabled";
+
+    public ObjectLockRule? Rule { get; set; }
+}
+
+public sealed class ObjectLockConfigurationResult
+{
+    public string BucketName { get; set; } = "";
+
+    public ObjectLockConfiguration Configuration { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+/// <summary>
+/// Object retention configuration (GOVERNANCE or COMPLIANCE).
+/// </summary>
+public sealed class ObjectRetention
+{
+    public string Mode { get; set; } = "GOVERNANCE";
+
+    public DateTimeOffset RetainUntilDate { get; set; }
+}
+
+public sealed class ObjectRetentionResult
+{
+    public string BucketName { get; set; } = "";
+
+    public string Key { get; set; } = "";
+
+    public string? VersionId { get; set; }
+
+    public string? Mode { get; set; }
+
+    public DateTimeOffset? RetainUntilDate { get; set; }
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class ObjectLegalHoldResult
+{
+    public string BucketName { get; set; } = "";
+
+    public string Key { get; set; } = "";
+
+    public string? VersionId { get; set; }
+
+    public string Status { get; set; } = "OFF";
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+/// <summary>
+/// Temporary security credentials issued by STS.
+/// </summary>
+public sealed class StsCredentials
+{
+    public string AccessKeyId { get; set; } = "";
+
+    public string SecretAccessKey { get; set; } = "";
+
+    public string SessionToken { get; set; } = "";
+
+    public DateTimeOffset? Expiration { get; set; }
+
+    public MeansCredentials ToMeansCredentials()
+    {
+        return new MeansCredentials(AccessKeyId, SecretAccessKey, SessionToken);
+    }
+}
+
+public sealed class AssumedRoleUser
+{
+    public string AssumedRoleId { get; set; } = "";
+
+    public string Arn { get; set; } = "";
+}
+
+public sealed class AssumeRoleOptions
+{
+    public string RoleArn { get; set; } = "";
+
+    public string RoleSessionName { get; set; } = "";
+
+    public int? DurationSeconds { get; set; }
+
+    public string? Policy { get; set; }
+}
+
+public sealed class AssumeRoleResult
+{
+    public StsCredentials Credentials { get; set; } = new();
+
+    public AssumedRoleUser AssumedRoleUser { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class GetSessionTokenOptions
+{
+    public int? DurationSeconds { get; set; }
+}
+
+public sealed class GetSessionTokenResult
+{
+    public StsCredentials Credentials { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class IamUser
+{
+    public string UserName { get; set; } = "";
+
+    public string? TenantId { get; set; }
+
+    public string? Arn { get; set; }
+
+    public bool Enabled { get; set; } = true;
+
+    public List<string> Policies { get; set; } = new();
+
+    public List<string> Groups { get; set; } = new();
+
+    public DateTimeOffset? CreatedAt { get; set; }
+
+    public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+public sealed class CreateIamUserOptions
+{
+    public string UserName { get; set; } = "";
+
+    public string? TenantId { get; set; }
+
+    public bool Enabled { get; set; } = true;
+
+    public IReadOnlyList<string>? Policies { get; set; }
+
+    public IReadOnlyList<string>? Groups { get; set; }
+}
+
+public sealed class IamUserResult
+{
+    public IamUser User { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class ListIamUsersResult
+{
+    public List<IamUser> Users { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class IamRole
+{
+    public string RoleName { get; set; } = "";
+
+    public string? TenantId { get; set; }
+
+    public string? Arn { get; set; }
+
+    public string? AssumeRolePolicyDocument { get; set; }
+
+    public List<string> Policies { get; set; } = new();
+
+    public int? MaxSessionDurationSeconds { get; set; }
+
+    public string? Description { get; set; }
+
+    public DateTimeOffset? CreatedAt { get; set; }
+
+    public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+public sealed class CreateIamRoleOptions
+{
+    public string RoleName { get; set; } = "";
+
+    public string? TenantId { get; set; }
+
+    public string? AssumeRolePolicyDocument { get; set; }
+
+    public IReadOnlyList<string>? Policies { get; set; }
+
+    public int? MaxSessionDurationSeconds { get; set; }
+
+    public string? Description { get; set; }
+}
+
+public sealed class IamRoleResult
+{
+    public IamRole Role { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class ListIamRolesResult
+{
+    public List<IamRole> Roles { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class IamPolicy
+{
+    public string PolicyName { get; set; } = "";
+
+    public string? TenantId { get; set; }
+
+    public string? Arn { get; set; }
+
+    public string Document { get; set; } = "";
+
+    public string? Description { get; set; }
+
+    public DateTimeOffset? CreatedAt { get; set; }
+
+    public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+public sealed class PutIamPolicyOptions
+{
+    public string PolicyName { get; set; } = "";
+
+    public string Document { get; set; } = "";
+
+    public string? Description { get; set; }
+
+    public string? TenantId { get; set; }
+}
+
+public sealed class IamPolicyResult
+{
+    public IamPolicy Policy { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class ListIamPoliciesResult
+{
+    public List<IamPolicy> Policies { get; set; } = new();
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
+}
+
+public sealed class RotateAccessKeyOptions
+{
+    public int? GracePeriodSeconds { get; set; }
+
+    public bool? DeactivateOldKey { get; set; }
+
+    public string? Description { get; set; }
+}
+
+public sealed class RotateAccessKeyResult
+{
+    public string AccessKey { get; set; } = "";
+
+    public string SecretKey { get; set; } = "";
+
+    public string? PreviousAccessKey { get; set; }
+
+    public DateTimeOffset? GracePeriodExpiresAt { get; set; }
+
+    public DateTimeOffset? CreatedAt { get; set; }
+
+    public HttpStatusCode StatusCode { get; set; }
+
+    public string? RequestId { get; set; }
 }

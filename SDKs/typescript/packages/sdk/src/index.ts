@@ -52,12 +52,160 @@ export interface BucketInput {
   bucket: string;
 }
 
+export interface CreateBucketInput extends BucketInput {
+  objectLockEnabledForBucket?: boolean;
+}
+
 export interface ObjectInput extends BucketInput {
   key: string;
 }
 
 export interface ObjectVersionInput extends ObjectInput {
   versionId?: string;
+}
+
+export interface DeleteObjectInput extends ObjectVersionInput {
+  bypassGovernanceRetention?: boolean;
+}
+
+export type ObjectLockMode = "GOVERNANCE" | "COMPLIANCE";
+
+export type ObjectLockLegalHoldStatus = "ON" | "OFF";
+
+export interface ObjectLockDefaultRetention {
+  mode: ObjectLockMode;
+  days?: number;
+  years?: number;
+}
+
+export interface ObjectLockRule {
+  defaultRetention?: ObjectLockDefaultRetention;
+}
+
+export interface ObjectLockConfiguration {
+  objectLockEnabled?: "Enabled";
+  rule?: ObjectLockRule;
+}
+
+export interface PutObjectLockConfigurationInput extends BucketInput {
+  configuration: ObjectLockConfiguration;
+}
+
+export interface ObjectRetention {
+  mode: ObjectLockMode;
+  retainUntilDate: Date | string;
+}
+
+export interface PutObjectRetentionInput extends ObjectVersionInput {
+  retention: ObjectRetention;
+  bypassGovernanceRetention?: boolean;
+}
+
+export interface PutObjectLegalHoldInput extends ObjectVersionInput {
+  status: ObjectLockLegalHoldStatus;
+}
+
+export interface StsCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken: string;
+  expiration?: Date;
+}
+
+export interface AssumedRoleUser {
+  assumedRoleId: string;
+  arn: string;
+}
+
+export interface AssumeRoleInput {
+  roleArn: string;
+  roleSessionName: string;
+  durationSeconds?: number;
+  policy?: string;
+}
+
+export interface GetSessionTokenInput {
+  durationSeconds?: number;
+}
+
+export interface ListIamInput {
+  tenantId?: string;
+}
+
+export interface IamUser {
+  userName: string;
+  tenantId?: string;
+  arn?: string;
+  enabled: boolean;
+  policies: string[];
+  groups: string[];
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export interface CreateIamUserInput {
+  userName: string;
+  tenantId?: string;
+  enabled?: boolean;
+  policies?: string[];
+  groups?: string[];
+}
+
+export interface IamUserInput {
+  userName: string;
+}
+
+export interface IamRole {
+  roleName: string;
+  tenantId?: string;
+  arn?: string;
+  assumeRolePolicyDocument?: string;
+  policies: string[];
+  maxSessionDurationSeconds?: number;
+  description?: string;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export interface CreateIamRoleInput {
+  roleName: string;
+  tenantId?: string;
+  assumeRolePolicyDocument?: string;
+  policies?: string[];
+  maxSessionDurationSeconds?: number;
+  description?: string;
+}
+
+export interface IamRoleInput {
+  roleName: string;
+}
+
+export interface IamPolicy {
+  policyName: string;
+  tenantId?: string;
+  arn?: string;
+  document: string;
+  description?: string;
+  createdAt?: Date;
+  updatedAt?: Date;
+}
+
+export interface PutIamPolicyInput {
+  policyName: string;
+  document: string;
+  description?: string;
+  tenantId?: string;
+}
+
+export interface IamPolicyInput {
+  policyName: string;
+}
+
+export interface RotateAccessKeyInput {
+  accessKey: string;
+  gracePeriodSeconds?: number;
+  deactivateOldKey?: boolean;
+  description?: string;
 }
 
 export interface ListObjectsInput extends BucketInput {
@@ -83,6 +231,9 @@ export interface PutObjectInput extends ObjectInput {
   metadata?: ObjectMetadata;
   cacheControl?: string;
   contentDisposition?: string;
+  objectLockMode?: ObjectLockMode;
+  objectLockRetainUntilDate?: Date | string;
+  objectLockLegalHoldStatus?: ObjectLockLegalHoldStatus;
 }
 
 export interface CopyObjectInput extends ObjectInput {
@@ -276,8 +427,79 @@ export interface ObjectHeaders {
   contentDisposition?: string;
   contentEncoding?: string;
   acceptRanges?: string;
+  objectLockMode?: ObjectLockMode;
+  objectLockRetainUntilDate?: Date;
+  objectLockLegalHoldStatus?: ObjectLockLegalHoldStatus;
   metadata: ObjectMetadata;
   requestId?: string;
+}
+
+export interface DeleteObjectResult extends OperationResult {
+  bucket: string;
+  key: string;
+  versionId?: string;
+  deleteMarker: boolean;
+}
+
+export interface ObjectLockConfigurationResult extends OperationResult {
+  bucket: string;
+  configuration: ObjectLockConfiguration;
+}
+
+export interface ObjectRetentionResult extends OperationResult {
+  bucket: string;
+  key: string;
+  versionId?: string;
+  mode?: ObjectLockMode;
+  retainUntilDate?: Date;
+}
+
+export interface ObjectLegalHoldResult extends OperationResult {
+  bucket: string;
+  key: string;
+  versionId?: string;
+  status: ObjectLockLegalHoldStatus;
+}
+
+export interface AssumeRoleResult extends OperationResult {
+  credentials: StsCredentials;
+  assumedRoleUser: AssumedRoleUser;
+}
+
+export interface GetSessionTokenResult extends OperationResult {
+  credentials: StsCredentials;
+}
+
+export interface IamUserResult extends OperationResult {
+  user: IamUser;
+}
+
+export interface ListIamUsersResult extends OperationResult {
+  users: IamUser[];
+}
+
+export interface IamRoleResult extends OperationResult {
+  role: IamRole;
+}
+
+export interface ListIamRolesResult extends OperationResult {
+  roles: IamRole[];
+}
+
+export interface IamPolicyResult extends OperationResult {
+  policy: IamPolicy;
+}
+
+export interface ListIamPoliciesResult extends OperationResult {
+  policies: IamPolicy[];
+}
+
+export interface RotateAccessKeyResult extends OperationResult {
+  accessKey: string;
+  secretKey: string;
+  previousAccessKey?: string;
+  gracePeriodExpiresAt?: Date;
+  createdAt?: Date;
 }
 
 export interface GetObjectResult extends ObjectHeaders {
@@ -441,9 +663,14 @@ export class MeansClient {
     };
   }
 
-  async createBucket(input: BucketInput, options: MeansRequestOptions = {}): Promise<BucketOperationResult> {
+  async createBucket(input: CreateBucketInput, options: MeansRequestOptions = {}): Promise<BucketOperationResult> {
     assertBucket(input.bucket);
-    const response = await this.execute("PUT", this.bucketUrl(input.bucket), { options });
+    const headers = new Headers();
+    if (input.objectLockEnabledForBucket) {
+      headers.set("x-amz-bucket-object-lock-enabled", "true");
+    }
+
+    const response = await this.execute("PUT", this.bucketUrl(input.bucket), { headers, options });
     return {
       bucket: input.bucket,
       response,
@@ -620,6 +847,134 @@ export class MeansClient {
     return this.deleteBucketXmlConfiguration(input, "notification", options);
   }
 
+  async getObjectLockConfiguration(
+    input: BucketInput,
+    options: MeansRequestOptions = {}
+  ): Promise<ObjectLockConfigurationResult> {
+    assertBucket(input.bucket);
+    const url = this.bucketUrl(input.bucket);
+    url.searchParams.set("object-lock", "");
+    const response = await this.execute("GET", url, { options });
+    const xml = await response.text();
+    return {
+      bucket: input.bucket,
+      configuration: parseObjectLockConfiguration(xml),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async putObjectLockConfiguration(
+    input: PutObjectLockConfigurationInput,
+    options: MeansRequestOptions = {}
+  ): Promise<BucketOperationResult> {
+    assertBucket(input.bucket);
+    assertObjectLockConfiguration(input.configuration);
+    const url = this.bucketUrl(input.bucket);
+    url.searchParams.set("object-lock", "");
+    const response = await this.execute("PUT", url, {
+      body: objectLockConfigurationXml(input.configuration),
+      headers: { "content-type": "application/xml" },
+      options
+    });
+    return {
+      bucket: input.bucket,
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async getObjectRetention(
+    input: ObjectVersionInput,
+    options: MeansRequestOptions = {}
+  ): Promise<ObjectRetentionResult> {
+    assertBucket(input.bucket);
+    assertKey(input.key);
+    const url = this.objectUrl(input.bucket, input.key);
+    url.searchParams.set("retention", "");
+    appendQuery(url, "versionId", input.versionId);
+    const response = await this.execute("GET", url, { options });
+    const xml = await response.text();
+    const parsed = parseObjectRetention(xml);
+    return {
+      bucket: input.bucket,
+      key: input.key,
+      versionId: input.versionId,
+      mode: parsed.mode,
+      retainUntilDate: parsed.retainUntilDate,
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async putObjectRetention(
+    input: PutObjectRetentionInput,
+    options: MeansRequestOptions = {}
+  ): Promise<OperationResult> {
+    assertBucket(input.bucket);
+    assertKey(input.key);
+    assertObjectRetention(input.retention);
+    const url = this.objectUrl(input.bucket, input.key);
+    url.searchParams.set("retention", "");
+    appendQuery(url, "versionId", input.versionId);
+    const headers = new Headers({ "content-type": "application/xml" });
+    if (input.bypassGovernanceRetention) {
+      headers.set("x-amz-bypass-governance-retention", "true");
+    }
+
+    const response = await this.execute("PUT", url, {
+      body: objectRetentionXml(input.retention),
+      headers,
+      options
+    });
+    return {
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async getObjectLegalHold(
+    input: ObjectVersionInput,
+    options: MeansRequestOptions = {}
+  ): Promise<ObjectLegalHoldResult> {
+    assertBucket(input.bucket);
+    assertKey(input.key);
+    const url = this.objectUrl(input.bucket, input.key);
+    url.searchParams.set("legal-hold", "");
+    appendQuery(url, "versionId", input.versionId);
+    const response = await this.execute("GET", url, { options });
+    const xml = await response.text();
+    return {
+      bucket: input.bucket,
+      key: input.key,
+      versionId: input.versionId,
+      status: parseObjectLegalHold(xml),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async putObjectLegalHold(
+    input: PutObjectLegalHoldInput,
+    options: MeansRequestOptions = {}
+  ): Promise<OperationResult> {
+    assertBucket(input.bucket);
+    assertKey(input.key);
+    const status = normalizeLegalHoldStatus(input.status);
+    const url = this.objectUrl(input.bucket, input.key);
+    url.searchParams.set("legal-hold", "");
+    appendQuery(url, "versionId", input.versionId);
+    const response = await this.execute("PUT", url, {
+      body: objectLegalHoldXml(status),
+      headers: { "content-type": "application/xml" },
+      options
+    });
+    return {
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
   async putObject(input: PutObjectInput, options: MeansRequestOptions = {}): Promise<PutObjectResult> {
     assertBucket(input.bucket);
     assertKey(input.key);
@@ -662,13 +1017,22 @@ export class MeansClient {
     };
   }
 
-  async deleteObject(input: ObjectVersionInput, options: MeansRequestOptions = {}): Promise<OperationResult> {
+  async deleteObject(input: DeleteObjectInput, options: MeansRequestOptions = {}): Promise<DeleteObjectResult> {
     assertBucket(input.bucket);
     assertKey(input.key);
     const url = this.objectUrl(input.bucket, input.key);
     appendQuery(url, "versionId", input.versionId);
-    const response = await this.execute("DELETE", url, { options });
+    const headers = new Headers();
+    if (input.bypassGovernanceRetention) {
+      headers.set("x-amz-bypass-governance-retention", "true");
+    }
+
+    const response = await this.execute("DELETE", url, { headers, options });
     return {
+      bucket: input.bucket,
+      key: input.key,
+      versionId: response.headers.get("x-amz-version-id") ?? undefined,
+      deleteMarker: (response.headers.get("x-amz-delete-marker") ?? "false").toLowerCase() === "true",
       response,
       requestId: getRequestId(response)
     };
@@ -1066,8 +1430,295 @@ export class MeansClient {
     };
   }
 
+  async assumeRole(input: AssumeRoleInput, options: MeansRequestOptions = {}): Promise<AssumeRoleResult> {
+    assertNonEmpty(input.roleArn, "Role ARN is required.");
+    assertNonEmpty(input.roleSessionName, "Role session name is required.");
+    assertPositiveInteger(input.durationSeconds, "durationSeconds");
+    const params = new URLSearchParams();
+    params.set("Action", "AssumeRole");
+    params.set("Version", "2011-06-15");
+    params.set("RoleArn", input.roleArn);
+    params.set("RoleSessionName", input.roleSessionName);
+    if (input.durationSeconds != null) {
+      params.set("DurationSeconds", input.durationSeconds.toString());
+    }
+
+    if (input.policy) {
+      params.set("Policy", input.policy);
+    }
+
+    const response = await this.execute("POST", this.endpointUrl("/sts"), {
+      body: params.toString(),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      options
+    });
+    const xml = await response.text();
+    const parsed = parseAssumeRole(xml);
+    return {
+      credentials: parsed.credentials,
+      assumedRoleUser: parsed.assumedRoleUser,
+      response,
+      requestId: parsed.requestId ?? getRequestId(response)
+    };
+  }
+
+  async getSessionToken(input: GetSessionTokenInput = {}, options: MeansRequestOptions = {}): Promise<GetSessionTokenResult> {
+    assertPositiveInteger(input.durationSeconds, "durationSeconds");
+    const params = new URLSearchParams();
+    params.set("Action", "GetSessionToken");
+    params.set("Version", "2011-06-15");
+    if (input.durationSeconds != null) {
+      params.set("DurationSeconds", input.durationSeconds.toString());
+    }
+
+    const response = await this.execute("POST", this.endpointUrl("/sts"), {
+      body: params.toString(),
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      options
+    });
+    const xml = await response.text();
+    const parsed = parseGetSessionToken(xml);
+    return {
+      credentials: parsed.credentials,
+      response,
+      requestId: parsed.requestId ?? getRequestId(response)
+    };
+  }
+
+  async listIamUsers(input: ListIamInput = {}, options: MeansRequestOptions = {}): Promise<ListIamUsersResult> {
+    const url = this.endpointUrl("/api/iam/users");
+    appendQuery(url, "tenantId", input.tenantId);
+    const response = await this.execute("GET", url, { options });
+    const text = await response.text();
+    return {
+      users: parseIamUsersJson(text),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async createIamUser(input: CreateIamUserInput, options: MeansRequestOptions = {}): Promise<IamUserResult> {
+    assertNonEmpty(input.userName, "IAM user name is required.");
+    const payload: Record<string, unknown> = {
+      userName: input.userName,
+      enabled: input.enabled ?? true
+    };
+    if (input.tenantId) {
+      payload.tenantId = input.tenantId;
+    }
+
+    if (input.policies) {
+      payload.policies = input.policies;
+    }
+
+    if (input.groups) {
+      payload.groups = input.groups;
+    }
+
+    const response = await this.execute("POST", this.endpointUrl("/api/iam/users"), {
+      body: JSON.stringify(payload),
+      headers: { "content-type": "application/json" },
+      options
+    });
+    const text = await response.text();
+    return {
+      user: parseIamUserJson(text, input.userName),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async getIamUser(input: IamUserInput, options: MeansRequestOptions = {}): Promise<IamUserResult> {
+    assertNonEmpty(input.userName, "IAM user name is required.");
+    const response = await this.execute("GET", this.endpointUrl(`/api/iam/users/${encodePathSegment(input.userName)}`), { options });
+    const text = await response.text();
+    return {
+      user: parseIamUserJson(text, input.userName),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async deleteIamUser(input: IamUserInput, options: MeansRequestOptions = {}): Promise<OperationResult> {
+    assertNonEmpty(input.userName, "IAM user name is required.");
+    const response = await this.execute("DELETE", this.endpointUrl(`/api/iam/users/${encodePathSegment(input.userName)}`), { options });
+    return {
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async listIamRoles(input: ListIamInput = {}, options: MeansRequestOptions = {}): Promise<ListIamRolesResult> {
+    const url = this.endpointUrl("/api/iam/roles");
+    appendQuery(url, "tenantId", input.tenantId);
+    const response = await this.execute("GET", url, { options });
+    const text = await response.text();
+    return {
+      roles: parseIamRolesJson(text),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async createIamRole(input: CreateIamRoleInput, options: MeansRequestOptions = {}): Promise<IamRoleResult> {
+    assertNonEmpty(input.roleName, "IAM role name is required.");
+    const payload: Record<string, unknown> = {
+      roleName: input.roleName
+    };
+    if (input.tenantId) {
+      payload.tenantId = input.tenantId;
+    }
+
+    if (input.assumeRolePolicyDocument) {
+      payload.assumeRolePolicyDocument = input.assumeRolePolicyDocument;
+    }
+
+    if (input.policies) {
+      payload.policies = input.policies;
+    }
+
+    if (input.maxSessionDurationSeconds != null) {
+      payload.maxSessionDurationSeconds = input.maxSessionDurationSeconds;
+    }
+
+    if (input.description) {
+      payload.description = input.description;
+    }
+
+    const response = await this.execute("POST", this.endpointUrl("/api/iam/roles"), {
+      body: JSON.stringify(payload),
+      headers: { "content-type": "application/json" },
+      options
+    });
+    const text = await response.text();
+    return {
+      role: parseIamRoleJson(text, input.roleName),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async getIamRole(input: IamRoleInput, options: MeansRequestOptions = {}): Promise<IamRoleResult> {
+    assertNonEmpty(input.roleName, "IAM role name is required.");
+    const response = await this.execute("GET", this.endpointUrl(`/api/iam/roles/${encodePathSegment(input.roleName)}`), { options });
+    const text = await response.text();
+    return {
+      role: parseIamRoleJson(text, input.roleName),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async deleteIamRole(input: IamRoleInput, options: MeansRequestOptions = {}): Promise<OperationResult> {
+    assertNonEmpty(input.roleName, "IAM role name is required.");
+    const response = await this.execute("DELETE", this.endpointUrl(`/api/iam/roles/${encodePathSegment(input.roleName)}`), { options });
+    return {
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async listIamPolicies(input: ListIamInput = {}, options: MeansRequestOptions = {}): Promise<ListIamPoliciesResult> {
+    const url = this.endpointUrl("/api/iam/policies");
+    appendQuery(url, "tenantId", input.tenantId);
+    const response = await this.execute("GET", url, { options });
+    const text = await response.text();
+    return {
+      policies: parseIamPoliciesJson(text),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async getIamPolicy(input: IamPolicyInput, options: MeansRequestOptions = {}): Promise<IamPolicyResult> {
+    assertNonEmpty(input.policyName, "IAM policy name is required.");
+    const response = await this.execute("GET", this.endpointUrl(`/api/iam/policies/${encodePathSegment(input.policyName)}`), { options });
+    const text = await response.text();
+    return {
+      policy: parseIamPolicyJson(text, input.policyName),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async putIamPolicy(input: PutIamPolicyInput, options: MeansRequestOptions = {}): Promise<IamPolicyResult> {
+    assertNonEmpty(input.policyName, "IAM policy name is required.");
+    assertNonEmpty(input.document, "IAM policy document is required.");
+    const payload: Record<string, unknown> = {
+      policyName: input.policyName,
+      document: input.document
+    };
+    if (input.description) {
+      payload.description = input.description;
+    }
+
+    if (input.tenantId) {
+      payload.tenantId = input.tenantId;
+    }
+
+    const response = await this.execute("PUT", this.endpointUrl(`/api/iam/policies/${encodePathSegment(input.policyName)}`), {
+      body: JSON.stringify(payload),
+      headers: { "content-type": "application/json" },
+      options
+    });
+    const text = await response.text();
+    return {
+      policy: parseIamPolicyJson(text, input.policyName, input.document),
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async deleteIamPolicy(input: IamPolicyInput, options: MeansRequestOptions = {}): Promise<OperationResult> {
+    assertNonEmpty(input.policyName, "IAM policy name is required.");
+    const response = await this.execute("DELETE", this.endpointUrl(`/api/iam/policies/${encodePathSegment(input.policyName)}`), { options });
+    return {
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
+  async rotateAccessKey(input: RotateAccessKeyInput, options: MeansRequestOptions = {}): Promise<RotateAccessKeyResult> {
+    assertNonEmpty(input.accessKey, "Access key is required.");
+    if (input.gracePeriodSeconds != null && (!Number.isInteger(input.gracePeriodSeconds) || input.gracePeriodSeconds < 0)) {
+      throw new RangeError("gracePeriodSeconds must be a non-negative integer.");
+    }
+
+    const payload: Record<string, unknown> = {};
+    if (input.gracePeriodSeconds != null) {
+      payload.gracePeriodSeconds = input.gracePeriodSeconds;
+    }
+
+    if (input.deactivateOldKey != null) {
+      payload.deactivateOldKey = input.deactivateOldKey;
+    }
+
+    if (input.description) {
+      payload.description = input.description;
+    }
+
+    const response = await this.execute("POST", this.endpointUrl(`/api/iam/access-keys/${encodePathSegment(input.accessKey)}/rotate`), {
+      body: JSON.stringify(payload),
+      headers: { "content-type": "application/json" },
+      options
+    });
+    const text = await response.text();
+    const parsed = parseRotateAccessKeyJson(text, input.accessKey);
+    return {
+      ...parsed,
+      response,
+      requestId: getRequestId(response)
+    };
+  }
+
   protected serviceUrl(): URL {
     return buildMeansServiceUrl({ endpoint: this.endpoint });
+  }
+
+  protected endpointUrl(relativePath: string): URL {
+    const url = buildMeansServiceUrl({ endpoint: this.endpoint });
+    url.pathname = joinUrlPath(url.pathname, relativePath.replace(/^\/+/, ""));
+    return url;
   }
 
   protected bucketUrl(bucket: string): URL {
@@ -1283,6 +1934,9 @@ function objectWriteHeaders(input: {
   metadata?: ObjectMetadata;
   cacheControl?: string;
   contentDisposition?: string;
+  objectLockMode?: ObjectLockMode;
+  objectLockRetainUntilDate?: Date | string;
+  objectLockLegalHoldStatus?: ObjectLockLegalHoldStatus;
 }): Headers {
   const headers = new Headers();
   if (input.contentType) {
@@ -1295,6 +1949,18 @@ function objectWriteHeaders(input: {
 
   if (input.contentDisposition) {
     headers.set("content-disposition", input.contentDisposition);
+  }
+
+  if (input.objectLockMode) {
+    headers.set("x-amz-object-lock-mode", normalizeObjectLockMode(input.objectLockMode));
+  }
+
+  if (input.objectLockRetainUntilDate != null) {
+    headers.set("x-amz-object-lock-retain-until-date", formatIso8601Utc(input.objectLockRetainUntilDate));
+  }
+
+  if (input.objectLockLegalHoldStatus) {
+    headers.set("x-amz-object-lock-legal-hold", normalizeLegalHoldStatus(input.objectLockLegalHoldStatus));
   }
 
   for (const [rawName, value] of Object.entries(input.metadata ?? {})) {
@@ -1325,6 +1991,9 @@ function parseObjectHeaders(response: Response): ObjectHeaders {
     contentDisposition: response.headers.get("content-disposition") ?? undefined,
     contentEncoding: response.headers.get("content-encoding") ?? undefined,
     acceptRanges: response.headers.get("accept-ranges") ?? undefined,
+    objectLockMode: (response.headers.get("x-amz-object-lock-mode") as ObjectLockMode | null) ?? undefined,
+    objectLockRetainUntilDate: parseDate(response.headers.get("x-amz-object-lock-retain-until-date") ?? undefined),
+    objectLockLegalHoldStatus: (response.headers.get("x-amz-object-lock-legal-hold") as ObjectLockLegalHoldStatus | null) ?? undefined,
     metadata,
     requestId: getRequestId(response)
   };
@@ -1464,6 +2133,369 @@ function bucketLifecycleXml(configuration: BucketLifecycleConfiguration): string
   return `<LifecycleConfiguration>${configuration.rules.map((rule) =>
     `<Rule><ID>${escapeXml(rule.id)}</ID><Status>${escapeXml(rule.status)}</Status><Filter><Prefix>${escapeXml(rule.prefix ?? "")}</Prefix></Filter>${rule.expirationDays == null ? "" : `<Expiration><Days>${rule.expirationDays}</Days></Expiration>`}${rule.noncurrentVersionExpirationDays == null ? "" : `<NoncurrentVersionExpiration><NoncurrentDays>${rule.noncurrentVersionExpirationDays}</NoncurrentDays></NoncurrentVersionExpiration>`}${rule.abortIncompleteMultipartUploadDays == null ? "" : `<AbortIncompleteMultipartUpload><DaysAfterInitiation>${rule.abortIncompleteMultipartUploadDays}</DaysAfterInitiation></AbortIncompleteMultipartUpload>`}</Rule>`
   ).join("")}</LifecycleConfiguration>`;
+}
+
+function parseObjectLockConfiguration(xml: string): ObjectLockConfiguration {
+  const objectLockEnabled = (readXmlTag(xml, "ObjectLockEnabled") as "Enabled" | undefined) ?? "Enabled";
+  const defaultRetentionXml = findXmlElements(xml, "DefaultRetention")[0];
+  if (!defaultRetentionXml) {
+    return { objectLockEnabled };
+  }
+
+  return {
+    objectLockEnabled,
+    rule: {
+      defaultRetention: {
+        mode: (readXmlTag(defaultRetentionXml, "Mode") as ObjectLockMode | undefined) ?? "GOVERNANCE",
+        days: parseInteger(readXmlTag(defaultRetentionXml, "Days")),
+        years: parseInteger(readXmlTag(defaultRetentionXml, "Years"))
+      }
+    }
+  };
+}
+
+function objectLockConfigurationXml(configuration: ObjectLockConfiguration): string {
+  const retention = configuration.rule?.defaultRetention;
+  const ruleXml = retention
+    ? `<Rule><DefaultRetention><Mode>${normalizeObjectLockMode(retention.mode)}</Mode>${retention.days != null ? `<Days>${retention.days}</Days>` : `<Years>${retention.years}</Years>`}</DefaultRetention></Rule>`
+    : "";
+  return `<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectLockEnabled>Enabled</ObjectLockEnabled>${ruleXml}</ObjectLockConfiguration>`;
+}
+
+function parseObjectRetention(xml: string): { mode?: ObjectLockMode; retainUntilDate?: Date } {
+  const mode = readXmlTag(xml, "Mode") as ObjectLockMode | undefined;
+  const retainUntilDate = parseDate(readXmlTag(xml, "RetainUntilDate"));
+  return { mode, retainUntilDate };
+}
+
+function objectRetentionXml(retention: ObjectRetention): string {
+  return `<Retention xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Mode>${normalizeObjectLockMode(retention.mode)}</Mode><RetainUntilDate>${escapeXml(formatIso8601Utc(retention.retainUntilDate))}</RetainUntilDate></Retention>`;
+}
+
+function parseObjectLegalHold(xml: string): ObjectLockLegalHoldStatus {
+  const status = readXmlTag(xml, "Status");
+  return status?.toUpperCase() === "ON" ? "ON" : "OFF";
+}
+
+function objectLegalHoldXml(status: ObjectLockLegalHoldStatus): string {
+  return `<LegalHold xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>${normalizeLegalHoldStatus(status)}</Status></LegalHold>`;
+}
+
+function parseAssumeRole(xml: string): { credentials: StsCredentials; assumedRoleUser: AssumedRoleUser; requestId?: string } {
+  const credentialsXml = findXmlElements(xml, "Credentials")[0] ?? "";
+  const userXml = findXmlElements(xml, "AssumedRoleUser")[0] ?? "";
+  const metadataXml = findXmlElements(xml, "ResponseMetadata")[0] ?? "";
+  return {
+    credentials: parseStsCredentials(credentialsXml),
+    assumedRoleUser: {
+      assumedRoleId: readXmlTag(userXml, "AssumedRoleId") ?? "",
+      arn: readXmlTag(userXml, "Arn") ?? ""
+    },
+    requestId: readXmlTag(metadataXml, "RequestId")
+  };
+}
+
+function parseGetSessionToken(xml: string): { credentials: StsCredentials; requestId?: string } {
+  const credentialsXml = findXmlElements(xml, "Credentials")[0] ?? "";
+  const metadataXml = findXmlElements(xml, "ResponseMetadata")[0] ?? "";
+  return {
+    credentials: parseStsCredentials(credentialsXml),
+    requestId: readXmlTag(metadataXml, "RequestId")
+  };
+}
+
+function parseStsCredentials(xml: string): StsCredentials {
+  return {
+    accessKeyId: readXmlTag(xml, "AccessKeyId") ?? "",
+    secretAccessKey: readXmlTag(xml, "SecretAccessKey") ?? "",
+    sessionToken: readXmlTag(xml, "SessionToken") ?? "",
+    expiration: parseDate(readXmlTag(xml, "Expiration"))
+  };
+}
+
+function parseIamUsersJson(text: string): IamUser[] {
+  const parsed = safeJsonParse(text);
+  const items = extractJsonArray(parsed, "users", "items");
+  return items.filter(isJsonObject).map((item) => mapIamUser(item));
+}
+
+function parseIamUserJson(text: string, fallbackUserName?: string): IamUser {
+  const parsed = safeJsonParse(text);
+  const obj = unwrapJsonObject(parsed, "user");
+  const user = mapIamUser(obj);
+  if (!user.userName && fallbackUserName) {
+    user.userName = fallbackUserName;
+  }
+
+  return user;
+}
+
+function parseIamRolesJson(text: string): IamRole[] {
+  const parsed = safeJsonParse(text);
+  const items = extractJsonArray(parsed, "roles", "items");
+  return items.filter(isJsonObject).map((item) => mapIamRole(item));
+}
+
+function parseIamRoleJson(text: string, fallbackRoleName?: string): IamRole {
+  const parsed = safeJsonParse(text);
+  const obj = unwrapJsonObject(parsed, "role");
+  const role = mapIamRole(obj);
+  if (!role.roleName && fallbackRoleName) {
+    role.roleName = fallbackRoleName;
+  }
+
+  return role;
+}
+
+function parseIamPoliciesJson(text: string): IamPolicy[] {
+  const parsed = safeJsonParse(text);
+  const items = extractJsonArray(parsed, "policies", "items");
+  return items.filter(isJsonObject).map((item) => mapIamPolicy(item));
+}
+
+function parseIamPolicyJson(text: string, fallbackPolicyName?: string, fallbackDocument?: string): IamPolicy {
+  const parsed = safeJsonParse(text);
+  const obj = unwrapJsonObject(parsed, "policy");
+  const policy = mapIamPolicy(obj);
+  if (!policy.policyName && fallbackPolicyName) {
+    policy.policyName = fallbackPolicyName;
+  }
+
+  if (!policy.document && fallbackDocument) {
+    policy.document = fallbackDocument;
+  }
+
+  return policy;
+}
+
+function parseRotateAccessKeyJson(
+  text: string,
+  previousAccessKey: string
+): Omit<RotateAccessKeyResult, "response" | "requestId"> {
+  const parsed = safeJsonParse(text);
+  const obj = isJsonObject(parsed) ? parsed : {};
+  return {
+    accessKey: readJsonString(obj, "accessKey")
+      ?? readJsonString(obj, "newAccessKey")
+      ?? readJsonString(obj, "accessKeyId")
+      ?? "",
+    secretKey: readJsonString(obj, "secretKey")
+      ?? readJsonString(obj, "newSecretKey")
+      ?? readJsonString(obj, "secretAccessKey")
+      ?? "",
+    previousAccessKey: readJsonString(obj, "previousAccessKey")
+      ?? readJsonString(obj, "oldAccessKey")
+      ?? previousAccessKey,
+    gracePeriodExpiresAt: parseDate(readJsonString(obj, "gracePeriodExpiresAt") ?? readJsonString(obj, "oldKeyExpiresAt")),
+    createdAt: parseDate(readJsonString(obj, "createdAt"))
+  };
+}
+
+function mapIamUser(obj: Record<string, unknown>): IamUser {
+  return {
+    userName: readJsonString(obj, "userName") ?? readJsonString(obj, "name") ?? "",
+    tenantId: readJsonString(obj, "tenantId"),
+    arn: readJsonString(obj, "arn"),
+    enabled: readJsonBool(obj, "enabled") ?? true,
+    policies: readJsonStringArray(obj, "policies") ?? readJsonStringArray(obj, "attachedPolicies") ?? [],
+    groups: readJsonStringArray(obj, "groups") ?? [],
+    createdAt: parseDate(readJsonString(obj, "createdAt")),
+    updatedAt: parseDate(readJsonString(obj, "updatedAt"))
+  };
+}
+
+function mapIamRole(obj: Record<string, unknown>): IamRole {
+  return {
+    roleName: readJsonString(obj, "roleName") ?? readJsonString(obj, "name") ?? "",
+    tenantId: readJsonString(obj, "tenantId"),
+    arn: readJsonString(obj, "arn"),
+    assumeRolePolicyDocument: readJsonStringOrJson(obj, "assumeRolePolicyDocument")
+      ?? readJsonStringOrJson(obj, "trustPolicyJson")
+      ?? readJsonStringOrJson(obj, "trustPolicy"),
+    policies: readJsonStringArray(obj, "policies") ?? readJsonStringArray(obj, "attachedPolicies") ?? [],
+    maxSessionDurationSeconds: readJsonNumber(obj, "maxSessionDurationSeconds") ?? readJsonNumber(obj, "maxSessionDuration"),
+    description: readJsonString(obj, "description"),
+    createdAt: parseDate(readJsonString(obj, "createdAt")),
+    updatedAt: parseDate(readJsonString(obj, "updatedAt"))
+  };
+}
+
+function mapIamPolicy(obj: Record<string, unknown>): IamPolicy {
+  return {
+    policyName: readJsonString(obj, "policyName") ?? readJsonString(obj, "name") ?? "",
+    tenantId: readJsonString(obj, "tenantId"),
+    arn: readJsonString(obj, "arn"),
+    document: readJsonStringOrJson(obj, "document")
+      ?? readJsonStringOrJson(obj, "policyDocument")
+      ?? readJsonStringOrJson(obj, "policyJson")
+      ?? "",
+    description: readJsonString(obj, "description"),
+    createdAt: parseDate(readJsonString(obj, "createdAt")),
+    updatedAt: parseDate(readJsonString(obj, "updatedAt"))
+  };
+}
+
+function safeJsonParse(text: string): unknown {
+  if (!text || text.trim().length === 0) {
+    return undefined;
+  }
+
+  return JSON.parse(text);
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractJsonArray(value: unknown, primaryKey: string, secondaryKey: string): unknown[] {
+  if (Array.isArray(value)) {
+    return value;
+  }
+
+  if (isJsonObject(value)) {
+    const primary = value[primaryKey];
+    if (Array.isArray(primary)) {
+      return primary;
+    }
+
+    const secondary = value[secondaryKey];
+    if (Array.isArray(secondary)) {
+      return secondary;
+    }
+  }
+
+  return [];
+}
+
+function unwrapJsonObject(value: unknown, wrapperKey: string): Record<string, unknown> {
+  if (isJsonObject(value)) {
+    const wrapped = value[wrapperKey];
+    if (isJsonObject(wrapped)) {
+      return wrapped;
+    }
+
+    return value;
+  }
+
+  return {};
+}
+
+function readJsonString(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function readJsonStringOrJson(obj: Record<string, unknown>, key: string): string | undefined {
+  const value = obj[key];
+  if (typeof value === "string") {
+    return value;
+  }
+
+  if (value != null && typeof value === "object") {
+    return JSON.stringify(value);
+  }
+
+  return undefined;
+}
+
+function readJsonBool(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const value = obj[key];
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function readJsonNumber(obj: Record<string, unknown>, key: string): number | undefined {
+  const value = obj[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function readJsonStringArray(obj: Record<string, unknown>, key: string): string[] | undefined {
+  const value = obj[key];
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+
+  return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+function formatIso8601Utc(value: Date | string): string {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) {
+      throw new TypeError("Invalid date value.");
+    }
+
+    return value.toISOString();
+  }
+
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new TypeError("Invalid date string.");
+  }
+
+  return parsed.toISOString();
+}
+
+function assertNonEmpty(value: string | undefined, message: string): void {
+  if (!value || value.trim().length === 0) {
+    throw new TypeError(message);
+  }
+}
+
+function normalizeObjectLockMode(mode: ObjectLockMode): ObjectLockMode {
+  const normalized = mode?.toUpperCase();
+  if (normalized === "GOVERNANCE" || normalized === "COMPLIANCE") {
+    return normalized;
+  }
+
+  throw new TypeError("Object Lock mode must be GOVERNANCE or COMPLIANCE.");
+}
+
+function normalizeLegalHoldStatus(status: ObjectLockLegalHoldStatus): ObjectLockLegalHoldStatus {
+  const normalized = status?.toUpperCase();
+  if (normalized === "ON" || normalized === "OFF") {
+    return normalized;
+  }
+
+  throw new TypeError("Object legal hold status must be ON or OFF.");
+}
+
+function assertObjectLockConfiguration(configuration: ObjectLockConfiguration): void {
+  if (!configuration || typeof configuration !== "object") {
+    throw new TypeError("Object Lock configuration is required.");
+  }
+
+  if (configuration.objectLockEnabled != null && configuration.objectLockEnabled !== "Enabled") {
+    throw new TypeError("objectLockEnabled must be Enabled.");
+  }
+
+  const retention = configuration.rule?.defaultRetention;
+  if (!retention) {
+    return;
+  }
+
+  normalizeObjectLockMode(retention.mode);
+  if (retention.days != null && retention.years != null) {
+    throw new TypeError("DefaultRetention cannot specify both days and years.");
+  }
+
+  if (retention.days == null && retention.years == null) {
+    throw new TypeError("DefaultRetention must specify either days or years.");
+  }
+
+  assertPositiveInteger(retention.days, "days");
+  assertPositiveInteger(retention.years, "years");
+}
+
+function assertObjectRetention(retention: ObjectRetention): void {
+  if (!retention || typeof retention !== "object") {
+    throw new TypeError("Object retention is required.");
+  }
+
+  normalizeObjectLockMode(retention.mode);
+  if (retention.retainUntilDate == null) {
+    throw new TypeError("retainUntilDate is required.");
+  }
+
+  formatIso8601Utc(retention.retainUntilDate);
 }
 
 function copySourceHeader(bucket: string, key: string, versionId?: string): string {
@@ -1766,17 +2798,34 @@ function requiresDuplex(body: BodyPayload): boolean {
 
 async function throwSdkError(response: Response): Promise<never> {
   const body = await response.text().catch(() => "");
-  const code = readXmlTag(body, "Code");
-  const message = readXmlTag(body, "Message")
-    ?? response.statusText
-    ?? `Means request failed with status ${response.status}.`;
+  let code = readXmlTag(body, "Code");
+  let message = readXmlTag(body, "Message");
+  let requestId = readXmlTag(body, "RequestId") ?? getRequestId(response);
+  let resource = readXmlTag(body, "Resource");
 
-  throw new MeansSdkError(message, {
-    statusCode: response.status,
-    code,
-    requestId: readXmlTag(body, "RequestId") ?? getRequestId(response),
-    resource: readXmlTag(body, "Resource"),
-    response,
-    body
-  });
+  if (!code && !message && body.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body);
+      if (isJsonObject(parsed)) {
+        code = readJsonString(parsed, "code") ?? readJsonString(parsed, "error");
+        message = readJsonString(parsed, "message") ?? readJsonString(parsed, "error");
+        requestId = readJsonString(parsed, "requestId") ?? requestId;
+        resource = readJsonString(parsed, "resource");
+      }
+    } catch {
+      // Fall back to HTTP status text below.
+    }
+  }
+
+  throw new MeansSdkError(
+    message ?? response.statusText ?? `Means request failed with status ${response.status}.`,
+    {
+      statusCode: response.status,
+      code,
+      requestId,
+      resource,
+      response,
+      body
+    }
+  );
 }
