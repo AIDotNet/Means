@@ -18,6 +18,15 @@ public sealed partial class XlFsStore
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
         var normalized = NormalizeVersioningStatus(status);
+        if (!string.Equals(normalized, BucketVersioningStatuses.Enabled, StringComparison.Ordinal)
+            && await IsBucketObjectLockEnabledAsync(bucketName, cancellationToken))
+        {
+            throw new MeansException(
+                MeansErrorCodes.InvalidBucketState,
+                "An Object Lock configuration is present on this bucket, so the versioning state cannot be changed.",
+                409);
+        }
+
         await Db.PutJsonAsync(Keys.BucketVersioning(bucketName), normalized, cancellationToken);
         return new BucketVersioningInfo(bucketName, normalized);
     }
@@ -163,8 +172,28 @@ public sealed partial class XlFsStore
                             && record.LastModified <= cutoff
                             && (!current.TryGetValue(record.Key, out var currentVersion) || currentVersion != record.VersionId))
                         {
-                            await Db.PutBatchAsync([new LogDbMutation(Keys.Version(record.BucketName, record.Key, record.VersionId), null, true)], cancellationToken);
-                            await DeleteObjectFilesQuietlyAsync(record, CancellationToken.None);
+                            if (!record.IsDeleteMarker
+                                && await IsVersionProtectedAsync(
+                                    record.BucketName,
+                                    record.Key,
+                                    record.VersionId,
+                                    nowUtc,
+                                    bypassGovernanceRetention: false,
+                                    cancellationToken))
+                            {
+                                continue;
+                            }
+
+                            await Db.PutBatchAsync([
+                                new LogDbMutation(Keys.Version(record.BucketName, record.Key, record.VersionId), null, true),
+                                new LogDbMutation(Keys.ObjectRetention(record.BucketName, record.Key, record.VersionId), null, true),
+                                new LogDbMutation(Keys.ObjectLegalHold(record.BucketName, record.Key, record.VersionId), null, true)
+                            ], cancellationToken);
+                            if (!record.IsDeleteMarker)
+                            {
+                                await DeleteObjectFilesQuietlyAsync(record, CancellationToken.None);
+                            }
+
                             applied++;
                         }
                     }

@@ -17,4 +17,5 @@ public sealed record ObjectInfo(
     string? ContentDisposition,
     string? VersionId = null,
     string? ServerSideEncryption = null,
-    string? KmsKeyId = null);
+    string? KmsKeyId = null,
+    string? StorageClass = null);

@@ -66,6 +66,24 @@ public sealed partial class XlFsStore
 
         public static string BucketSettings(string bucket) => "bs:" + Escape(bucket);
 
+        public static string BucketObjectLock(string bucket) => "buckets/" + bucket + "/object-lock";
+
+        public static string ObjectRetention(string bucket, string key, string versionId)
+        {
+            return "objects/" + bucket + "/" + Escape(key) + "/versions/" + Escape(versionId) + "/retention";
+        }
+
+        public static string ObjectLegalHold(string bucket, string key, string versionId)
+        {
+            return "objects/" + bucket + "/" + Escape(key) + "/versions/" + Escape(versionId) + "/legal-hold";
+        }
+
+        public static string BucketQuota(string bucket) => "buckets/" + bucket + "/quota";
+
+        public static string TenantQuota(string tenantId) => "tenants/" + tenantId + "/quota";
+
+        public static string BucketTenant(string bucket) => "buckets/" + bucket + "/tenant";
+
         public static string AccessKey(string accessKey) => "ak:" + Escape(accessKey);
 
         public static string Audit(long id) => "audit:" + id.ToString("D20");

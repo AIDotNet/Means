@@ -7,6 +7,8 @@ using Microsoft.Extensions.Options;
 namespace Means.Infrastructure.XlFs;
 
 public sealed partial class XlFsStore : IObjectStore,
+    IObjectLockStore,
+    IQuotaStore,
     IAccessKeyStore,
     IBucketEncryptionStore,
     IIamStore,
@@ -26,6 +28,7 @@ public sealed partial class XlFsStore : IObjectStore,
     private readonly IObjectPlacementPlanner _placementPlanner;
     private readonly IClusterShardTransport _shardTransport;
     private IServerSideEncryptionProvider? _encryptionProvider;
+    private readonly IStorageClassPolicy _storageClassPolicy;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private readonly SemaphoreSlim _auditLock = new(1, 1);
     private bool _initialized;
@@ -36,7 +39,7 @@ public sealed partial class XlFsStore : IObjectStore,
     private string _lastAuditHash = AuditGenesisHash;
 
     public XlFsStore(IOptions<XlFsOptions> options)
-        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null)
+        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null, storageClassPolicy: DefaultStorageClassPolicy.Instance)
     {
     }
 
@@ -44,13 +47,15 @@ public sealed partial class XlFsStore : IObjectStore,
         IOptions<XlFsOptions> options,
         IObjectPlacementPlanner placementPlanner,
         IClusterShardTransport shardTransport,
-        IServerSideEncryptionProvider? encryptionProvider = null)
+        IServerSideEncryptionProvider? encryptionProvider = null,
+        IStorageClassPolicy? storageClassPolicy = null)
     {
         _options = options.Value;
         _options.ObjectsPath = ResolvePath(_options.ObjectsPath);
         _placementPlanner = placementPlanner;
         _shardTransport = shardTransport;
         _encryptionProvider = encryptionProvider;
+        _storageClassPolicy = storageClassPolicy ?? DefaultStorageClassPolicy.Instance;
     }
 
     public async ValueTask DisposeAsync()
@@ -519,7 +524,13 @@ public sealed partial class XlFsStore : IObjectStore,
             record.ContentDisposition,
             string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId,
             record.Encryption?.Algorithm,
-            record.Encryption?.KmsKeyId);
+            record.Encryption?.KmsKeyId,
+            NormalizeStorageClass(record.StorageClass));
+    }
+
+    private static string NormalizeStorageClass(string? storageClass)
+    {
+        return string.IsNullOrWhiteSpace(storageClass) ? StorageClasses.Standard : storageClass;
     }
 
     private ErasureCodingProfile DefaultEcProfile()

@@ -8,4 +8,5 @@ public sealed record CompleteMultipartUploadRequest(
     string Key,
     string UploadId,
     IReadOnlyList<CompletedMultipartPart> Parts,
-    string? IdempotencyKey = null);
+    string? IdempotencyKey = null,
+    string? TenantId = null);

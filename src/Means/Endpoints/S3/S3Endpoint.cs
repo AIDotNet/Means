@@ -22,6 +22,7 @@ public static class S3Endpoint
         "lifecycle",
         "location",
         "notification",
+        "object-lock",
         "policy",
         "versioning"
     ];
@@ -30,6 +31,9 @@ public static class S3Endpoint
         HttpContext context,
         IObjectStore store,
         IBucketEncryptionStore encryptionStore,
+        IObjectLockStore objectLockStore,
+        IQuotaStore quotaStore,
+        IStorageClassPolicy storageClassPolicy,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
         IIamStore iamStore,
@@ -84,6 +88,9 @@ public static class S3Endpoint
                 store,
                 encryptionStore,
                 iamStore,
+                objectLockStore,
+                quotaStore,
+                storageClassPolicy,
                 consoleStore,
                 authorizer,
                 cancellationToken);

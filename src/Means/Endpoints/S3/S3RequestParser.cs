@@ -153,6 +153,134 @@ internal static class S3RequestParser
         return S3Xml.ParseBucketEncryption(xml);
     }
 
+    public static bool ParseBucketObjectLockEnabled(HttpContext context)
+    {
+        var value = GetHeader(context, "x-amz-bucket-object-lock-enabled");
+        if (value is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(value.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(value.Trim(), "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid x-amz-bucket-object-lock-enabled header.", 400);
+    }
+
+    public static bool ParseBypassGovernanceRetention(HttpContext context)
+    {
+        var value = GetHeader(context, "x-amz-bypass-governance-retention");
+        if (value is null)
+        {
+            return false;
+        }
+
+        if (string.Equals(value.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (string.Equals(value.Trim(), "false", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid x-amz-bypass-governance-retention header.", 400);
+    }
+
+    public static string ParseStorageClass(HttpContext context, IStorageClassPolicy policy)
+    {
+        return policy.ValidateOrDefault(GetHeader(context, "x-amz-storage-class"));
+    }
+
+    public static (ObjectRetention? Retention, ObjectLegalHold? LegalHold) ParseObjectLockHeaders(HttpContext context)
+    {
+        var mode = GetHeader(context, "x-amz-object-lock-mode");
+        var retainUntilText = GetHeader(context, "x-amz-object-lock-retain-until-date");
+        var legalHoldStatus = GetHeader(context, "x-amz-object-lock-legal-hold");
+
+        ObjectRetention? retention = null;
+        if (mode is not null || retainUntilText is not null)
+        {
+            if (mode is null || retainUntilText is null)
+            {
+                throw new MeansException(
+                    MeansErrorCodes.InvalidArgument,
+                    "Both x-amz-object-lock-mode and x-amz-object-lock-retain-until-date headers must be specified together.",
+                    400);
+            }
+
+            var normalizedMode = mode.Trim();
+            if (!string.Equals(normalizedMode, ObjectLockModes.Governance, StringComparison.Ordinal)
+                && !string.Equals(normalizedMode, ObjectLockModes.Compliance, StringComparison.Ordinal))
+            {
+                throw new MeansException(
+                    MeansErrorCodes.InvalidArgument,
+                    "x-amz-object-lock-mode must be 'GOVERNANCE' or 'COMPLIANCE'.",
+                    400);
+            }
+
+            if (!DateTimeOffset.TryParse(
+                retainUntilText.Trim(),
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var retainUntilDate))
+            {
+                throw new MeansException(
+                    MeansErrorCodes.InvalidArgument,
+                    "x-amz-object-lock-retain-until-date must be a valid ISO-8601 timestamp.",
+                    400);
+            }
+
+            retention = new ObjectRetention(normalizedMode, retainUntilDate.ToUniversalTime());
+        }
+
+        ObjectLegalHold? legalHold = null;
+        if (legalHoldStatus is not null)
+        {
+            var normalizedStatus = legalHoldStatus.Trim();
+            if (!string.Equals(normalizedStatus, ObjectLegalHoldStatuses.On, StringComparison.Ordinal)
+                && !string.Equals(normalizedStatus, ObjectLegalHoldStatuses.Off, StringComparison.Ordinal))
+            {
+                throw new MeansException(
+                    MeansErrorCodes.InvalidArgument,
+                    "x-amz-object-lock-legal-hold must be 'ON' or 'OFF'.",
+                    400);
+            }
+
+            legalHold = new ObjectLegalHold(normalizedStatus);
+        }
+
+        return (retention, legalHold);
+    }
+
+    public static string? ResolveRequestTenantId(HttpContext context, string? authenticatedAccessKey)
+    {
+        return GetHeader(context, "x-means-tenant-id") ?? authenticatedAccessKey;
+    }
+
+    public static async Task<ObjectLockConfiguration> ParseObjectLockConfigurationAsync(Stream body, CancellationToken cancellationToken)
+    {
+        return S3Xml.ParseObjectLockConfiguration(await ReadXmlBodyAsync(body, cancellationToken));
+    }
+
+    public static async Task<ObjectRetention> ParseObjectRetentionAsync(Stream body, CancellationToken cancellationToken)
+    {
+        return S3Xml.ParseObjectRetention(await ReadXmlBodyAsync(body, cancellationToken));
+    }
+
+    public static async Task<ObjectLegalHold> ParseObjectLegalHoldAsync(Stream body, CancellationToken cancellationToken)
+    {
+        return S3Xml.ParseObjectLegalHold(await ReadXmlBodyAsync(body, cancellationToken));
+    }
+
     public static int ParseMaxKeys(string? value)
     {
         return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)

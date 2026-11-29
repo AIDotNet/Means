@@ -29,7 +29,8 @@ public sealed record XlObjectManifest(
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
     string? ContentDisposition,
-    ObjectEncryptionMetadata? Encryption = null);
+    ObjectEncryptionMetadata? Encryption = null,
+    string? StorageClass = null);
 
 public sealed record XlErasureInfo(
     string Algorithm,
@@ -69,7 +70,8 @@ public sealed record XlObjectRecord(
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
     string? ContentDisposition,
-    ObjectEncryptionMetadata? Encryption = null);
+    ObjectEncryptionMetadata? Encryption = null,
+    string? StorageClass = null);
 
 public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt, string? TenantId = null);
 
@@ -83,7 +85,10 @@ public sealed record XlMultipartUploadRecord(
     string? CacheControl,
     string? ContentDisposition,
     string? ServerSideEncryption = null,
-    string? KmsKeyId = null);
+    string? KmsKeyId = null,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null);
 
 public sealed record XlMultipartPartRecord(
     string BucketName,
@@ -169,12 +174,18 @@ public sealed record XlRequestMetricAggregate(
 [JsonSerializable(typeof(BucketEncryptionConfiguration))]
 [JsonSerializable(typeof(BucketLifecycleConfiguration))]
 [JsonSerializable(typeof(BucketNotificationConfiguration))]
+[JsonSerializable(typeof(BucketQuota))]
 [JsonSerializable(typeof(BucketSettings))]
 [JsonSerializable(typeof(ClusterNodeInfo))]
 [JsonSerializable(typeof(ErasureCodingProfile))]
 [JsonSerializable(typeof(ObjectEncryptionMetadata))]
+[JsonSerializable(typeof(ObjectLegalHold))]
+[JsonSerializable(typeof(ObjectLockConfiguration))]
+[JsonSerializable(typeof(ObjectLockDefaultRetention))]
+[JsonSerializable(typeof(ObjectRetention))]
 [JsonSerializable(typeof(StorageClusterInfo))]
 [JsonSerializable(typeof(SystemSettings))]
+[JsonSerializable(typeof(TenantQuota))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class XlJsonContext : JsonSerializerContext;

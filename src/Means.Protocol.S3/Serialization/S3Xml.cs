@@ -195,6 +195,144 @@ public static class S3Xml
         return xml.ToString();
     }
 
+    public static string ObjectLockConfiguration(ObjectLockConfiguration configuration)
+    {
+        var xml = BeginS3("ObjectLockConfiguration");
+        Element(xml, "ObjectLockEnabled", configuration.ObjectLockEnabled);
+        if (configuration.DefaultRetention is ObjectLockDefaultRetention defaultRetention)
+        {
+            Open(xml, "Rule");
+            Open(xml, "DefaultRetention");
+            Element(xml, "Mode", defaultRetention.Mode);
+            if (defaultRetention.Days is int days)
+            {
+                Element(xml, "Days", days);
+            }
+            else if (defaultRetention.Years is int years)
+            {
+                Element(xml, "Years", years);
+            }
+
+            Close(xml, "DefaultRetention");
+            Close(xml, "Rule");
+        }
+
+        Close(xml, "ObjectLockConfiguration");
+        return xml.ToString();
+    }
+
+    public static string ObjectRetention(ObjectRetention retention)
+    {
+        var xml = BeginS3("Retention");
+        Element(xml, "Mode", retention.Mode);
+        Element(xml, "RetainUntilDate", FormatDate(retention.RetainUntilDate));
+        Close(xml, "Retention");
+        return xml.ToString();
+    }
+
+    public static string ObjectLegalHold(ObjectLegalHold legalHold)
+    {
+        var xml = BeginS3("LegalHold");
+        Element(xml, "Status", legalHold.Status);
+        Close(xml, "LegalHold");
+        return xml.ToString();
+    }
+
+    public static ObjectLockConfiguration ParseObjectLockConfiguration(string xml)
+    {
+        var root = ReadRootContent(xml, "ObjectLockConfiguration", "Malformed ObjectLockConfiguration XML.");
+        var enabled = FirstElementValue(root, "ObjectLockEnabled");
+        if (!string.Equals(enabled, ObjectLockEnabledValues.Enabled, StringComparison.Ordinal))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "ObjectLockEnabled must be 'Enabled'.", 400);
+        }
+
+        var ruleContent = FirstElementContent(root, "Rule");
+        if (ruleContent is null)
+        {
+            return new ObjectLockConfiguration(ObjectLockEnabledValues.Enabled);
+        }
+
+        var defaultRetentionContent = FirstElementContent(ruleContent, "DefaultRetention");
+        if (defaultRetentionContent is null)
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "ObjectLockConfiguration Rule requires DefaultRetention.", 400);
+        }
+
+        var mode = NormalizeRetentionMode(FirstElementValue(defaultRetentionContent, "Mode"));
+        var daysText = FirstElementValue(defaultRetentionContent, "Days");
+        var yearsText = FirstElementValue(defaultRetentionContent, "Years");
+        if (!string.IsNullOrWhiteSpace(daysText) && !string.IsNullOrWhiteSpace(yearsText))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "DefaultRetention cannot specify both Days and Years.", 400);
+        }
+
+        if (string.IsNullOrWhiteSpace(daysText) && string.IsNullOrWhiteSpace(yearsText))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "DefaultRetention must specify Days or Years.", 400);
+        }
+
+        int? days = null;
+        int? years = null;
+        if (!string.IsNullOrWhiteSpace(daysText))
+        {
+            if (!int.TryParse(daysText.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedDays) || parsedDays <= 0)
+            {
+                throw new MeansException(MeansErrorCodes.InvalidRetentionPeriod, "DefaultRetention Days must be a positive integer.", 400);
+            }
+
+            days = parsedDays;
+        }
+        else
+        {
+            if (!int.TryParse(yearsText!.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedYears) || parsedYears <= 0)
+            {
+                throw new MeansException(MeansErrorCodes.InvalidRetentionPeriod, "DefaultRetention Years must be a positive integer.", 400);
+            }
+
+            years = parsedYears;
+        }
+
+        return new ObjectLockConfiguration(
+            ObjectLockEnabledValues.Enabled,
+            new ObjectLockDefaultRetention(mode, days, years));
+    }
+
+    public static ObjectRetention ParseObjectRetention(string xml)
+    {
+        var root = ReadRootContent(xml, "Retention", "Malformed Retention XML.");
+        var mode = NormalizeRetentionMode(FirstElementValue(root, "Mode"));
+        var retainUntilText = FirstElementValue(root, "RetainUntilDate");
+        if (string.IsNullOrWhiteSpace(retainUntilText)
+            || !DateTimeOffset.TryParse(
+                retainUntilText.Trim(),
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var retainUntilDate))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Retention requires a valid ISO-8601 RetainUntilDate.", 400);
+        }
+
+        return new ObjectRetention(mode, retainUntilDate.ToUniversalTime());
+    }
+
+    public static ObjectLegalHold ParseObjectLegalHold(string xml)
+    {
+        var root = ReadRootContent(xml, "LegalHold", "Malformed LegalHold XML.");
+        var status = FirstElementValue(root, "Status")?.Trim();
+        if (string.Equals(status, ObjectLegalHoldStatuses.On, StringComparison.Ordinal))
+        {
+            return new ObjectLegalHold(ObjectLegalHoldStatuses.On);
+        }
+
+        if (string.Equals(status, ObjectLegalHoldStatuses.Off, StringComparison.Ordinal))
+        {
+            return new ObjectLegalHold(ObjectLegalHoldStatuses.Off);
+        }
+
+        throw new MeansException(MeansErrorCodes.MalformedXML, "LegalHold Status must be 'ON' or 'OFF'.", 400);
+    }
+
     public static string ObjectTagging(ObjectTagSet tagSet)
     {
         var xml = BeginS3("Tagging");
@@ -349,7 +487,7 @@ public static class S3Xml
         Element(xml, "Bucket", result.BucketName);
         Element(xml, "Key", result.Key);
         Element(xml, "UploadId", result.UploadId);
-        Element(xml, "StorageClass", "STANDARD");
+        Element(xml, "StorageClass", NormalizeStorageClass(result.StorageClass));
         Element(xml, "PartNumberMarker", result.PartNumberMarker);
         Element(xml, "NextPartNumberMarker", result.NextPartNumberMarker);
         Element(xml, "MaxParts", result.MaxParts);
@@ -393,7 +531,7 @@ public static class S3Xml
             Open(xml, "Upload");
             Element(xml, "Key", upload.Key);
             Element(xml, "UploadId", upload.UploadId);
-            Element(xml, "StorageClass", "STANDARD");
+            Element(xml, "StorageClass", NormalizeStorageClass(upload.StorageClass));
             Element(xml, "Initiated", FormatDate(upload.InitiatedAt));
             Close(xml, "Upload");
         }
@@ -443,7 +581,7 @@ public static class S3Xml
             Element(xml, "LastModified", FormatDate(version.LastModified));
             Element(xml, "ETag", QuoteEtag(version.ETag));
             Element(xml, "Size", version.Size);
-            Element(xml, "StorageClass", "STANDARD");
+            Element(xml, "StorageClass", NormalizeStorageClass(version.StorageClass));
             Close(xml, "Version");
         }
 
@@ -505,7 +643,7 @@ public static class S3Xml
             Element(xml, "LastModified", FormatDate(item.LastModified));
             Element(xml, "ETag", QuoteEtag(item.ETag));
             Element(xml, "Size", item.Size);
-            Element(xml, "StorageClass", "STANDARD");
+            Element(xml, "StorageClass", NormalizeStorageClass(item.StorageClass));
             Close(xml, "Contents");
         }
     }
@@ -603,26 +741,78 @@ public static class S3Xml
         return value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
     }
 
-    private static string? FindFirstElementContent(string xml, string localName)
+    private static string NormalizeStorageClass(string? storageClass)
+    {
+        return string.IsNullOrWhiteSpace(storageClass) ? StorageClasses.Standard : storageClass;
+    }
+
+    private static string NormalizeRetentionMode(string? mode)
+    {
+        var trimmed = mode?.Trim();
+        if (string.Equals(trimmed, ObjectLockModes.Governance, StringComparison.Ordinal))
+        {
+            return ObjectLockModes.Governance;
+        }
+
+        if (string.Equals(trimmed, ObjectLockModes.Compliance, StringComparison.Ordinal))
+        {
+            return ObjectLockModes.Compliance;
+        }
+
+        throw new MeansException(MeansErrorCodes.MalformedXML, "Retention Mode must be 'GOVERNANCE' or 'COMPLIANCE'.", 400);
+    }
+
+    private static string ReadRootContent(string xml, string rootName, string message)
+    {
+        if (string.IsNullOrWhiteSpace(xml))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, message, 400);
+        }
+
+        return TryReadNextElement(xml, 0, out var localName, out var content, out _)
+            && string.Equals(localName, rootName, StringComparison.Ordinal)
+            ? content
+            : throw new MeansException(MeansErrorCodes.MalformedXML, message, 400);
+    }
+
+    private static string? FirstElementContent(string xml, string localName)
+    {
+        return Elements(xml, localName).FirstOrDefault();
+    }
+
+    private static string? FirstElementValue(string? xml, string localName)
+    {
+        if (string.IsNullOrEmpty(xml))
+        {
+            return null;
+        }
+
+        var content = Elements(xml, localName).FirstOrDefault();
+        return content is null ? null : DecodeXml(content);
+    }
+
+    private static IEnumerable<string> Elements(string xml, string localName)
     {
         var position = 0;
         while (TryReadNextElement(xml, position, out var name, out var content, out var next))
         {
             if (string.Equals(name, localName, StringComparison.Ordinal))
             {
-                return content;
+                yield return content;
             }
 
-            var nested = FindFirstElementContent(content, localName);
-            if (nested is not null)
+            foreach (var child in Elements(content, localName))
             {
-                return nested;
+                yield return child;
             }
 
             position = next;
         }
+    }
 
-        return null;
+    private static string? FindFirstElementContent(string xml, string localName)
+    {
+        return Elements(xml, localName).FirstOrDefault();
     }
 
     private static string? FindFirstElementValue(string xml, string localName)

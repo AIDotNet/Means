@@ -14,7 +14,8 @@ public sealed record ListedObjectVersion(
     bool IsDeleteMarker,
     string ETag,
     long Size,
-    DateTimeOffset LastModified);
+    DateTimeOffset LastModified,
+    string? StorageClass = null);
 
 public sealed record ListObjectVersionsResult(
     string BucketName,

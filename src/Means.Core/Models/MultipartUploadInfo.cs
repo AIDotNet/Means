@@ -13,4 +13,5 @@ public sealed record MultipartUploadInfo(
     string? CacheControl,
     string? ContentDisposition,
     string? ServerSideEncryption = null,
-    string? KmsKeyId = null);
+    string? KmsKeyId = null,
+    string? StorageClass = null);

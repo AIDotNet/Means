@@ -37,12 +37,15 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         readOnly.MapGet("/diagnostics", DiagnosticsAsync);
         readOnly.MapGet("/background-tasks", BackgroundTasksAsync);
         readOnly.MapGet("/ec-profiles", ListErasureCodingProfilesAsync);
+        readOnly.MapGet("/storage-classes", ListStorageClasses);
         readOnly.MapGet("/buckets", BucketsAsync);
         readOnly.MapGet("/buckets/{bucketName}/summary", BucketSummaryAsync);
         readOnly.MapGet("/buckets/{bucketName}/settings", BucketSettingsAsync);
         readOnly.MapGet("/buckets/{bucketName}/versioning", GetBucketVersioningAsync);
         readOnly.MapGet("/buckets/{bucketName}/lifecycle", GetBucketLifecycleAsync);
         readOnly.MapGet("/buckets/{bucketName}/encryption", GetBucketEncryptionAsync);
+        readOnly.MapGet("/buckets/{bucketName}/quota", GetBucketQuotaAsync);
+        readOnly.MapGet("/tenants/{tenantId}/quota", GetTenantQuotaAsync);
         readOnly.MapGet("/buckets/{bucketName}/policy", GetPolicyAsync);
         readOnly.MapGet("/buckets/{bucketName}/objects", ListObjectsAsync);
         readOnly.MapGet("/buckets/{bucketName}/objects/versions", ListObjectVersionsAsync);
@@ -59,6 +62,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         operatorGroup.MapDelete("/buckets/{bucketName}/lifecycle", DeleteBucketLifecycleAsync);
         operatorGroup.MapPut("/buckets/{bucketName}/encryption", PutBucketEncryptionAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/encryption", DeleteBucketEncryptionAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/quota", PutBucketQuotaAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/quota", DeleteBucketQuotaAsync);
         operatorGroup.MapPut("/buckets/{bucketName}/policy", PutPolicyAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/policy", DeletePolicyAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/objects", DeleteObjectAsync);
@@ -80,6 +85,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var adminGroup = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.Admin);
         adminGroup.MapPut("/ec-profiles/{profileId}", SaveErasureCodingProfileAsync);
         adminGroup.MapDelete("/ec-profiles/{profileId}", DeleteErasureCodingProfileAsync);
+        adminGroup.MapPut("/tenants/{tenantId}/quota", PutTenantQuotaAsync);
+        adminGroup.MapDelete("/tenants/{tenantId}/quota", DeleteTenantQuotaAsync);
         adminGroup.MapGet("/access-keys", AccessKeysAsync);
         adminGroup.MapPost("/access-keys", CreateAccessKeyAsync);
         adminGroup.MapDelete("/access-keys/{accessKey}", DeleteAccessKeyAsync);
@@ -643,6 +650,105 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         return Results.NoContent();
     }
 
+    private static async Task<IResult> GetBucketQuotaAsync(
+        string bucketName,
+        IQuotaStore quotaStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        var quota = await quotaStore.GetBucketQuotaAsync(bucketName, cancellationToken);
+        var usage = await quotaStore.GetBucketUsageAsync(bucketName, cancellationToken);
+        return Results.Ok(new BucketQuotaConsoleResponse(bucketName, quota, usage));
+    }
+
+    private static async Task<IResult> PutBucketQuotaAsync(
+        HttpContext context,
+        string bucketName,
+        BucketQuotaConsoleRequest request,
+        IQuotaStore quotaStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        var quota = new BucketQuota(request.MaxBytes, request.MaxObjects, request.Mode ?? QuotaModes.Hard);
+        await quotaStore.PutBucketQuotaAsync(bucketName, quota, cancellationToken);
+        var saved = await quotaStore.GetBucketQuotaAsync(bucketName, cancellationToken);
+        var usage = await quotaStore.GetBucketUsageAsync(bucketName, cancellationToken);
+        await AppendAuditAsync(
+            consoleStore,
+            Actor(context),
+            "bucket.quota.put",
+            bucketName,
+            "success",
+            $"Mode={saved?.Mode}; MaxBytes={saved?.MaxBytes}; MaxObjects={saved?.MaxObjects}.",
+            cancellationToken);
+        return Results.Ok(new BucketQuotaConsoleResponse(bucketName, saved, usage));
+    }
+
+    private static async Task<IResult> DeleteBucketQuotaAsync(
+        HttpContext context,
+        string bucketName,
+        IQuotaStore quotaStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        await quotaStore.DeleteBucketQuotaAsync(bucketName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "bucket.quota.delete", bucketName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetTenantQuotaAsync(
+        string tenantId,
+        IQuotaStore quotaStore,
+        CancellationToken cancellationToken)
+    {
+        var quota = await quotaStore.GetTenantQuotaAsync(tenantId, cancellationToken);
+        var usage = await quotaStore.GetTenantUsageAsync(tenantId, cancellationToken);
+        return Results.Ok(new TenantQuotaConsoleResponse(tenantId.Trim(), quota, usage));
+    }
+
+    private static async Task<IResult> PutTenantQuotaAsync(
+        HttpContext context,
+        string tenantId,
+        TenantQuotaConsoleRequest request,
+        IQuotaStore quotaStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var quota = new TenantQuota(tenantId, request.MaxBytes, request.MaxObjects, request.Mode ?? QuotaModes.Hard);
+        await quotaStore.PutTenantQuotaAsync(tenantId, quota, cancellationToken);
+        var saved = await quotaStore.GetTenantQuotaAsync(tenantId, cancellationToken);
+        var usage = await quotaStore.GetTenantUsageAsync(tenantId, cancellationToken);
+        await AppendAuditAsync(
+            consoleStore,
+            Actor(context),
+            "tenant.quota.put",
+            tenantId.Trim(),
+            "success",
+            $"Mode={saved?.Mode}; MaxBytes={saved?.MaxBytes}; MaxObjects={saved?.MaxObjects}.",
+            cancellationToken);
+        return Results.Ok(new TenantQuotaConsoleResponse(tenantId.Trim(), saved, usage));
+    }
+
+    private static async Task<IResult> DeleteTenantQuotaAsync(
+        HttpContext context,
+        string tenantId,
+        IQuotaStore quotaStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        await quotaStore.DeleteTenantQuotaAsync(tenantId, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "tenant.quota.delete", tenantId.Trim(), "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static IResult ListStorageClasses(IStorageClassPolicy storageClassPolicy)
+    {
+        return Results.Ok(storageClassPolicy.ListProfiles());
+    }
+
+>>>>>>> subagent-Governance-and-Object-Lock-Engineer-self-e04d16ae
     private static async Task<IResult> GetPolicyAsync(string bucketName, IBucketPolicyRepository policies, CancellationToken cancellationToken)
     {
         return Results.Ok(new PolicyResponse(await policies.GetPolicyAsync(bucketName, cancellationToken) ?? ""));
@@ -1824,3 +1930,23 @@ public sealed record SaveErasureCodingProfileRequest(
     int ParityShards,
     int CellSizeBytes,
     bool Enabled);
+
+public sealed record BucketQuotaConsoleRequest(
+    long? MaxBytes,
+    long? MaxObjects,
+    string? Mode = QuotaModes.Hard);
+
+public sealed record BucketQuotaConsoleResponse(
+    string BucketName,
+    BucketQuota? Quota,
+    QuotaUsage Usage);
+
+public sealed record TenantQuotaConsoleRequest(
+    long? MaxBytes,
+    long? MaxObjects,
+    string? Mode = QuotaModes.Hard);
+
+public sealed record TenantQuotaConsoleResponse(
+    string TenantId,
+    TenantQuota? Quota,
+    QuotaUsage Usage);

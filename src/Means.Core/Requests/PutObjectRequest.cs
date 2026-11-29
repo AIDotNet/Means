@@ -14,4 +14,8 @@ public sealed record PutObjectRequest(
     string? ContentDisposition,
     string? IdempotencyKey = null,
     string? ServerSideEncryption = null,
-    string? KmsKeyId = null);
+    string? KmsKeyId = null,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null,
+    string? TenantId = null);

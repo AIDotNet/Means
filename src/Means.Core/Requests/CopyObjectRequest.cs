@@ -16,4 +16,8 @@ public sealed record CopyObjectRequest(
     string? CacheControl,
     string? ContentDisposition,
     string? ServerSideEncryption = null,
-    string? KmsKeyId = null);
+    string? KmsKeyId = null,
+    string? StorageClass = null,
+    ObjectRetention? Retention = null,
+    ObjectLegalHold? LegalHold = null,
+    string? TenantId = null);

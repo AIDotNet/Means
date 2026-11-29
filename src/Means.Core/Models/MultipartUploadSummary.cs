@@ -6,4 +6,5 @@ namespace Means.Core;
 public sealed record MultipartUploadSummary(
     string Key,
     string UploadId,
-    DateTimeOffset InitiatedAt);
+    DateTimeOffset InitiatedAt,
+    string? StorageClass = null);
