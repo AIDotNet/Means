@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Means.Core;
 using Means.Endpoints.Console;
+using Means.Endpoints.Iam;
 
 namespace Means.Serialization;
 
@@ -47,7 +48,28 @@ namespace Means.Serialization;
 [JsonSerializable(typeof(ConsoleApiError))]
 [JsonSerializable(typeof(AccessKeyInfo))]
 [JsonSerializable(typeof(AccessKeySecretResult))]
+[JsonSerializable(typeof(AccessKeyRotationResult))]
 [JsonSerializable(typeof(AuditEntry))]
+[JsonSerializable(typeof(AuditChainVerificationResult))]
+[JsonSerializable(typeof(ConsoleUserRole))]
+[JsonSerializable(typeof(ConsoleUserAccount))]
+[JsonSerializable(typeof(IamTenant))]
+[JsonSerializable(typeof(IamUser))]
+[JsonSerializable(typeof(IamRole))]
+[JsonSerializable(typeof(IamPolicy))]
+[JsonSerializable(typeof(StsSessionCredential))]
+[JsonSerializable(typeof(IamUserDto))]
+[JsonSerializable(typeof(CreateIamTenantRequest))]
+[JsonSerializable(typeof(CreateIamUserRequest))]
+[JsonSerializable(typeof(CreateUserAccessKeyRequest))]
+[JsonSerializable(typeof(CreateIamRoleRequest))]
+[JsonSerializable(typeof(PutIamPolicyRequest))]
+[JsonSerializable(typeof(RotateAccessKeyRequest))]
+[JsonSerializable(typeof(IReadOnlyList<IamTenant>))]
+[JsonSerializable(typeof(IReadOnlyList<IamUserDto>))]
+[JsonSerializable(typeof(IReadOnlyList<IamRole>))]
+[JsonSerializable(typeof(IReadOnlyList<IamPolicy>))]
+[JsonSerializable(typeof(IamUserDto[]))]
 [JsonSerializable(typeof(BackgroundTaskGroup))]
 [JsonSerializable(typeof(BackgroundTaskRunRecord))]
 [JsonSerializable(typeof(BackgroundTaskSnapshot))]

@@ -18,15 +18,20 @@ public static class ConsoleApiExceptionMiddleware
             {
                 await next();
             }
-            catch (MeansException ex) when (context.Request.Path.StartsWithSegments("/api/console"))
+            catch (MeansException ex) when (IsJsonManagementPath(context.Request.Path))
             {
                 await WriteJsonErrorAsync(context, ex.StatusCode, ex.Code, ex.Message);
             }
-            catch (JsonException ex) when (context.Request.Path.StartsWithSegments("/api/console"))
+            catch (JsonException ex) when (IsJsonManagementPath(context.Request.Path))
             {
                 await WriteJsonErrorAsync(context, StatusCodes.Status400BadRequest, MeansErrorCodes.InvalidArgument, ex.Message);
             }
         });
+    }
+
+    private static bool IsJsonManagementPath(PathString path)
+    {
+        return path.StartsWithSegments("/api/console") || path.StartsWithSegments("/api/iam");
     }
 
     private static async Task WriteJsonErrorAsync(HttpContext context, int statusCode, string code, string message)

@@ -36,6 +36,7 @@ internal static class S3BucketEndpoint
         string bucketName,
         string region,
         IObjectStore store,
+        IIamStore iamStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
@@ -98,6 +99,11 @@ internal static class S3BucketEndpoint
             await authorizer.AuthorizeAsync(context, S3Actions.CreateBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
             S3RequestParser.EnsureSupportedCannedAcl(context);
             await store.CreateBucketAsync(bucketName, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(authorizer.CurrentTenantId))
+            {
+                await iamStore.SetBucketTenantAsync(bucketName, authorizer.CurrentTenantId, cancellationToken);
+            }
+
             context.Response.StatusCode = StatusCodes.Status200OK;
             context.Response.Headers.Location = "/" + bucketName;
             context.Response.Headers["x-amz-bucket-region"] = region;

@@ -1,3 +1,5 @@
+using Means.Core;
+
 namespace Means.Security;
 
 /// <summary>
@@ -15,6 +17,11 @@ public sealed class ConsoleOptions
     public string AdminUser { get; set; } = DefaultAdminUser;
 
     public string AdminPassword { get; set; } = DefaultAdminPassword;
+
+    /// <summary>
+    /// Optional additional RBAC console users alongside the built-in <see cref="AdminUser"/>.
+    /// </summary>
+    public List<ConsoleUserAccount> Users { get; set; } = [];
 
     public int SessionHours { get; set; } = 8;
 

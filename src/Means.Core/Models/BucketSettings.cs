@@ -8,4 +8,5 @@ public sealed record BucketSettings(
     string BucketName,
     IReadOnlyDictionary<string, string> DefaultResponseHeaders,
     IReadOnlyDictionary<string, string> DefaultMetadata,
-    DateTimeOffset? UpdatedAt);
+    DateTimeOffset? UpdatedAt,
+    string? TenantId = null);

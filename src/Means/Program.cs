@@ -3,8 +3,10 @@ using Means.Composition;
 using Means.Configuration;
 using Means.Endpoints.Cluster;
 using Means.Endpoints.Console;
+using Means.Endpoints.Iam;
 using Means.Endpoints.Metrics;
 using Means.Endpoints.S3;
+using Means.Endpoints.Sts;
 using Means.Middleware;
 using Means.Serialization;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -64,8 +66,21 @@ var app = builder.Build();
 
 app.UseForwardedHeaders();
 app.UseConsoleSecurityHeaders();
-app.UseDefaultFiles();
-app.UseStaticFiles();
+
+var s3ServiceHost = app.Configuration["Means:S3:ServiceHost"] ?? "api.means.local";
+var s3DomainSuffix = app.Configuration["Means:S3:DomainSuffix"] ?? "means.local";
+app.UseWhen(
+    context =>
+    {
+        var host = context.Request.Host.Host;
+        return !string.Equals(host, s3ServiceHost, StringComparison.OrdinalIgnoreCase)
+            && !host.EndsWith("." + s3DomainSuffix, StringComparison.OrdinalIgnoreCase);
+    },
+    branch =>
+    {
+        branch.UseDefaultFiles();
+        branch.UseStaticFiles();
+    });
 app.UseRouting();
 
 app.UseAuthentication();
@@ -75,6 +90,8 @@ app.UseConsoleApiErrors();
 app.UseMeansRequestBodyLimits();
 
 app.MapConsoleApi();
+app.MapMeansIamApi();
+app.MapMeansSts();
 app.MapMeansMetrics();
 app.MapMeansClusterDataPlane();
 

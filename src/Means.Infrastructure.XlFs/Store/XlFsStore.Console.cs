@@ -1,4 +1,7 @@
-﻿using System.Security.Cryptography;
+﻿using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Means.Core;
 
 namespace Means.Infrastructure.XlFs;
@@ -9,9 +12,42 @@ public sealed partial class XlFsStore
     {
         await EnsureInitializedAsync(cancellationToken);
         var record = await Db.GetJsonAsync<XlAccessKeyRecord>(Keys.AccessKey(accessKey), cancellationToken);
-        return record is null
-            ? null
-            : new AccessKeyCredential(record.AccessKey, record.SecretKey, record.Enabled, record.PolicyJson);
+        if (record is not null)
+        {
+            var principalArn = !string.IsNullOrWhiteSpace(record.UserName)
+                ? $"arn:aws:iam::means:user/{record.UserName}"
+                : $"arn:aws:iam::means:access-key/{record.AccessKey}";
+            return new AccessKeyCredential(
+                record.AccessKey,
+                record.SecretKey,
+                record.Enabled,
+                record.PolicyJson,
+                record.TenantId,
+                record.UserName,
+                principalArn,
+                IsTemporary: false);
+        }
+
+        var session = await Db.GetJsonAsync<StsSessionCredential>(Keys.StsSession(accessKey), cancellationToken);
+        if (session is not null)
+        {
+            return new AccessKeyCredential(
+                session.AccessKeyId,
+                session.SecretAccessKey,
+                Enabled: true,
+                PolicyJson: null,
+                TenantId: session.TenantId,
+                UserName: session.UserName,
+                PrincipalArn: session.PrincipalArn,
+                IsTemporary: true,
+                SessionToken: session.SessionToken,
+                ExpiresAt: session.Expiration,
+                AssumedRoleName: session.AssumedRoleName,
+                SessionPolicyJson: session.InlinePolicyJson,
+                EffectivePolicies: session.EffectivePolicies);
+        }
+
+        return null;
     }
 
     public async Task<string?> GetPolicyAsync(string bucketName, CancellationToken cancellationToken)
@@ -642,7 +678,9 @@ public sealed partial class XlFsStore
                 record.AccessKey,
                 record.Enabled,
                 record.CreatedAt,
-                HasPolicy: !string.IsNullOrWhiteSpace(record.PolicyJson)))
+                HasPolicy: !string.IsNullOrWhiteSpace(record.PolicyJson),
+                TenantId: record.TenantId,
+                UserName: record.UserName))
             .ToArray();
     }
 
@@ -769,21 +807,221 @@ public sealed partial class XlFsStore
         return policyJson.Trim();
     }
 
+    private async Task InitializeAuditChainStateAsync(CancellationToken cancellationToken)
+    {
+        var rows = await Db.ScanAllPrefixAsync(Keys.AuditPrefix, cancellationToken);
+        if (rows.Count == 0)
+        {
+            _auditId = 0;
+            _auditSequence = 0;
+            _lastAuditHash = AuditGenesisHash;
+            return;
+        }
+
+        var entries = rows.Select(row => Deserialize<AuditEntry>(row.Value))
+            .OrderBy(entry => entry.SequenceNumber)
+            .ThenBy(entry => entry.Id)
+            .ToArray();
+        var latest = entries[^1];
+        _auditId = entries.Max(entry => entry.Id);
+        _auditSequence = latest.SequenceNumber > 0 ? latest.SequenceNumber : entries.Length;
+        _lastAuditHash = !string.IsNullOrWhiteSpace(latest.EntryHash) ? latest.EntryHash : AuditGenesisHash;
+    }
+
     public async Task AppendAuditAsync(AuditEntry entry, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        var id = entry.Id > 0 ? entry.Id : Math.Max(Interlocked.Increment(ref _auditId), DateTimeOffset.UtcNow.UtcTicks);
-        await Db.PutJsonAsync(Keys.Audit(id), entry with { Id = id, OccurredAt = entry.OccurredAt.ToUniversalTime() }, cancellationToken);
+        await _auditLock.WaitAsync(cancellationToken);
+        try
+        {
+            var occurredAt = entry.OccurredAt == default
+                ? DateTimeOffset.UtcNow
+                : entry.OccurredAt.ToUniversalTime();
+            var candidateId = entry.Id > 0 ? entry.Id : DateTimeOffset.UtcNow.UtcTicks;
+            var id = Math.Max(_auditId + 1, candidateId);
+            var sequence = _auditSequence + 1;
+            var previousHash = _lastAuditHash;
+            var entryHash = ComputeAuditHash(
+                sequence,
+                occurredAt,
+                entry.Actor,
+                entry.Action,
+                entry.Resource,
+                entry.Status,
+                entry.Message,
+                previousHash);
+
+            var stored = entry with
+            {
+                Id = id,
+                OccurredAt = occurredAt,
+                SequenceNumber = sequence,
+                PreviousHash = previousHash,
+                EntryHash = entryHash
+            };
+
+            await Db.PutJsonAsync(Keys.Audit(id), stored, cancellationToken);
+            _auditId = id;
+            _auditSequence = sequence;
+            _lastAuditHash = entryHash;
+
+            await TryAppendAuditFileSinkAsync(stored, cancellationToken);
+        }
+        finally
+        {
+            _auditLock.Release();
+        }
     }
 
     public async Task<IReadOnlyList<AuditEntry>> ListAuditAsync(int limit, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        var rows = await Db.ScanPrefixAsync(Keys.AuditPrefix, 100_000, null, cancellationToken);
+        var rows = await Db.ScanAllPrefixAsync(Keys.AuditPrefix, cancellationToken);
         return rows.Select(row => Deserialize<AuditEntry>(row.Value))
-            .OrderByDescending(entry => entry.Id)
+            .OrderByDescending(entry => entry.SequenceNumber)
+            .ThenByDescending(entry => entry.Id)
             .Take(Math.Clamp(limit, 1, 200))
             .ToArray();
+    }
+
+    public async Task<AuditChainVerificationResult> VerifyAuditChainAsync(CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        var rows = await Db.ScanAllPrefixAsync(Keys.AuditPrefix, cancellationToken);
+        if (rows.Count == 0)
+        {
+            return new AuditChainVerificationResult(
+                IsValid: true,
+                TotalEntries: 0,
+                VerifiedEntries: 0,
+                FirstBrokenSequence: null,
+                FirstBrokenReason: null,
+                LatestEntryHash: null);
+        }
+
+        var entries = rows.Select(row => Deserialize<AuditEntry>(row.Value))
+            .OrderBy(entry => entry.SequenceNumber)
+            .ThenBy(entry => entry.Id)
+            .ToArray();
+
+        long expectedSequence = 1;
+        var expectedPreviousHash = AuditGenesisHash;
+        long verified = 0;
+        string? lastValidHash = null;
+
+        foreach (var entry in entries)
+        {
+            if (entry.SequenceNumber != expectedSequence)
+            {
+                return new AuditChainVerificationResult(
+                    IsValid: false,
+                    TotalEntries: entries.LongLength,
+                    VerifiedEntries: verified,
+                    FirstBrokenSequence: entry.SequenceNumber > 0 ? entry.SequenceNumber : expectedSequence,
+                    FirstBrokenReason: $"Expected sequence {expectedSequence}, found {entry.SequenceNumber}.",
+                    LatestEntryHash: lastValidHash);
+            }
+
+            if (!string.Equals(entry.PreviousHash, expectedPreviousHash, StringComparison.Ordinal))
+            {
+                return new AuditChainVerificationResult(
+                    IsValid: false,
+                    TotalEntries: entries.LongLength,
+                    VerifiedEntries: verified,
+                    FirstBrokenSequence: entry.SequenceNumber,
+                    FirstBrokenReason: "PreviousHash does not match the preceding entry hash.",
+                    LatestEntryHash: lastValidHash);
+            }
+
+            var expectedHash = ComputeAuditHash(
+                entry.SequenceNumber,
+                entry.OccurredAt.ToUniversalTime(),
+                entry.Actor,
+                entry.Action,
+                entry.Resource,
+                entry.Status,
+                entry.Message,
+                entry.PreviousHash ?? string.Empty);
+            if (!string.Equals(entry.EntryHash, expectedHash, StringComparison.Ordinal))
+            {
+                return new AuditChainVerificationResult(
+                    IsValid: false,
+                    TotalEntries: entries.LongLength,
+                    VerifiedEntries: verified,
+                    FirstBrokenSequence: entry.SequenceNumber,
+                    FirstBrokenReason: "EntryHash mismatch: audit record content was tampered.",
+                    LatestEntryHash: lastValidHash);
+            }
+
+            verified++;
+            expectedSequence++;
+            expectedPreviousHash = entry.EntryHash!;
+            lastValidHash = entry.EntryHash;
+        }
+
+        return new AuditChainVerificationResult(
+            IsValid: true,
+            TotalEntries: entries.LongLength,
+            VerifiedEntries: verified,
+            FirstBrokenSequence: null,
+            FirstBrokenReason: null,
+            LatestEntryHash: lastValidHash);
+    }
+
+    internal async Task OverwriteRawAuditEntryForTestAsync(long id, AuditEntry tampered, CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        await Db.PutJsonAsync(Keys.Audit(id), tampered, cancellationToken);
+    }
+
+    private async Task TryAppendAuditFileSinkAsync(AuditEntry entry, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_options.AuditLogFilePath))
+        {
+            return;
+        }
+
+        var path = ResolvePath(_options.AuditLogFilePath);
+        var directory = Path.GetDirectoryName(path);
+        if (!string.IsNullOrWhiteSpace(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var line = JsonSerializer.Serialize(entry, XlJsonContext.Default.AuditEntry) + "\n";
+        var bytes = Encoding.UTF8.GetBytes(line);
+        await using var stream = new FileStream(
+            path,
+            FileMode.Append,
+            FileAccess.Write,
+            FileShare.Read,
+            bufferSize: 4096,
+            FileOptions.Asynchronous);
+        await stream.WriteAsync(bytes, cancellationToken);
+        await stream.FlushAsync(cancellationToken);
+    }
+
+    internal static string ComputeAuditHash(
+        long sequenceNumber,
+        DateTimeOffset timestampUtc,
+        string actor,
+        string action,
+        string target,
+        string outcome,
+        string? detail,
+        string previousHash)
+    {
+        var canonical = string.Join(
+            '\n',
+            sequenceNumber.ToString(CultureInfo.InvariantCulture),
+            timestampUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
+            actor,
+            action,
+            target,
+            outcome,
+            detail ?? string.Empty,
+            previousHash);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
     }
 
     private async Task<IReadOnlyList<XlObjectRecord>> CurrentObjectRecordsAsync(CancellationToken cancellationToken)

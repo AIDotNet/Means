@@ -5,28 +5,40 @@ using Microsoft.AspNetCore.Http;
 namespace Means.Protocol.S3;
 
 /// <summary>
-/// Verifies S3 SigV4 authentication for both Authorization headers and query presigned URLs.
-/// The verifier only authenticates the principal; bucket policy evaluation remains a separate
-/// authorization step in the endpoint layer.
+/// Verifies S3/IAM/STS SigV4 authentication for both Authorization headers and query presigned URLs.
+/// Supports permanent access keys as well as short-lived STS session credentials with strict
+/// expiration and <c>x-amz-security-token</c> / <c>X-Amz-Security-Token</c> validation.
 /// </summary>
 public sealed class SigV4RequestVerifier
 {
     private const int MaxPresignExpiresSeconds = 7 * 24 * 60 * 60;
     private static readonly TimeSpan MaxHeaderClockSkew = TimeSpan.FromMinutes(15);
+    private static readonly string[] DefaultS3Services = ["s3"];
 
-    public async Task<SigV4AuthResult> VerifyAsync(
+    public Task<SigV4AuthResult> VerifyAsync(
         HttpRequest request,
         Func<string, CancellationToken, Task<AccessKeyCredential?>> credentialResolver,
         CancellationToken cancellationToken)
     {
+        return VerifyAsync(request, credentialResolver, DefaultS3Services, cancellationToken);
+    }
+
+    public async Task<SigV4AuthResult> VerifyAsync(
+        HttpRequest request,
+        Func<string, CancellationToken, Task<AccessKeyCredential?>> credentialResolver,
+        IReadOnlyCollection<string> allowedServices,
+        CancellationToken cancellationToken)
+    {
+        var services = allowedServices is { Count: > 0 } ? allowedServices : DefaultS3Services;
+
         if (request.Query.ContainsKey("X-Amz-Algorithm"))
         {
-            return await VerifyPresignedAsync(request, credentialResolver, cancellationToken);
+            return await VerifyPresignedAsync(request, credentialResolver, services, cancellationToken);
         }
 
         if (request.Headers.Authorization.Count > 0)
         {
-            return await VerifyHeaderAsync(request, credentialResolver, cancellationToken);
+            return await VerifyHeaderAsync(request, credentialResolver, services, cancellationToken);
         }
 
         return SigV4AuthResult.Anonymous;
@@ -35,6 +47,7 @@ public sealed class SigV4RequestVerifier
     private static async Task<SigV4AuthResult> VerifyHeaderAsync(
         HttpRequest request,
         Func<string, CancellationToken, Task<AccessKeyCredential?>> credentialResolver,
+        IReadOnlyCollection<string> allowedServices,
         CancellationToken cancellationToken)
     {
         var authorization = request.Headers.Authorization.ToString();
@@ -51,7 +64,7 @@ public sealed class SigV4RequestVerifier
         }
 
         var credential = SigV4CredentialScope.Parse(credentialValue);
-        if (credential is null || !string.Equals(credential.Service, "s3", StringComparison.Ordinal))
+        if (credential is null || !allowedServices.Contains(credential.Service, StringComparer.Ordinal))
         {
             return Failure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
         }
@@ -85,9 +98,12 @@ public sealed class SigV4RequestVerifier
         }
 
         var storedCredential = await credentialResolver(credential.AccessKey, cancellationToken);
-        if (storedCredential is not { Enabled: true })
+        var tokenFailure = ValidateCredentialAndToken(
+            storedCredential,
+            request.Headers["x-amz-security-token"].FirstOrDefault());
+        if (tokenFailure is not null)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+            return tokenFailure;
         }
 
         var payloadHash = request.Headers["x-amz-content-sha256"].FirstOrDefault() ?? "UNSIGNED-PAYLOAD";
@@ -99,7 +115,7 @@ public sealed class SigV4RequestVerifier
             signedHeaders,
             payloadHash,
             includeSignature: true);
-        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential.SecretKey, credential, amzDate, canonicalRequest);
+        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential!.SecretKey, credential, amzDate, canonicalRequest);
 
         return SigV4Cryptography.FixedTimeEquals(expectedSignature, providedSignature)
             ? new SigV4AuthResult(true, true, credential.AccessKey, null, null)
@@ -109,6 +125,7 @@ public sealed class SigV4RequestVerifier
     private static async Task<SigV4AuthResult> VerifyPresignedAsync(
         HttpRequest request,
         Func<string, CancellationToken, Task<AccessKeyCredential?>> credentialResolver,
+        IReadOnlyCollection<string> allowedServices,
         CancellationToken cancellationToken)
     {
         var algorithm = request.Query["X-Amz-Algorithm"].ToString();
@@ -118,7 +135,7 @@ public sealed class SigV4RequestVerifier
         }
 
         var credential = SigV4CredentialScope.Parse(request.Query["X-Amz-Credential"].ToString());
-        if (credential is null)
+        if (credential is null || !allowedServices.Contains(credential.Service, StringComparer.Ordinal))
         {
             return Failure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
         }
@@ -158,9 +175,12 @@ public sealed class SigV4RequestVerifier
         }
 
         var storedCredential = await credentialResolver(credential.AccessKey, cancellationToken);
-        if (storedCredential is not { Enabled: true })
+        var tokenFailure = ValidateCredentialAndToken(
+            storedCredential,
+            request.Query["X-Amz-Security-Token"].FirstOrDefault());
+        if (tokenFailure is not null)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+            return tokenFailure;
         }
 
         var canonicalRequest = SigV4CanonicalRequest.Build(
@@ -171,11 +191,47 @@ public sealed class SigV4RequestVerifier
             signedHeaders,
             "UNSIGNED-PAYLOAD",
             includeSignature: false);
-        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential.SecretKey, credential, amzDate, canonicalRequest);
+        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential!.SecretKey, credential, amzDate, canonicalRequest);
 
         return SigV4Cryptography.FixedTimeEquals(expectedSignature, signature)
             ? new SigV4AuthResult(true, true, credential.AccessKey, null, null)
             : Failure(MeansErrorCodes.SignatureDoesNotMatch, "The request signature does not match.");
+    }
+
+    private static SigV4AuthResult? ValidateCredentialAndToken(
+        AccessKeyCredential? storedCredential,
+        string? providedSecurityToken)
+    {
+        if (storedCredential is null)
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+        }
+
+        if (storedCredential.IsTemporary)
+        {
+            if (storedCredential.ExpiresAt is not null && DateTimeOffset.UtcNow >= storedCredential.ExpiresAt.Value)
+            {
+                return Failure(MeansErrorCodes.ExpiredToken, "The provided security token has expired.");
+            }
+
+            if (string.IsNullOrEmpty(providedSecurityToken)
+                || string.IsNullOrEmpty(storedCredential.SessionToken)
+                || !SigV4Cryptography.FixedTimeEquals(storedCredential.SessionToken, providedSecurityToken))
+            {
+                return Failure(MeansErrorCodes.InvalidToken, "The provided security token is invalid or missing.");
+            }
+        }
+        else if (!string.IsNullOrEmpty(providedSecurityToken))
+        {
+            return Failure(MeansErrorCodes.InvalidToken, "A security token is not valid for permanent credentials.");
+        }
+
+        if (!storedCredential.Enabled)
+        {
+            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+        }
+
+        return null;
     }
 
     private static SigV4AuthResult Failure(string code, string message)

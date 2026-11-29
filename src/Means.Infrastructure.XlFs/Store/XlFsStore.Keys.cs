@@ -14,6 +14,11 @@ public sealed partial class XlFsStore
         public const string EcProfilePrefix = "ecp:";
         public const string ClusterNodePrefix = "cluster:node:";
         public const string ClusterPoolGlobalPrefix = "cluster:pool:";
+        public const string IamTenantPrefix = "iam/tenants/";
+        public const string IamUserPrefix = "iam/users/";
+        public const string IamRolePrefix = "iam/roles/";
+        public const string IamPolicyPrefix = "iam/policies/";
+        public const string StsSessionPrefix = "sts/sessions/";
         public const string SystemSettings = "sys:settings";
         public const string ClusterInfo = "cluster:info";
 
@@ -82,5 +87,15 @@ public sealed partial class XlFsStore
         public static string ClusterPoolPrefix(string clusterId) => ClusterPoolGlobalPrefix + Escape(clusterId) + ":";
 
         public static string ClusterPool(string clusterId, string poolId) => ClusterPoolPrefix(clusterId) + Escape(poolId);
+
+        public static string IamTenant(string tenantId) => IamTenantPrefix + Escape(tenantId);
+
+        public static string IamUser(string userName) => IamUserPrefix + Escape(userName);
+
+        public static string IamRole(string roleName) => IamRolePrefix + Escape(roleName);
+
+        public static string IamPolicy(string policyName) => IamPolicyPrefix + Escape(policyName);
+
+        public static string StsSession(string accessKeyId) => StsSessionPrefix + Escape(accessKeyId);
     }
 }

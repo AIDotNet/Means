@@ -59,7 +59,14 @@ public interface IConsoleStore
 
     Task DeleteAccessKeyPolicyAsync(string accessKey, CancellationToken cancellationToken);
 
+    Task<AccessKeyRotationResult> RotateAccessKeyAsync(
+        string accessKey,
+        bool disableOldKey,
+        CancellationToken cancellationToken);
+
     Task AppendAuditAsync(AuditEntry entry, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<AuditEntry>> ListAuditAsync(int limit, CancellationToken cancellationToken);
+
+    Task<AuditChainVerificationResult> VerifyAuditChainAsync(CancellationToken cancellationToken);
 }

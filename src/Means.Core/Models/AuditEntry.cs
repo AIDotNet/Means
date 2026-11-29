@@ -11,4 +11,18 @@ public sealed record AuditEntry(
     string Action,
     string Resource,
     string Status,
-    string? Message);
+    string? Message,
+    long SequenceNumber = 0,
+    string? PreviousHash = null,
+    string? EntryHash = null);
+
+/// <summary>
+/// Integrity verification report for the SHA-256 hash-chained audit log.
+/// </summary>
+public sealed record AuditChainVerificationResult(
+    bool IsValid,
+    long TotalEntries,
+    long VerifiedEntries,
+    long? FirstBrokenSequence = null,
+    string? FirstBrokenReason = null,
+    string? LatestEntryHash = null);

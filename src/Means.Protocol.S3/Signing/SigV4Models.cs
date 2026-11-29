@@ -13,7 +13,7 @@ public sealed record SigV4AuthResult(bool IsSigned, bool IsAuthenticated, string
 /// <summary>
 /// Access key material used by server tests and SDK helpers when creating signed requests.
 /// </summary>
-public sealed record SigV4SigningCredentials(string AccessKey, string SecretKey);
+public sealed record SigV4SigningCredentials(string AccessKey, string SecretKey, string? SessionToken = null);
 
 /// <summary>
 /// Parsed AWS credential scope: access key, date, region, service, and terminal aws4_request marker.

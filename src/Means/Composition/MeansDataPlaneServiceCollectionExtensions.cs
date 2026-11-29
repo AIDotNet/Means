@@ -42,6 +42,7 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.AddSingleton<XlFsStore>();
         services.AddSingleton<IObjectStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IAccessKeyStore>(services => services.GetRequiredService<XlFsStore>());
+        services.AddSingleton<IIamStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IBucketPolicyRepository>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IConsoleStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IClusterStore>(services => services.GetRequiredService<XlFsStore>());
@@ -91,11 +92,34 @@ public static class MeansDataPlaneServiceCollectionExtensions
                 };
                 options.Events.OnValidatePrincipal = async context =>
                 {
-                    // Invalidates existing cookies as soon as the configured administrator password changes.
+                    // Invalidates existing cookies as soon as the configured credentials or IAM user state change.
                     var consoleOptions = context.HttpContext.RequestServices
                         .GetRequiredService<IOptions<ConsoleOptions>>().Value;
+                    var userName = context.Principal?.Identity?.Name;
                     var stamp = context.Principal?.FindFirst(ConsoleCredentials.SecurityStampClaim)?.Value;
-                    if (ConsoleCredentials.SecurityStampMatches(consoleOptions, stamp))
+                    var authSource = context.Principal?.FindFirst(ConsoleCredentials.AuthSourceClaim)?.Value;
+
+                    if (string.Equals(authSource, ConsoleCredentials.IamAuthSource, StringComparison.Ordinal))
+                    {
+                        if (!string.IsNullOrWhiteSpace(userName))
+                        {
+                            var iamStore = context.HttpContext.RequestServices.GetRequiredService<IIamStore>();
+                            var iamUser = await iamStore.GetUserAsync(userName, context.HttpContext.RequestAborted);
+                            if (iamUser is { Enabled: true, ConsoleRole: not null }
+                                && !string.IsNullOrWhiteSpace(iamUser.ConsolePasswordHash))
+                            {
+                                var expected = ConsoleCredentials.ComputeUserSecurityStamp(
+                                    iamUser.UserName,
+                                    iamUser.ConsolePasswordHash,
+                                    iamUser.ConsoleRole.Value);
+                                if (ConsoleCredentials.SecurityStampMatchesExpected(expected, stamp))
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    else if (ConsoleCredentials.SecurityStampMatchesForUser(consoleOptions, userName, stamp))
                     {
                         return;
                     }
@@ -104,7 +128,29 @@ public static class MeansDataPlaneServiceCollectionExtensions
                     await context.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
                 };
             });
-        services.AddAuthorization();
+        services.AddAuthorization(options =>
+        {
+            options.AddPolicy(
+                ConsolePolicyNames.Admin,
+                policy => policy.RequireRole(nameof(ConsoleUserRole.Admin)));
+            options.AddPolicy(
+                ConsolePolicyNames.Operator,
+                policy => policy.RequireRole(
+                    nameof(ConsoleUserRole.Admin),
+                    nameof(ConsoleUserRole.Operator)));
+            options.AddPolicy(
+                ConsolePolicyNames.Auditor,
+                policy => policy.RequireRole(
+                    nameof(ConsoleUserRole.Admin),
+                    nameof(ConsoleUserRole.Auditor)));
+            options.AddPolicy(
+                ConsolePolicyNames.ReadOnly,
+                policy => policy.RequireRole(
+                    nameof(ConsoleUserRole.Admin),
+                    nameof(ConsoleUserRole.Operator),
+                    nameof(ConsoleUserRole.Auditor),
+                    nameof(ConsoleUserRole.ReadOnly)));
+        });
 
         return services;
     }
