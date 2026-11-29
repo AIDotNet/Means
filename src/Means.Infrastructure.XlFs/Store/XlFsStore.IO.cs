@@ -1180,19 +1180,13 @@ public sealed partial class XlFsStore
 
     private static byte ParityCoefficient(int parityIndex, int dataIndex)
     {
-        if (dataIndex == 0)
-        {
-            return 1;
-        }
-
-        var value = (byte)1;
-        var factor = checked((byte)(parityIndex + 1));
-        for (var index = 0; index < dataIndex; index++)
-        {
-            value = GfMultiply(value, factor);
-        }
-
-        return value;
+        // Use a Cauchy matrix C[i,j] = 1 / (x_i ^ y_j) over GF(2^8) with disjoint sets
+        // x_i = 255 - parityIndex and y_j = dataIndex (valid for all dataShards + parityShards <= 255).
+        // Every square submatrix of [I; C] is mathematically guaranteed invertible (MDS),
+        // ensuring any combination of up to ParityShards losses is always recoverable.
+        var x = checked((byte)(255 - parityIndex));
+        var y = checked((byte)dataIndex);
+        return GfInverse((byte)(x ^ y));
     }
 
     private static byte[][] InvertMatrix(byte[][] matrix)
@@ -1362,6 +1356,11 @@ public sealed partial class XlFsStore
             return new ShardOpenResult(null, path, false);
         }
 
+        if (new FileInfo(path).Length != shard.Size)
+        {
+            return new ShardOpenResult(null, path, true);
+        }
+
         if (_options.VerifyChecksumOnRead
             && !string.Equals(await ComputeFileSha256Async(path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
         {
@@ -1388,6 +1387,11 @@ public sealed partial class XlFsStore
         if (!File.Exists(path))
         {
             return new ShardPathResult(null, false, false);
+        }
+
+        if (new FileInfo(path).Length != shard.Size)
+        {
+            return new ShardPathResult(null, true, false);
         }
 
         if (_options.VerifyChecksumOnRead

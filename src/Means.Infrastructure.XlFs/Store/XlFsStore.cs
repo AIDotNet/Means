@@ -214,17 +214,46 @@ public sealed partial class XlFsStore : IObjectStore,
 
     private async Task<XlObjectManifest> ReadManifestAsync(ObjectInfo info, CancellationToken cancellationToken)
     {
+        var sawCorruptManifest = false;
         foreach (var disk in _disks)
         {
             var path = Path.Combine(disk.RootPath, ObjectManifestRelativePath(info.BucketName, info.ObjectId));
-            if (File.Exists(path))
+            if (!File.Exists(path))
             {
-                return JsonSerializer.Deserialize(await File.ReadAllTextAsync(path, cancellationToken), XlJsonContext.Default.XlObjectManifest)
-                    ?? throw new MeansException(MeansErrorCodes.NoSuchKey, "Object manifest is invalid.", 404);
+                continue;
+            }
+
+            try
+            {
+                var manifest = JsonSerializer.Deserialize(
+                    await File.ReadAllTextAsync(path, cancellationToken),
+                    XlJsonContext.Default.XlObjectManifest);
+                if (manifest is not null)
+                {
+                    if (sawCorruptManifest)
+                    {
+                        await TryQueueHealAsync(info, "ManifestCorrupt", cancellationToken);
+                    }
+
+                    return manifest;
+                }
+
+                sawCorruptManifest = true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                sawCorruptManifest = true;
             }
         }
 
-        throw new MeansException(MeansErrorCodes.NoSuchKey, "Object manifest is missing.", 404);
+        throw new MeansException(
+            MeansErrorCodes.NoSuchKey,
+            sawCorruptManifest ? "Object manifest is invalid." : "Object manifest is missing.",
+            404);
     }
 
     private async Task QueueHealAsync(ObjectInfo info, string reason, CancellationToken cancellationToken)
