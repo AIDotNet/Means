@@ -29,6 +29,7 @@ internal static class S3ObjectEndpoint
         IObjectStore store,
         IObjectLockStore objectLockStore,
         IStorageClassPolicy storageClassPolicy,
+        IReplicationStore replicationStore,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
@@ -139,13 +140,20 @@ internal static class S3ObjectEndpoint
         if (HttpMethods.IsDelete(method))
         {
             await authorizer.AuthorizeAsync(context, S3Actions.DeleteObject, bucketName, key, requireAuthenticated: false, cancellationToken);
+            var versionId = context.Request.Query["versionId"].FirstOrDefault();
             var bypassGovernance = S3RequestParser.ParseBypassGovernanceRetention(context);
             if (bypassGovernance)
             {
                 await authorizer.AuthorizeAsync(context, S3Actions.BypassGovernanceRetention, bucketName, key, requireAuthenticated: true, cancellationToken);
             }
 
-            var result = await store.DeleteObjectAsync(bucketName, key, context.Request.Query["versionId"].FirstOrDefault(), bypassGovernance, cancellationToken);
+            var isReplica = string.Equals(
+                S3RequestParser.GetHeader(context, "x-amz-replication-status"),
+                ObjectReplicationStatuses.Replica,
+                StringComparison.OrdinalIgnoreCase);
+            var result = isReplica
+                ? await replicationStore.DeleteReplicaObjectAsync(bucketName, key, versionId, cancellationToken)
+                : await store.DeleteObjectAsync(bucketName, key, versionId, bypassGovernance, cancellationToken);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             if (!string.IsNullOrWhiteSpace(result.VersionId))
             {
@@ -322,6 +330,10 @@ internal static class S3ObjectEndpoint
         var storageClass = S3RequestParser.ParseStorageClass(context, storageClassPolicy);
         var (retention, legalHold) = S3RequestParser.ParseObjectLockHeaders(context);
         await using var content = S3RequestParser.OpenUploadBody(context);
+        var isReplica = string.Equals(
+            S3RequestParser.GetHeader(context, "x-amz-replication-status"),
+            ObjectReplicationStatuses.Replica,
+            StringComparison.OrdinalIgnoreCase);
         var info = await store.PutObjectAsync(
             new PutObjectRequest(
                 bucketName,
@@ -337,7 +349,9 @@ internal static class S3ObjectEndpoint
                 storageClass,
                 retention,
                 legalHold,
-                authorizer.CurrentTenantId ?? S3RequestParser.ResolveRequestTenantId(context, actor)),
+                authorizer.CurrentTenantId ?? S3RequestParser.ResolveRequestTenantId(context, actor),
+                S3RequestParser.ExtractTagging(context),
+                isReplica),
             cancellationToken);
 
         context.Items[S3MetricsItems.IngressBytes] = info.ContentLength;

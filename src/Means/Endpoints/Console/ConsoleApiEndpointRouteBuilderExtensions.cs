@@ -46,6 +46,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         readOnly.MapGet("/buckets/{bucketName}/encryption", GetBucketEncryptionAsync);
         readOnly.MapGet("/buckets/{bucketName}/quota", GetBucketQuotaAsync);
         readOnly.MapGet("/tenants/{tenantId}/quota", GetTenantQuotaAsync);
+        readOnly.MapGet("/buckets/{bucketName}/replication", GetBucketReplicationAsync);
+        readOnly.MapGet("/replication/tasks", GetReplicationTasksAsync);
         readOnly.MapGet("/buckets/{bucketName}/policy", GetPolicyAsync);
         readOnly.MapGet("/buckets/{bucketName}/objects", ListObjectsAsync);
         readOnly.MapGet("/buckets/{bucketName}/objects/versions", ListObjectVersionsAsync);
@@ -64,6 +66,9 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         operatorGroup.MapDelete("/buckets/{bucketName}/encryption", DeleteBucketEncryptionAsync);
         operatorGroup.MapPut("/buckets/{bucketName}/quota", PutBucketQuotaAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/quota", DeleteBucketQuotaAsync);
+        operatorGroup.MapPut("/buckets/{bucketName}/replication", PutBucketReplicationAsync);
+        operatorGroup.MapDelete("/buckets/{bucketName}/replication", DeleteBucketReplicationAsync);
+        operatorGroup.MapPost("/replication/tasks/{taskId}/retry", RetryReplicationTaskAsync);
         operatorGroup.MapPut("/buckets/{bucketName}/policy", PutPolicyAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/policy", DeletePolicyAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}/objects", DeleteObjectAsync);
@@ -748,7 +753,104 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         return Results.Ok(storageClassPolicy.ListProfiles());
     }
 
->>>>>>> subagent-Governance-and-Object-Lock-Engineer-self-e04d16ae
+    private static async Task<IResult> GetBucketReplicationAsync(
+        string bucketName,
+        IReplicationStore replicationStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        var replication = await replicationStore.GetBucketReplicationAsync(bucketName, cancellationToken)
+            ?? new BucketReplicationConfiguration(string.Empty, []);
+        return Results.Ok(replication);
+    }
+
+    private static async Task<IResult> PutBucketReplicationAsync(
+        HttpContext context,
+        string bucketName,
+        BucketReplicationConsoleRequest request,
+        IReplicationStore replicationStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        if (request.Rules is null)
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Replication rules are required.", 400);
+        }
+
+        var configuration = new BucketReplicationConfiguration(
+            request.Role ?? string.Empty,
+            request.Rules.Select(rule => new BucketReplicationRule(
+                rule.Id ?? string.Empty,
+                rule.Priority ?? 1,
+                rule.Status ?? ReplicationRuleStatuses.Enabled,
+                rule.Prefix ?? string.Empty,
+                rule.Tags,
+                rule.DeleteMarkerReplicationStatus ?? ReplicationRuleStatuses.Disabled,
+                new ReplicationDestination(
+                    rule.Destination?.Bucket ?? string.Empty,
+                    rule.Destination?.StorageClass,
+                    rule.Destination?.Endpoint,
+                    rule.Destination?.Region,
+                    rule.Destination?.AccessKey,
+                    rule.Destination?.SecretKey))).ToArray());
+        await replicationStore.PutBucketReplicationAsync(bucketName, configuration, cancellationToken);
+        var saved = await replicationStore.GetBucketReplicationAsync(bucketName, cancellationToken) ?? configuration;
+        await AppendAuditAsync(
+            consoleStore,
+            Actor(context),
+            "bucket.replication.put",
+            bucketName,
+            "success",
+            $"{saved.Rules.Count} rule(s).",
+            cancellationToken);
+        return Results.Ok(saved);
+    }
+
+    private static async Task<IResult> DeleteBucketReplicationAsync(
+        HttpContext context,
+        string bucketName,
+        IReplicationStore replicationStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        await replicationStore.DeleteBucketReplicationAsync(bucketName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "bucket.replication.delete", bucketName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetReplicationTasksAsync(
+        string? status,
+        int? limit,
+        IReplicationStore replicationStore,
+        CancellationToken cancellationToken)
+    {
+        var summary = await replicationStore.GetReplicationSummaryAsync(
+            status,
+            Math.Clamp(limit ?? 1000, 1, 10_000),
+            cancellationToken);
+        return Results.Ok(summary);
+    }
+
+    private static async Task<IResult> RetryReplicationTaskAsync(
+        HttpContext context,
+        string taskId,
+        IReplicationStore replicationStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var retried = await replicationStore.RetryReplicationTaskAsync(taskId, cancellationToken);
+        await AppendAuditAsync(
+            consoleStore,
+            Actor(context),
+            "replication.task.retry",
+            retried.TaskId,
+            "success",
+            $"{retried.SourceBucket}/{retried.Key} -> {retried.DestinationBucket}",
+            cancellationToken);
+        return Results.Ok(retried);
+    }
     private static async Task<IResult> GetPolicyAsync(string bucketName, IBucketPolicyRepository policies, CancellationToken cancellationToken)
     {
         return Results.Ok(new PolicyResponse(await policies.GetPolicyAsync(bucketName, cancellationToken) ?? ""));
@@ -1871,6 +1973,27 @@ public sealed record LifecycleRuleConsoleRequest(
     int? ExpirationDays,
     int? NoncurrentVersionExpirationDays,
     int? AbortIncompleteMultipartUploadDays);
+
+public sealed record BucketReplicationConsoleRequest(
+    string? Role,
+    IReadOnlyList<BucketReplicationRuleConsoleRequest> Rules);
+
+public sealed record BucketReplicationRuleConsoleRequest(
+    string? Id,
+    int? Priority,
+    string? Status,
+    string? Prefix,
+    IReadOnlyDictionary<string, string>? Tags,
+    string? DeleteMarkerReplicationStatus,
+    ReplicationDestinationConsoleRequest? Destination);
+
+public sealed record ReplicationDestinationConsoleRequest(
+    string Bucket,
+    string? StorageClass = null,
+    string? Endpoint = null,
+    string? Region = null,
+    string? AccessKey = null,
+    string? SecretKey = null);
 
 public sealed record PolicyRequest(string Policy);
 

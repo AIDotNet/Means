@@ -39,6 +39,7 @@ public static class MeansErrorCodes
     public const string ObjectLockConfigurationNotFoundError = "ObjectLockConfigurationNotFoundError";
     public const string PreconditionFailed = "PreconditionFailed";
     public const string QuotaExceeded = "QuotaExceeded";
+    public const string ReplicationConfigurationNotFoundError = "ReplicationConfigurationNotFoundError";
     public const string ServerSideEncryptionConfigurationNotFoundError = "ServerSideEncryptionConfigurationNotFoundError";
     public const string SignatureDoesNotMatch = "SignatureDoesNotMatch";
     public const string SlowDown = "SlowDown";

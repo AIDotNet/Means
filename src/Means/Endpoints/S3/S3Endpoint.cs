@@ -24,6 +24,7 @@ public static class S3Endpoint
         "notification",
         "object-lock",
         "policy",
+        "replication",
         "versioning"
     ];
 
@@ -34,6 +35,7 @@ public static class S3Endpoint
         IObjectLockStore objectLockStore,
         IQuotaStore quotaStore,
         IStorageClassPolicy storageClassPolicy,
+        IReplicationStore replicationStore,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
         IIamStore iamStore,
@@ -91,6 +93,7 @@ public static class S3Endpoint
                 objectLockStore,
                 quotaStore,
                 storageClassPolicy,
+                replicationStore,
                 consoleStore,
                 authorizer,
                 cancellationToken);

@@ -75,6 +75,15 @@ public sealed partial class XlFsStore
 
         await Db.PutBatchAsync(mutations, cancellationToken);
         await UpdateManifestTagsAsync(updated, normalized, cancellationToken);
+        await EnqueueMatchingReplicationTasksAsync(
+            bucketName,
+            key,
+            record.VersionId,
+            normalized,
+            isDeleteMarker: false,
+            DateTimeOffset.UtcNow,
+            deduplicateExistingRuleTasks: true,
+            cancellationToken);
     }
 
     public Task DeleteObjectTaggingAsync(

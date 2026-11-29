@@ -320,6 +320,10 @@ internal static class S3ResponseWriter
         WriteEncryptionHeaders(context, info.ServerSideEncryption, info.KmsKeyId);
         var storageClass = string.IsNullOrWhiteSpace(info.StorageClass) ? StorageClasses.Standard : info.StorageClass;
         context.Response.Headers["x-amz-storage-class"] = storageClass;
+        if (!string.IsNullOrWhiteSpace(info.ReplicationStatus))
+        {
+            context.Response.Headers["x-amz-replication-status"] = info.ReplicationStatus;
+        }
     }
 
     private static async Task WriteObjectLockHeadersAsync(

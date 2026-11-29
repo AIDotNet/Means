@@ -19,6 +19,7 @@ public sealed partial class XlFsStore : IObjectStore,
     IErasureCodingProfileStore,
     IMetadataMaintenanceStore,
     IStorageMaintenanceOperations,
+    IReplicationStore,
     IAsyncDisposable
 {
     private const int FormatVersion = 1;
@@ -304,6 +305,8 @@ public sealed partial class XlFsStore : IObjectStore,
 
     private int MaxRepairAttempts => Math.Max(1, _options.ReplicaRepairMaxAttempts);
 
+    private int MaxReplicationAttempts => Math.Max(1, _options.ReplicationMaxAttempts);
+
     private int MaxRepairConcurrency => Math.Clamp(_options.ReplicaRepairMaxConcurrency, 1, 32);
 
     private TimeSpan RepairThrottleDelay => TimeSpan.FromMilliseconds(Math.Clamp(_options.ReplicaRepairThrottleDelayMilliseconds, 0, 60_000));
@@ -509,7 +512,7 @@ public sealed partial class XlFsStore : IObjectStore,
         public const string Failed = "Failed";
     }
 
-    private static ObjectInfo ToObjectInfo(XlObjectRecord record)
+    private static ObjectInfo ToObjectInfo(XlObjectRecord record, string? replicationStatus = null)
     {
         return new ObjectInfo(
             record.BucketName,
@@ -525,7 +528,8 @@ public sealed partial class XlFsStore : IObjectStore,
             string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId,
             record.Encryption?.Algorithm,
             record.Encryption?.KmsKeyId,
-            NormalizeStorageClass(record.StorageClass));
+            NormalizeStorageClass(record.StorageClass),
+            string.IsNullOrWhiteSpace(replicationStatus) ? null : replicationStatus);
     }
 
     private static string NormalizeStorageClass(string? storageClass)

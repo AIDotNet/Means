@@ -11,6 +11,7 @@ namespace Means.Services;
 public sealed class StorageMaintenanceService : BackgroundService
 {
     private readonly IStorageMaintenanceOperations _store;
+    private readonly ReplicationWorkerService _replicationWorker;
     private readonly IOptions<XlFsOptions> _options;
     private readonly IBackgroundTaskRegistry _backgroundTasks;
     private readonly ILogger<StorageMaintenanceService> _logger;
@@ -20,14 +21,17 @@ public sealed class StorageMaintenanceService : BackgroundService
     private readonly BackgroundTaskDescriptor _scrubTask;
     private readonly BackgroundTaskDescriptor _metadataConsistencyTask;
     private readonly BackgroundTaskDescriptor _garbageCollectionTask;
+    private readonly BackgroundTaskDescriptor _replicationTask;
 
     public StorageMaintenanceService(
         IStorageMaintenanceOperations store,
+        ReplicationWorkerService replicationWorker,
         IOptions<XlFsOptions> options,
         IBackgroundTaskRegistry backgroundTasks,
         ILogger<StorageMaintenanceService> logger)
     {
         _store = store;
+        _replicationWorker = replicationWorker;
         _options = options;
         _backgroundTasks = backgroundTasks;
         _logger = logger;
@@ -37,12 +41,14 @@ public sealed class StorageMaintenanceService : BackgroundService
         _scrubTask = BackgroundTaskDescriptors.ObjectScrub(_options.Value.ScrubIntervalSeconds);
         _metadataConsistencyTask = BackgroundTaskDescriptors.MetadataConsistency(_options.Value.MetadataConsistencyIntervalSeconds);
         _garbageCollectionTask = BackgroundTaskDescriptors.StorageGarbageCollection(_options.Value.GarbageCollectionIntervalSeconds);
+        _replicationTask = BackgroundTaskDescriptors.ReplicationWorker(_options.Value.ReplicationIntervalSeconds);
         _backgroundTasks.Register(_ecRepairTask);
         _backgroundTasks.Register(_rebalanceTask);
         _backgroundTasks.Register(_lifecycleTask);
         _backgroundTasks.Register(_scrubTask);
         _backgroundTasks.Register(_metadataConsistencyTask);
         _backgroundTasks.Register(_garbageCollectionTask);
+        _backgroundTasks.Register(_replicationTask);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -61,7 +67,9 @@ public sealed class StorageMaintenanceService : BackgroundService
                         Math.Max(5, _options.Value.ScrubIntervalSeconds),
                         Math.Min(
                             Math.Max(5, _options.Value.MetadataConsistencyIntervalSeconds),
-                            Math.Max(5, _options.Value.GarbageCollectionIntervalSeconds)))));
+                            Math.Min(
+                                Math.Max(5, _options.Value.GarbageCollectionIntervalSeconds),
+                                Math.Max(5, _options.Value.ReplicationIntervalSeconds))))));
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);
@@ -132,6 +140,17 @@ public sealed class StorageMaintenanceService : BackgroundService
                     Math.Max(1, _options.Value.GarbageCollectionBatchSize),
                     token);
                 return $"scanned={result.ScannedFileCount}; candidates={result.CandidateFileCount}; deleted={result.DeletedFileCount}; failedDeletes={result.FailedDeleteCount}; temp={result.ExpiredTempFileCount}; limitReached={result.LimitReached}";
+            },
+            cancellationToken);
+
+        await RunTaskAsync(
+            _replicationTask,
+            async token =>
+            {
+                var result = await _replicationWorker.ProcessPendingTasksAsync(
+                    Math.Max(1, _options.Value.ReplicationBatchSize),
+                    cancellationToken: token);
+                return $"processed={result.ProcessedCount}; replicated={result.ReplicatedCount}; retried={result.RetriedCount}; failed={result.FailedCount}";
             },
             cancellationToken);
     }

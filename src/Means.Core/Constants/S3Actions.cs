@@ -39,6 +39,10 @@ public static class S3Actions
     public const string GetObjectLegalHold = "s3:GetObjectLegalHold";
     public const string PutObjectLegalHold = "s3:PutObjectLegalHold";
     public const string BypassGovernanceRetention = "s3:BypassGovernanceRetention";
+    public const string GetReplicationConfiguration = "s3:GetReplicationConfiguration";
+    public const string PutReplicationConfiguration = "s3:PutReplicationConfiguration";
+    public const string ReplicateObject = "s3:ReplicateObject";
+    public const string ReplicateDelete = "s3:ReplicateDelete";
     public const string AbortMultipartUpload = "s3:AbortMultipartUpload";
     public const string ListMultipartUploadParts = "s3:ListMultipartUploadParts";
 }

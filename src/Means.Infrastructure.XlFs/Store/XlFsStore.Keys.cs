@@ -19,6 +19,8 @@ public sealed partial class XlFsStore
         public const string IamRolePrefix = "iam/roles/";
         public const string IamPolicyPrefix = "iam/policies/";
         public const string StsSessionPrefix = "sts/sessions/";
+        public const string ReplicationTaskPrefix = "replication/tasks/";
+        public const string ReplicationStatusPrefix = "replication/status/";
         public const string SystemSettings = "sys:settings";
         public const string ClusterInfo = "cluster:info";
 
@@ -63,6 +65,16 @@ public sealed partial class XlFsStore
         public static string Notification(string bucket) => "notif:" + Escape(bucket);
 
         public static string BucketEncryption(string bucket) => $"buckets/{bucket}/encryption";
+
+        public static string BucketReplication(string bucket) => "buckets/" + Escape(bucket) + "/replication";
+
+        public static string ReplicationTask(string taskId) => ReplicationTaskPrefix + Escape(taskId);
+
+        public static string ReplicationStatus(string bucket, string key, string? versionId)
+        {
+            var normalizedVersion = string.IsNullOrWhiteSpace(versionId) ? "null" : versionId;
+            return ReplicationStatusPrefix + Escape(bucket) + "/" + Escape(key) + "/" + Escape(normalizedVersion);
+        }
 
         public static string BucketSettings(string bucket) => "bs:" + Escape(bucket);
 

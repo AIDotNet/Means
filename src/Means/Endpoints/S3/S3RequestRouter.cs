@@ -19,6 +19,7 @@ internal static class S3RequestRouter
         IObjectLockStore objectLockStore,
         IQuotaStore quotaStore,
         IStorageClassPolicy storageClassPolicy,
+        IReplicationStore replicationStore,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
@@ -41,6 +42,7 @@ internal static class S3RequestRouter
                 iamStore,
                 objectLockStore,
                 quotaStore,
+                replicationStore,
                 authorizer,
                 cancellationToken);
             return;
@@ -54,6 +56,7 @@ internal static class S3RequestRouter
             store,
             objectLockStore,
             storageClassPolicy,
+            replicationStore,
             consoleStore,
             authorizer,
             cancellationToken);

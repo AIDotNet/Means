@@ -18,4 +18,6 @@ public sealed record PutObjectRequest(
     string? StorageClass = null,
     ObjectRetention? Retention = null,
     ObjectLegalHold? LegalHold = null,
-    string? TenantId = null);
+    string? TenantId = null,
+    IReadOnlyDictionary<string, string>? Tags = null,
+    bool IsReplica = false);

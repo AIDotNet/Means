@@ -9,6 +9,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
 {
     private readonly IStorageMaintenanceOperations _store;
     private readonly IClusterStore _clusterStore;
+    private readonly ReplicationWorkerService _replicationWorker;
     private readonly IOptions<XlFsOptions> _storageOptions;
     private readonly IOptions<ClusterOptions> _clusterOptions;
     private readonly IBackgroundTaskRegistry _registry;
@@ -18,6 +19,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
     public BackgroundTaskManager(
         IStorageMaintenanceOperations store,
         IClusterStore clusterStore,
+        ReplicationWorkerService replicationWorker,
         IOptions<XlFsOptions> storageOptions,
         IOptions<ClusterOptions> clusterOptions,
         IBackgroundTaskRegistry registry,
@@ -25,6 +27,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
     {
         _store = store;
         _clusterStore = clusterStore;
+        _replicationWorker = replicationWorker;
         _storageOptions = storageOptions;
         _clusterOptions = clusterOptions;
         _registry = registry;
@@ -216,10 +219,12 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         return $"cleaned={cleaned}; cutoff={cutoff:O}";
     }
 
-    private static Task<string?> RunReplicationWorkerAsync(CancellationToken cancellationToken)
+    private async Task<string?> RunReplicationWorkerAsync(CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<string?>("configured=false; replicated=0");
+        var result = await _replicationWorker.ProcessPendingTasksAsync(
+            Math.Max(1, _storageOptions.Value.ReplicationBatchSize),
+            cancellationToken: cancellationToken);
+        return $"processed={result.ProcessedCount}; replicated={result.ReplicatedCount}; retried={result.RetriedCount}; failed={result.FailedCount}";
     }
 
     private ClusterNodeRegistration CreateRegistration(DateTimeOffset now)

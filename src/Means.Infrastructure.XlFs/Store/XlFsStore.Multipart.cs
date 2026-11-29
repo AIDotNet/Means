@@ -304,7 +304,17 @@ public sealed partial class XlFsStore
             }
         }
 
-        return ToObjectInfo(record);
+        var replicationStatus = await EnqueueMatchingReplicationTasksAsync(
+            upload.BucketName,
+            upload.Key,
+            versionId,
+            tags: null,
+            isDeleteMarker: false,
+            now,
+            deduplicateExistingRuleTasks: false,
+            cancellationToken);
+
+        return ToObjectInfo(record, replicationStatus);
     }
 
     public async Task AbortMultipartUploadAsync(

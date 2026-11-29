@@ -32,6 +32,31 @@ internal static class S3RequestParser
                 StringComparer.OrdinalIgnoreCase);
     }
 
+    public static IReadOnlyDictionary<string, string>? ExtractTagging(HttpContext context)
+    {
+        var raw = GetHeader(context, "x-amz-tagging");
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var pair in raw.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = pair.Split('=', 2);
+            var key = Uri.UnescapeDataString(parts[0]);
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                throw new MeansException(MeansErrorCodes.InvalidTag, "Tag key is required.", 400);
+            }
+
+            var value = parts.Length == 2 ? Uri.UnescapeDataString(parts[1]) : string.Empty;
+            tags[key] = value;
+        }
+
+        return tags.Count == 0 ? null : tags;
+    }
+
     public static (string Bucket, string Key, string? VersionId) ParseCopySource(string value)
     {
         var source = Uri.UnescapeDataString(value.Trim().TrimStart('/'));
@@ -476,6 +501,12 @@ internal static class S3RequestParser
         }
 
         return new BucketLifecycleConfiguration(rules);
+    }
+
+    public static async Task<BucketReplicationConfiguration> ParseReplicationAsync(Stream body, CancellationToken cancellationToken)
+    {
+        var xml = await ReadXmlBodyAsync(body, cancellationToken);
+        return S3Xml.ParseBucketReplication(xml);
     }
 
     public static async Task<string> ReadAndValidateXmlAsync(Stream body, string rootName, CancellationToken cancellationToken)
