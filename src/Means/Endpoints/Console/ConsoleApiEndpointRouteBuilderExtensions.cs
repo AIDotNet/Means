@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
 using Means.Configuration;
@@ -163,7 +162,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var buckets = await consoleStore.ListBucketUsageAsync(cancellationToken);
         var storage = storageOptions.Value;
         var addressing = addressingOptions.Value;
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0";
+        var version = MeansVersion.Current;
         await AppendAuditAsync(consoleStore, Actor(context), "overview.read", "console", "success", null, cancellationToken);
         return Results.Ok(new OverviewResponse(
             metrics.BucketCount,
@@ -217,7 +216,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var paddedHourly = PadHourlyMetrics(startUtc, requestedHours, hourlyMetrics);
         var usageByBucket = bucketUsage.ToDictionary(bucket => bucket.BucketName, StringComparer.Ordinal);
         var recentBuckets = BuildRecentBuckets(bucketActivity, bucketUsage, usageByBucket);
-        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "0.0.0";
+        var version = MeansVersion.Current;
 
         return Results.Ok(new DashboardStatsResponse(
             new DashboardRangeResponse(requestedHours, startUtc, endUtc),

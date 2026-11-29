@@ -11,6 +11,7 @@ ARG ENABLE_MEANS_OPENTELEMETRY=false
 ARG TARGETARCH
 WORKDIR /src
 RUN apk add --no-cache clang build-base zlib-dev
+COPY ["Directory.Build.props", "./"]
 COPY ["src/Means.Core/Means.Core.csproj", "src/Means.Core/"]
 COPY ["src/Means.Infrastructure.XlFs/Means.Infrastructure.XlFs.csproj", "src/Means.Infrastructure.XlFs/"]
 COPY ["src/Means.Protocol.S3/Means.Protocol.S3.csproj", "src/Means.Protocol.S3/"]

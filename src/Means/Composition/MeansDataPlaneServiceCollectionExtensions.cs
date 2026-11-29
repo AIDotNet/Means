@@ -120,7 +120,7 @@ public static class MeansDataPlaneServiceCollectionExtensions
 
         var serviceName = string.IsNullOrWhiteSpace(options.ServiceName) ? "Means" : options.ServiceName.Trim();
         var serviceVersion = string.IsNullOrWhiteSpace(options.ServiceVersion)
-            ? typeof(MeansDataPlaneServiceCollectionExtensions).Assembly.GetName().Version?.ToString()
+            ? MeansVersion.Current
             : options.ServiceVersion.Trim();
         var sampleRatio = Math.Clamp(options.SampleRatio, 0.0, 1.0);
         services.AddOpenTelemetry()
