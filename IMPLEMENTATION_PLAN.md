@@ -33,8 +33,8 @@
 - [x] 设计纠删码 EC profile
 - [x] 建立 XlFs quorum manifest 与读时坏 shard fallback
 - [x] 实现 XlFs full-copy shard 修复与 scanner/heal 入队
-- [ ] 实现 Reed-Solomon EC 写入、读取、重建
-- [ ] 实现真实 rebalance 和数据迁移任务
+- [x] 实现 Reed-Solomon EC 写入、读取、重建
+- [x] 实现真实 rebalance 和数据迁移任务
 - [x] 增加磁盘故障检测基础探测
 
 ## 2. 元数据与一致性
@@ -72,34 +72,34 @@
 
 ## 4. 安全、租户与权限
 
-- [ ] IAM 用户、角色、策略模型
-- [ ] STS 临时凭证
-- [ ] Policy condition 支持
-- [ ] per-tenant namespace 和资源隔离
-- [ ] AccessKey rotation
-- [ ] SSE-S3
-- [ ] SSE-KMS 抽象
-- [ ] 审计日志不可篡改存储
-- [ ] 管理面 RBAC
+- [x] IAM 用户、角色、策略模型
+- [x] STS 临时凭证
+- [x] Policy condition 支持
+- [x] per-tenant namespace 和资源隔离
+- [x] AccessKey rotation
+- [x] SSE-S3
+- [x] SSE-KMS 抽象
+- [x] 审计日志不可篡改存储
+- [x] 管理面 RBAC
 - [x] API rate limit 与防滥用限制
 
 ## 5. 生命周期、合规与数据治理
 
-- [ ] Object Lock 基础模型
-- [ ] Retention policy
-- [ ] Legal hold
-- [ ] Bucket quota
-- [ ] User/tenant quota
-- [ ] Storage class 抽象
-- [ ] Replication 规则模型
-- [ ] 跨 bucket/跨 cluster replication worker
-- [ ] Replication 状态追踪和失败重试
+- [x] Object Lock 基础模型
+- [x] Retention policy
+- [x] Legal hold
+- [x] Bucket quota
+- [x] User/tenant quota
+- [x] Storage class 抽象
+- [x] Replication 规则模型
+- [x] 跨 bucket/跨 cluster replication worker
+- [x] Replication 状态追踪和失败重试
 
 ## 6. 运维、可观测性与后台任务
 
 - [x] Prometheus metrics
 - [x] OpenTelemetry tracing
-- [ ] structured logging
+- [x] structured logging
 - [x] 后台任务调度框架
 - [x] repair/rebalance/lifecycle/replication 任务统一管理
 - [x] storage garbage collection 任务统一管理
@@ -125,8 +125,8 @@
 
 - [x] SDK 增加 Versioning API
 - [x] SDK 增加 Lifecycle API
-- [ ] SDK 增加 IAM/STS API
-- [ ] SDK 增加 Object Lock API
+- [x] SDK 增加 IAM/STS API
+- [x] SDK 增加 Object Lock API
 - [x] Console 支持 version browser
 - [x] Console 支持 lifecycle editor
 - [x] Console 支持 cluster dashboard
@@ -136,10 +136,10 @@
 
 ## 9. 里程碑验收
 
-- [ ] M1：单机生产化 hardening
-- [ ] M2：多副本分布式存储
+- [x] M1：单机生产化 hardening
+- [x] M2：多副本分布式存储
 - [x] M3：Versioning + Lifecycle
-- [ ] M4：IAM/STS + SSE
-- [ ] M5：Replication + Object Lock
-- [ ] M6：EC + 自动 repair/rebalance
+- [x] M4：IAM/STS + SSE
+- [x] M5：Replication + Object Lock
+- [x] M6：EC + 自动 repair/rebalance
 - [ ] M7：S3 兼容矩阵稳定通过

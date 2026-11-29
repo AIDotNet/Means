@@ -274,21 +274,26 @@ internal static class IamJsonSerializer
 
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
+        var hasNewKey = TryGetPropertyIgnoreCase(root, "newKey", out var newKey) && newKey.ValueKind == JsonValueKind.Object;
         return new RotateAccessKeyResult
         {
             AccessKey = ReadString(root, "accessKey")
                 ?? ReadString(root, "newAccessKey")
                 ?? ReadString(root, "accessKeyId")
+                ?? (hasNewKey ? ReadString(newKey, "accessKey") ?? ReadString(newKey, "accessKeyId") : null)
                 ?? "",
             SecretKey = ReadString(root, "secretKey")
                 ?? ReadString(root, "newSecretKey")
                 ?? ReadString(root, "secretAccessKey")
+                ?? (hasNewKey ? ReadString(newKey, "secretKey") ?? ReadString(newKey, "secretAccessKey") : null)
                 ?? "",
             PreviousAccessKey = ReadString(root, "previousAccessKey")
                 ?? ReadString(root, "oldAccessKey")
                 ?? previousAccessKey,
             GracePeriodExpiresAt = ReadDate(root, "gracePeriodExpiresAt") ?? ReadDate(root, "oldKeyExpiresAt"),
             CreatedAt = ReadDate(root, "createdAt")
+                ?? ReadDate(root, "rotatedAt")
+                ?? (hasNewKey ? ReadDate(newKey, "createdAt") : null)
         };
     }
 
@@ -315,6 +320,7 @@ internal static class IamJsonSerializer
             TenantId = ReadString(element, "tenantId"),
             Arn = ReadString(element, "arn"),
             AssumeRolePolicyDocument = ReadStringOrRawJson(element, "assumeRolePolicyDocument")
+                ?? ReadStringOrRawJson(element, "assumeRolePolicyJson")
                 ?? ReadStringOrRawJson(element, "trustPolicyJson")
                 ?? ReadStringOrRawJson(element, "trustPolicy"),
             Policies = ReadStringList(element, "policies") ?? ReadStringList(element, "attachedPolicies") ?? new List<string>(),

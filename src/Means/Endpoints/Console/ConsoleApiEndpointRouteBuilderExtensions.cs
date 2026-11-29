@@ -1246,7 +1246,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             context,
             MeansJsonContext.Default.RotateAccessKeyRequest,
             cancellationToken);
-        var result = await consoleStore.RotateAccessKeyAsync(accessKey, request?.DisableOldKey ?? true, cancellationToken);
+        var result = await consoleStore.RotateAccessKeyAsync(accessKey, request?.EffectiveDisableOldKey ?? true, cancellationToken);
         return Results.Ok(result);
     }
 
@@ -1266,7 +1266,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var created = await iamStore.CreateUserAsync(
             request.UserName,
             request.TenantId,
-            request.AttachedPolicies,
+            request.EffectiveAttachedPolicies,
             request.InlinePolicyJson,
             request.ConsoleRole,
             request.ConsolePassword,
@@ -1324,9 +1324,9 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
     {
         var created = await iamStore.CreateRoleAsync(
             request.RoleName,
-            request.AssumeRolePolicyJson,
+            request.EffectiveAssumeRolePolicyJson,
             request.TenantId,
-            request.AttachedPolicies,
+            request.EffectiveAttachedPolicies,
             request.InlinePolicyJson,
             request.MaxSessionDurationSeconds ?? 3600,
             cancellationToken);
@@ -1373,7 +1373,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         IConsoleStore consoleStore,
         CancellationToken cancellationToken)
     {
-        var saved = await iamStore.PutIamPolicyAsync(policyName, request.PolicyJson, request.TenantId, request.Description, cancellationToken);
+        var saved = await iamStore.PutIamPolicyAsync(policyName, request.EffectivePolicyJson, request.TenantId, request.Description, cancellationToken);
         await AppendAuditAsync(consoleStore, Actor(context), "iam.policy.put", saved.PolicyName, "success", saved.TenantId, cancellationToken);
         return Results.Ok(saved);
     }

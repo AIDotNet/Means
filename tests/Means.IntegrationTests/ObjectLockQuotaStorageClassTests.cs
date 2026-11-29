@@ -46,9 +46,9 @@ public sealed class ObjectLockQuotaStorageClassTests
         var putLock = new HttpRequestMessage(HttpMethod.Put, "https://api.means.local/locked-bucket?object-lock")
         {
             Content = new StringContent(
-                S3Xml.ObjectLockConfiguration(new ObjectLockConfiguration(
+                S3Xml.ObjectLockConfiguration(new Means.Core.ObjectLockConfiguration(
                     ObjectLockEnabledValues.Enabled,
-                    new ObjectLockDefaultRetention(ObjectLockModes.Governance, Days: 5))),
+                    new Means.Core.ObjectLockDefaultRetention(ObjectLockModes.Governance, Days: 5))),
                 Encoding.UTF8,
                 "application/xml")
         };
@@ -147,7 +147,7 @@ public sealed class ObjectLockQuotaStorageClassTests
         var shortenComp = new HttpRequestMessage(HttpMethod.Put, $"https://api.means.local/locked-bucket/compliance.txt?retention&versionId={Uri.EscapeDataString(compVersionId)}")
         {
             Content = new StringContent(
-                S3Xml.ObjectRetention(new ObjectRetention(ObjectLockModes.Compliance, DateTimeOffset.UtcNow.AddDays(1))),
+                S3Xml.ObjectRetention(new Means.Core.ObjectRetention(ObjectLockModes.Compliance, DateTimeOffset.UtcNow.AddDays(1))),
                 Encoding.UTF8,
                 "application/xml")
         };

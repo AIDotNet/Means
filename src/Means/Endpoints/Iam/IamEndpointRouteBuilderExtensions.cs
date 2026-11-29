@@ -73,7 +73,7 @@ public static class IamEndpointRouteBuilderExtensions
         var created = await iamStore.CreateUserAsync(
             request.UserName,
             effectiveTenant,
-            request.AttachedPolicies,
+            request.EffectiveAttachedPolicies,
             request.InlinePolicyJson,
             request.ConsoleRole,
             request.ConsolePassword,
@@ -165,9 +165,9 @@ public static class IamEndpointRouteBuilderExtensions
         var effectiveTenant = ResolveEffectiveTenantScope(caller, request.TenantId);
         var created = await iamStore.CreateRoleAsync(
             request.RoleName,
-            request.AssumeRolePolicyJson,
+            request.EffectiveAssumeRolePolicyJson,
             effectiveTenant,
-            request.AttachedPolicies,
+            request.EffectiveAttachedPolicies,
             request.InlinePolicyJson,
             request.MaxSessionDurationSeconds ?? 3600,
             cancellationToken);
@@ -253,7 +253,7 @@ public static class IamEndpointRouteBuilderExtensions
     {
         var caller = await AuthorizeAsync(context, "iam:PutPolicy", $"arn:aws:iam::means:policy/{policyName}", accessKeys, iamStore, policyEvaluator, verifier, cancellationToken);
         var effectiveTenant = ResolveEffectiveTenantScope(caller, request.TenantId);
-        var saved = await iamStore.PutIamPolicyAsync(policyName, request.PolicyJson, effectiveTenant, request.Description, cancellationToken);
+        var saved = await iamStore.PutIamPolicyAsync(policyName, request.EffectivePolicyJson, effectiveTenant, request.Description, cancellationToken);
         await AppendAuditAsync(consoleStore, caller, "iam.policy.put", saved.PolicyName, "success", saved.TenantId, cancellationToken);
         return Results.Ok(saved);
     }
@@ -291,7 +291,7 @@ public static class IamEndpointRouteBuilderExtensions
         var target = await accessKeys.GetCredentialAsync(accessKey, cancellationToken)
             ?? throw new MeansException(MeansErrorCodes.NoSuchEntity, "Access key does not exist.", 404);
         EnsureTenantAccess(caller, target.TenantId);
-        var result = await iamStore.RotateAccessKeyAsync(accessKey, request?.DisableOldKey ?? true, cancellationToken);
+        var result = await iamStore.RotateAccessKeyAsync(accessKey, request?.EffectiveDisableOldKey ?? true, cancellationToken);
         return Results.Ok(result);
     }
 
@@ -527,18 +527,42 @@ public sealed record CreateIamUserRequest(
     IReadOnlyList<string>? AttachedPolicies = null,
     string? InlinePolicyJson = null,
     ConsoleUserRole? ConsoleRole = null,
-    string? ConsolePassword = null);
+    string? ConsolePassword = null,
+    IReadOnlyList<string>? Policies = null)
+{
+    public IReadOnlyList<string>? EffectiveAttachedPolicies => AttachedPolicies ?? Policies;
+}
 
 public sealed record CreateUserAccessKeyRequest(string? AccessKey = null, string? PolicyJson = null);
 
 public sealed record CreateIamRoleRequest(
     string RoleName,
-    string AssumeRolePolicyJson,
+    string? AssumeRolePolicyJson = null,
     string? TenantId = null,
     IReadOnlyList<string>? AttachedPolicies = null,
     string? InlinePolicyJson = null,
-    int? MaxSessionDurationSeconds = null);
+    int? MaxSessionDurationSeconds = null,
+    string? AssumeRolePolicyDocument = null,
+    string? TrustPolicyJson = null,
+    IReadOnlyList<string>? Policies = null)
+{
+    public string EffectiveAssumeRolePolicyJson =>
+        AssumeRolePolicyJson ?? AssumeRolePolicyDocument ?? TrustPolicyJson ?? string.Empty;
 
-public sealed record PutIamPolicyRequest(string PolicyJson, string? TenantId = null, string? Description = null);
+    public IReadOnlyList<string>? EffectiveAttachedPolicies => AttachedPolicies ?? Policies;
+}
 
-public sealed record RotateAccessKeyRequest(bool DisableOldKey = true);
+public sealed record PutIamPolicyRequest(
+    string? PolicyJson = null,
+    string? TenantId = null,
+    string? Description = null,
+    string? Document = null,
+    string? DocumentJson = null)
+{
+    public string EffectivePolicyJson => PolicyJson ?? Document ?? DocumentJson ?? string.Empty;
+}
+
+public sealed record RotateAccessKeyRequest(bool? DisableOldKey = null, bool? DeactivateOldKey = null)
+{
+    public bool EffectiveDisableOldKey => DisableOldKey ?? DeactivateOldKey ?? true;
+}

@@ -160,7 +160,7 @@ public sealed class IamStsTenancyRbacTests
             {
                 ["Action"] = "AssumeRole",
                 ["Version"] = "2011-06-15",
-                ["RoleArn"] = role.Arn,
+                ["RoleArn"] = role.Arn!,
                 ["RoleSessionName"] = "ci-session",
                 ["DurationSeconds"] = "900",
                 ["Policy"] = sessionPolicy

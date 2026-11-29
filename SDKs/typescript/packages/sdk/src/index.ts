@@ -2274,20 +2274,26 @@ function parseRotateAccessKeyJson(
 ): Omit<RotateAccessKeyResult, "response" | "requestId"> {
   const parsed = safeJsonParse(text);
   const obj = isJsonObject(parsed) ? parsed : {};
+  const newKey = isJsonObject(obj.newKey) ? obj.newKey : undefined;
   return {
     accessKey: readJsonString(obj, "accessKey")
       ?? readJsonString(obj, "newAccessKey")
       ?? readJsonString(obj, "accessKeyId")
+      ?? (newKey ? readJsonString(newKey, "accessKey") ?? readJsonString(newKey, "accessKeyId") : undefined)
       ?? "",
     secretKey: readJsonString(obj, "secretKey")
       ?? readJsonString(obj, "newSecretKey")
       ?? readJsonString(obj, "secretAccessKey")
+      ?? (newKey ? readJsonString(newKey, "secretKey") ?? readJsonString(newKey, "secretAccessKey") : undefined)
       ?? "",
     previousAccessKey: readJsonString(obj, "previousAccessKey")
       ?? readJsonString(obj, "oldAccessKey")
       ?? previousAccessKey,
     gracePeriodExpiresAt: parseDate(readJsonString(obj, "gracePeriodExpiresAt") ?? readJsonString(obj, "oldKeyExpiresAt")),
-    createdAt: parseDate(readJsonString(obj, "createdAt"))
+    createdAt: parseDate(
+      readJsonString(obj, "createdAt")
+      ?? readJsonString(obj, "rotatedAt")
+      ?? (newKey ? readJsonString(newKey, "createdAt") : undefined))
   };
 }
 
@@ -2310,6 +2316,7 @@ function mapIamRole(obj: Record<string, unknown>): IamRole {
     tenantId: readJsonString(obj, "tenantId"),
     arn: readJsonString(obj, "arn"),
     assumeRolePolicyDocument: readJsonStringOrJson(obj, "assumeRolePolicyDocument")
+      ?? readJsonStringOrJson(obj, "assumeRolePolicyJson")
       ?? readJsonStringOrJson(obj, "trustPolicyJson")
       ?? readJsonStringOrJson(obj, "trustPolicy"),
     policies: readJsonStringArray(obj, "policies") ?? readJsonStringArray(obj, "attachedPolicies") ?? [],
