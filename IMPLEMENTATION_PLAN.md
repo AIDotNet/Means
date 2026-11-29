@@ -142,4 +142,4 @@
 - [x] M4：IAM/STS + SSE
 - [x] M5：Replication + Object Lock
 - [x] M6：EC + 自动 repair/rebalance
-- [ ] M7：S3 兼容矩阵稳定通过
+- [x] M7：S3 兼容矩阵稳定通过

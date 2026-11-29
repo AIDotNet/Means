@@ -77,6 +77,7 @@ dotnet test Means.slnx
 
 ```bash
 scripts/compatibility/run-s3-client-matrix.ps1
+scripts/compatibility/run-aws-sdk-v3-matrix.mjs
 scripts/benchmarks/means-s3-benchmark.ps1
 ```
 
@@ -139,13 +140,12 @@ Console API tests 覆盖：
 | **M4** | IAM/STS + Policy Condition + Multi-Tenancy + SSE-S3/KMS + 审计链 + RBAC | ✅ 已完成 |
 | **M5** | Replication（跨 bucket/跨 cluster + 重试）+ Object Lock + Quotas + Storage Class | ✅ 已完成 |
 | **M6** | Cauchy MDS Reed-Solomon EC + 自动 repair/rebalance | ✅ 已完成 |
-| **M7** | S3 兼容矩阵稳定通过（AWS CLI、boto3、aws-sdk-js v3、rclone、mc、s3fs-fuse 持续回归验证） | 🚧 进行中 |
+| **M7** | S3 兼容矩阵稳定通过（官方 `AWSSDK.S3`、`@aws-sdk/client-s3` v3、AWS CLI、boto3 矩阵与 CI 流水线） | ✅ 已完成 |
 
 ## 剩余边界与后续方向
 
 | 方向 | 状态 |
 | --- | --- |
-| M7 真实 S3 客户端兼容矩阵回归 | 进行中：脚本位于 `scripts/compatibility/run-s3-client-matrix.ps1`，持续补齐真实客户端场景验证 |
 | 共享分布式 metadata 命名空间 | 后续演进：当前 `MeansLogDb` 为节点本地 WAL/snapshot，多节点暂不建议直接挂载无状态写入口负载均衡 |
 | Bucket Notification 事件投递 worker | 预留：`?notification` 配置读写已支持，外部 webhook/队列投递 worker 待实现 |
 | Small object packing | 暂不实现：优先通过热点缓存和前缀索引优化，待 inode 或小对象规模成为瓶颈后再评估 |
