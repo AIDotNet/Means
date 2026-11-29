@@ -48,6 +48,9 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         authenticated.MapGet("/buckets/{bucketName}/lifecycle", GetBucketLifecycleAsync);
         authenticated.MapPut("/buckets/{bucketName}/lifecycle", PutBucketLifecycleAsync);
         authenticated.MapDelete("/buckets/{bucketName}/lifecycle", DeleteBucketLifecycleAsync);
+        authenticated.MapGet("/buckets/{bucketName}/encryption", GetBucketEncryptionAsync);
+        authenticated.MapPut("/buckets/{bucketName}/encryption", PutBucketEncryptionAsync);
+        authenticated.MapDelete("/buckets/{bucketName}/encryption", DeleteBucketEncryptionAsync);
         authenticated.MapGet("/buckets/{bucketName}/policy", GetPolicyAsync);
         authenticated.MapPut("/buckets/{bucketName}/policy", PutPolicyAsync);
         authenticated.MapDelete("/buckets/{bucketName}/policy", DeletePolicyAsync);
@@ -519,6 +522,68 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         S3NameValidator.ValidateBucketName(bucketName);
         await store.DeleteBucketLifecycleAsync(bucketName, cancellationToken);
         await AppendAuditAsync(consoleStore, Actor(context), "bucket.lifecycle.delete", bucketName, "success", null, cancellationToken);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> GetBucketEncryptionAsync(
+        string bucketName,
+        IBucketEncryptionStore encryptionStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        var configuration = await encryptionStore.GetBucketEncryptionAsync(bucketName, cancellationToken);
+        return Results.Ok(new BucketEncryptionConsoleResponse(
+            configuration is not null,
+            configuration?.SseAlgorithm,
+            configuration?.KmsMasterKeyId,
+            configuration?.BucketKeyEnabled ?? false));
+    }
+
+    private static async Task<IResult> PutBucketEncryptionAsync(
+        HttpContext context,
+        string bucketName,
+        BucketEncryptionConsoleRequest request,
+        IBucketEncryptionStore encryptionStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        if (string.IsNullOrWhiteSpace(request.SseAlgorithm))
+        {
+            throw new MeansException(MeansErrorCodes.InvalidArgument, "SseAlgorithm is required.", 400);
+        }
+
+        var normalizedAlgorithm = ServerSideEncryptionAlgorithms.Normalize(request.SseAlgorithm);
+        var kmsKeyId = string.IsNullOrWhiteSpace(request.KmsMasterKeyId) ? null : request.KmsMasterKeyId.Trim();
+        ServerSideEncryptionAlgorithms.Validate(normalizedAlgorithm, kmsKeyId);
+
+        var configuration = new BucketEncryptionConfiguration(normalizedAlgorithm, kmsKeyId, request.BucketKeyEnabled);
+        await encryptionStore.PutBucketEncryptionAsync(bucketName, configuration, cancellationToken);
+        await AppendAuditAsync(
+            consoleStore,
+            Actor(context),
+            "bucket.encryption.put",
+            bucketName,
+            "success",
+            kmsKeyId is null ? normalizedAlgorithm : $"{normalizedAlgorithm} ({kmsKeyId})",
+            cancellationToken);
+        return Results.Ok(new BucketEncryptionConsoleResponse(
+            true,
+            configuration.SseAlgorithm,
+            configuration.KmsMasterKeyId,
+            configuration.BucketKeyEnabled));
+    }
+
+    private static async Task<IResult> DeleteBucketEncryptionAsync(
+        HttpContext context,
+        string bucketName,
+        IBucketEncryptionStore encryptionStore,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        S3NameValidator.ValidateBucketName(bucketName);
+        await encryptionStore.DeleteBucketEncryptionAsync(bucketName, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "bucket.encryption.delete", bucketName, "success", null, cancellationToken);
         return Results.NoContent();
     }
 
@@ -1432,6 +1497,17 @@ public sealed record UpdateBucketSettingsRequest(
     IReadOnlyDictionary<string, string>? DefaultMetadata);
 
 public sealed record BucketVersioningConsoleRequest(string Status);
+
+public sealed record BucketEncryptionConsoleRequest(
+    string SseAlgorithm,
+    string? KmsMasterKeyId = null,
+    bool BucketKeyEnabled = false);
+
+public sealed record BucketEncryptionConsoleResponse(
+    bool Enabled,
+    string? SseAlgorithm,
+    string? KmsMasterKeyId,
+    bool BucketKeyEnabled);
 
 public sealed record BucketLifecycleConsoleRequest(IReadOnlyList<LifecycleRuleConsoleRequest> Rules);
 

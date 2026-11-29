@@ -57,6 +57,8 @@ public sealed partial class XlFsStore
 
         public static string Notification(string bucket) => "notif:" + Escape(bucket);
 
+        public static string BucketEncryption(string bucket) => $"buckets/{bucket}/encryption";
+
         public static string BucketSettings(string bucket) => "bs:" + Escape(bucket);
 
         public static string AccessKey(string accessKey) => "ak:" + Escape(accessKey);

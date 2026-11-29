@@ -12,4 +12,6 @@ public sealed record MultipartPartInfo(
     string PartId,
     string ETag,
     long Size,
-    DateTimeOffset LastModified);
+    DateTimeOffset LastModified,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);

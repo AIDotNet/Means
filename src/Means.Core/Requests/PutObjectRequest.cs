@@ -12,4 +12,6 @@ public sealed record PutObjectRequest(
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
     string? ContentDisposition,
-    string? IdempotencyKey = null);
+    string? IdempotencyKey = null,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);

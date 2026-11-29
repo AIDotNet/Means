@@ -17,6 +17,7 @@ public static class S3Endpoint
     [
         "acl",
         "cors",
+        "encryption",
         "lifecycle",
         "location",
         "notification",
@@ -27,6 +28,7 @@ public static class S3Endpoint
     public static async Task HandleAsync(
         HttpContext context,
         IObjectStore store,
+        IBucketEncryptionStore encryptionStore,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
         IConsoleStore consoleStore,
@@ -65,6 +67,7 @@ public static class S3Endpoint
                 address,
                 string.IsNullOrWhiteSpace(addressing.Region) ? "us-east-1" : addressing.Region.Trim(),
                 store,
+                encryptionStore,
                 consoleStore,
                 authorizer,
                 cancellationToken);

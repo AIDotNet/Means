@@ -31,6 +31,7 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.Configure<XlFsOptions>(configuration.GetSection("Means:Storage"));
         services.Configure<ClusterOptions>(configuration.GetSection("Means:Cluster"));
         services.Configure<ConsoleOptions>(configuration.GetSection("Means:Console"));
+        services.Configure<EncryptionOptions>(configuration.GetSection("Means:Encryption"));
         services.Configure<RequestLimitsOptions>(configuration.GetSection("Means:RequestLimits"));
         services.Configure<MeansRateLimitOptions>(configuration.GetSection("Means:RateLimits"));
         services.Configure<TelemetryOptions>(configuration.GetSection("Means:Telemetry"));
@@ -38,10 +39,34 @@ public static class MeansDataPlaneServiceCollectionExtensions
         AddMeansOpenTelemetry(services, configuration);
 #endif
 
+        services.AddSingleton<IKmsKeyProvider>(sp =>
+        {
+            var encryptionOptions = sp.GetRequiredService<IOptions<EncryptionOptions>>().Value;
+            var storageOptions = sp.GetRequiredService<IOptions<XlFsOptions>>().Value;
+            var firstRoot = storageOptions.Disks
+                .Where(path => !string.IsNullOrWhiteSpace(path))
+                .Select(ResolveStoragePath)
+                .FirstOrDefault() ?? ResolveStoragePath(storageOptions.ObjectsPath);
+            var fallbackKeyPath = Path.Combine(firstRoot, ".means.sys", "meta", "kms-master.key");
+            return new LocalKmsKeyProvider(
+                encryptionOptions.MasterKeyBase64,
+                encryptionOptions.KmsKeys,
+                encryptionOptions.DefaultKmsKeyId,
+                fallbackKeyPath);
+        });
+        services.AddSingleton<IServerSideEncryptionProvider>(sp =>
+        {
+            var encryptionOptions = sp.GetRequiredService<IOptions<EncryptionOptions>>().Value;
+            return new ChunkedAesGcmEncryptionProvider(
+                sp.GetRequiredService<IKmsKeyProvider>(),
+                encryptionOptions.ChunkSizeBytes);
+        });
+
         // XlFs is the storage backend; metadata is handled by the in-process MeansLogDb.
         services.AddSingleton<XlFsStore>();
         services.AddSingleton<IObjectStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IAccessKeyStore>(services => services.GetRequiredService<XlFsStore>());
+        services.AddSingleton<IBucketEncryptionStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IBucketPolicyRepository>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IConsoleStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IClusterStore>(services => services.GetRequiredService<XlFsStore>());
@@ -179,5 +204,12 @@ public static class MeansDataPlaneServiceCollectionExtensions
         {
             throw new InvalidOperationException("Means:Console admin password must not equal the admin user name.");
         }
+    }
+
+    private static string ResolveStoragePath(string path)
+    {
+        return Path.IsPathRooted(path)
+            ? path
+            : Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, path));
     }
 }

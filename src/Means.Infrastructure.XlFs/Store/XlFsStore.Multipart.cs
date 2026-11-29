@@ -10,6 +10,11 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(request.BucketName, cancellationToken);
+        var encryptionTarget = await ResolveEncryptionTargetAsync(
+            request.BucketName,
+            request.ServerSideEncryption,
+            request.KmsKeyId,
+            cancellationToken);
 
         var upload = new XlMultipartUploadRecord(
             request.BucketName,
@@ -19,7 +24,9 @@ public sealed partial class XlFsStore
             DateTimeOffset.UtcNow,
             NormalizeMetadata(request.Metadata),
             request.CacheControl,
-            request.ContentDisposition);
+            request.ContentDisposition,
+            encryptionTarget?.Algorithm,
+            encryptionTarget?.KmsKeyId);
 
         await Db.PutJsonAsync(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId), upload, cancellationToken);
         return ToMultipartUploadInfo(upload);
@@ -39,12 +46,40 @@ public sealed partial class XlFsStore
 
         try
         {
-            var hash = await WriteTempObjectAsync(request.Content, tempPath, cancellationToken);
+            string etag;
+            string checksum;
+            long plaintextLength;
+            long storedLength;
+            ObjectEncryptionMetadata? partEncryption = null;
+
+            if (!string.IsNullOrWhiteSpace(upload.ServerSideEncryption))
+            {
+                var encrypted = await WriteEncryptedTempObjectAsync(
+                    request.Content,
+                    tempPath,
+                    upload.ServerSideEncryption,
+                    upload.KmsKeyId,
+                    cancellationToken);
+                etag = encrypted.PlaintextETag;
+                checksum = encrypted.CiphertextSha256;
+                plaintextLength = encrypted.Metadata.PlaintextLength;
+                storedLength = encrypted.Metadata.CiphertextLength;
+                partEncryption = encrypted.Metadata;
+            }
+            else
+            {
+                var hash = await WriteTempObjectAsync(request.Content, tempPath, cancellationToken);
+                etag = hash.ETag;
+                checksum = hash.ChecksumSha256;
+                plaintextLength = hash.Length;
+                storedLength = hash.Length;
+            }
+
             var erasureWrite = await TryWriteErasureCodedShardsAsync(
                 upload.BucketName,
                 partId,
                 tempPath,
-                hash.Length,
+                storedLength,
                 cancellationToken);
             var erasure = erasureWrite?.Erasure ?? FullCopyErasureInfo();
             var shards = erasureWrite?.Shards
@@ -54,8 +89,8 @@ public sealed partial class XlFsStore
                     partId,
                     tempPath,
                     setIndex => MultipartPartRelativePath(upload.BucketName, upload.UploadId, partId, setIndex),
-                    hash.Length,
-                    hash.ChecksumSha256,
+                    storedLength,
+                    checksum,
                     "Insufficient online disks for multipart part write quorum.",
                     cancellationToken);
 
@@ -69,14 +104,15 @@ public sealed partial class XlFsStore
                 upload.UploadId,
                 request.PartNumber,
                 partId,
-                hash.ETag,
-                hash.Length,
+                etag,
+                plaintextLength,
                 DateTimeOffset.UtcNow,
                 shards[0].RelativePath,
-                hash.ChecksumSha256,
+                checksum,
                 shards,
                 erasure,
-                erasureWrite?.FailedShardCount ?? 0);
+                erasureWrite?.FailedShardCount ?? 0,
+                partEncryption);
 
             await Db.PutJsonAsync(
                 Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, request.PartNumber),
@@ -129,19 +165,35 @@ public sealed partial class XlFsStore
         var objectId = Guid.NewGuid().ToString("N");
         using var multipartMd5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         long totalLength = 0;
+        long totalStoredLength = 0;
         var manifestParts = new List<XlPartManifest>(ordered.Count);
+        ObjectEncryptionMetadata? firstPartEncryption = null;
         foreach (var part in ordered)
         {
             multipartMd5.AppendData(HexToBytes(part.ETag));
             totalLength += part.Size;
+            var storedPartSize = part.Encryption?.CiphertextLength ?? part.Size;
+            totalStoredLength += storedPartSize;
+            firstPartEncryption ??= part.Encryption;
             manifestParts.Add(new XlPartManifest(
                 part.PartNumber,
                 "part." + part.PartNumber.ToString("D5"),
-                part.Size,
+                storedPartSize,
                 part.ETag,
                 part.ChecksumSha256,
-                part.Shards));
+                part.Shards,
+                part.Encryption));
         }
+
+        ObjectEncryptionMetadata? objectEncryption = firstPartEncryption is null
+            ? null
+            : firstPartEncryption with
+            {
+                Algorithm = upload.ServerSideEncryption ?? firstPartEncryption.Algorithm,
+                KmsKeyId = firstPartEncryption.KmsKeyId ?? upload.KmsKeyId,
+                PlaintextLength = totalLength,
+                CiphertextLength = totalStoredLength
+            };
 
         var etag = Convert.ToHexString(multipartMd5.GetHashAndReset()).ToLowerInvariant() + "-" + ordered.Count;
         var now = DateTimeOffset.UtcNow;
@@ -162,7 +214,8 @@ public sealed partial class XlFsStore
             upload.Metadata,
             new Dictionary<string, string>(),
             upload.CacheControl,
-            upload.ContentDisposition);
+            upload.ContentDisposition,
+            objectEncryption);
         var manifest = new XlObjectManifest(
             FormatVersion,
             upload.BucketName,
@@ -179,7 +232,8 @@ public sealed partial class XlFsStore
             upload.Metadata,
             new Dictionary<string, string>(),
             upload.CacheControl,
-            upload.ContentDisposition);
+            upload.ContentDisposition,
+            objectEncryption);
 
         var manifestShards = manifestParts
             .SelectMany(part => part.Shards)
@@ -498,7 +552,9 @@ public sealed partial class XlFsStore
             record.InitiatedAt,
             record.Metadata,
             record.CacheControl,
-            record.ContentDisposition);
+            record.ContentDisposition,
+            record.ServerSideEncryption,
+            record.KmsKeyId);
     }
 
     private static MultipartPartInfo ToMultipartPartInfo(XlMultipartPartRecord record)
@@ -511,7 +567,9 @@ public sealed partial class XlFsStore
             record.PartId,
             record.ETag,
             record.Size,
-            record.LastModified);
+            record.LastModified,
+            record.Encryption?.Algorithm,
+            record.Encryption?.KmsKeyId);
     }
 
     private XlErasureInfo ResolveMultipartErasureInfo(IReadOnlyList<XlMultipartPartRecord> parts)

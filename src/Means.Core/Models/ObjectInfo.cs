@@ -15,4 +15,6 @@ public sealed record ObjectInfo(
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
     string? ContentDisposition,
-    string? VersionId = null);
+    string? VersionId = null,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);

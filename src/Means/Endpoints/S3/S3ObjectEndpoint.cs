@@ -154,6 +154,7 @@ internal static class S3ObjectEndpoint
     {
         await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var (sseAlgorithm, kmsKeyId) = S3RequestParser.ParseServerSideEncryption(context);
         var upload = await store.InitiateMultipartUploadAsync(
             new InitiateMultipartUploadRequest(
                 bucketName,
@@ -161,9 +162,12 @@ internal static class S3ObjectEndpoint
                 context.Request.ContentType ?? "application/octet-stream",
                 S3RequestParser.ExtractMetadata(context),
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
-                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition)),
+                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
+                sseAlgorithm,
+                kmsKeyId),
             cancellationToken);
 
+        S3ResponseWriter.WriteEncryptionHeaders(context, upload.ServerSideEncryption, upload.KmsKeyId);
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.InitiateMultipartUploadResult(upload), cancellationToken);
     }
 
@@ -184,6 +188,7 @@ internal static class S3ObjectEndpoint
         context.Items[S3MetricsItems.IngressBytes] = part.Size;
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.Headers.ETag = S3Xml.QuoteEtag(part.ETag);
+        S3ResponseWriter.WriteEncryptionHeaders(context, part.ServerSideEncryption, part.KmsKeyId);
         content.ApplyChecksumHeaders(context.Response);
     }
 
@@ -241,6 +246,7 @@ internal static class S3ObjectEndpoint
             context.Response.Headers["x-amz-version-id"] = completed.VersionId;
         }
 
+        S3ResponseWriter.WriteEncryptionHeaders(context, completed.ServerSideEncryption, completed.KmsKeyId);
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.CompleteMultipartUploadResult(completed), cancellationToken);
     }
 
@@ -284,6 +290,7 @@ internal static class S3ObjectEndpoint
     {
         await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var (sseAlgorithm, kmsKeyId) = S3RequestParser.ParseServerSideEncryption(context);
         await using var content = S3RequestParser.OpenUploadBody(context);
         var info = await store.PutObjectAsync(
             new PutObjectRequest(
@@ -294,7 +301,9 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.ExtractMetadata(context),
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
                 S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
-                S3RequestParser.GetHeader(context, "x-means-idempotency-key")),
+                S3RequestParser.GetHeader(context, "x-means-idempotency-key"),
+                sseAlgorithm,
+                kmsKeyId),
             cancellationToken);
 
         context.Items[S3MetricsItems.IngressBytes] = info.ContentLength;
@@ -304,6 +313,8 @@ internal static class S3ObjectEndpoint
         {
             context.Response.Headers["x-amz-version-id"] = info.VersionId;
         }
+
+        S3ResponseWriter.WriteEncryptionHeaders(context, info.ServerSideEncryption, info.KmsKeyId);
         content.ApplyChecksumHeaders(context.Response);
     }
 
@@ -317,6 +328,7 @@ internal static class S3ObjectEndpoint
     {
         await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
+        var (sseAlgorithm, kmsKeyId) = S3RequestParser.ParseServerSideEncryption(context);
         var (sourceBucket, sourceKey, sourceVersionId) = S3RequestParser.ParseCopySource(context.Request.Headers["x-amz-copy-source"].ToString());
         await authorizer.AuthorizeAsync(context, S3Actions.GetObject, sourceBucket, sourceKey, requireAuthenticated: false, cancellationToken);
 
@@ -331,7 +343,9 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.ParseMetadataDirective(context),
                 context.Request.ContentType,
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
-                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition)),
+                S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
+                sseAlgorithm,
+                kmsKeyId),
             cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(copied.VersionId))
@@ -339,6 +353,7 @@ internal static class S3ObjectEndpoint
             context.Response.Headers["x-amz-version-id"] = copied.VersionId;
         }
 
+        S3ResponseWriter.WriteEncryptionHeaders(context, copied.ServerSideEncryption, copied.KmsKeyId);
         await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.CopyObjectResult(copied), cancellationToken);
     }
 

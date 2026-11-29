@@ -11,4 +11,6 @@ public sealed record MultipartUploadInfo(
     DateTimeOffset InitiatedAt,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);

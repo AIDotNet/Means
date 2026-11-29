@@ -122,6 +122,37 @@ internal static class S3RequestParser
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
+    public static (string? Algorithm, string? KmsKeyId) ParseServerSideEncryption(HttpContext context)
+    {
+        var rawAlgorithm = GetHeader(context, "x-amz-server-side-encryption")?.Trim();
+        var rawKmsKeyId = GetHeader(context, "x-amz-server-side-encryption-aws-kms-key-id")?.Trim();
+
+        if (string.IsNullOrWhiteSpace(rawAlgorithm))
+        {
+            if (!string.IsNullOrWhiteSpace(rawKmsKeyId))
+            {
+                throw new MeansException(
+                    MeansErrorCodes.InvalidArgument,
+                    "x-amz-server-side-encryption-aws-kms-key-id requires x-amz-server-side-encryption to be aws:kms.",
+                    400);
+            }
+
+            return (null, null);
+        }
+
+        var normalizedAlgorithm = ServerSideEncryptionAlgorithms.Normalize(rawAlgorithm);
+        ServerSideEncryptionAlgorithms.Validate(normalizedAlgorithm, rawKmsKeyId);
+        return (normalizedAlgorithm, rawKmsKeyId);
+    }
+
+    public static async Task<BucketEncryptionConfiguration> ParseBucketEncryptionAsync(
+        Stream body,
+        CancellationToken cancellationToken)
+    {
+        var xml = await ReadXmlBodyAsync(body, cancellationToken);
+        return S3Xml.ParseBucketEncryption(xml);
+    }
+
     public static int ParseMaxKeys(string? value)
     {
         return int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
