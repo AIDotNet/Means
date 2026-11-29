@@ -683,7 +683,7 @@ public sealed partial class XlFsStore
                     var targetShard = new XlShardManifest(
                         target.DiskId,
                         shardIndex,
-                        ObjectShardRelativePath(record.BucketName, record.ObjectId, shardIndex),
+                        sourceShard.RelativePath,
                         sourceShard.Size,
                         sourceShard.ChecksumSha256);
                     var targetProbe = await ProbeShardAsync(targetShard, verifyChecksum: true, cancellationToken);
@@ -701,7 +701,11 @@ public sealed partial class XlFsStore
                     }
 
                     if (!copied
-                        && !await TryRepairReedSolomonShardAsync(manifest.Erasure, part, targetShard, cancellationToken))
+                        && !await TryRepairReedSolomonShardAsync(
+                            manifest.Erasure,
+                            part with { Shards = MergeShardsForRepair(part.Shards, updatedShards) },
+                            targetShard,
+                            cancellationToken))
                     {
                         await RollbackRebalanceAsync(stagedNewShards, manifest, CancellationToken.None);
                         return false;
@@ -1194,10 +1198,67 @@ public sealed partial class XlFsStore
         {
         }
 
+        var oldDiskIds = oldManifest.Parts
+            .SelectMany(part => part.Shards)
+            .Select(shard => shard.DiskId)
+            .ToHashSet(StringComparer.Ordinal);
+        var manifestRelativePath = ObjectManifestRelativePath(oldManifest.BucketName, oldManifest.ObjectId);
+        foreach (var diskId in stagedNewShards.Select(shard => shard.DiskId).Distinct(StringComparer.Ordinal))
+        {
+            if (oldDiskIds.Contains(diskId))
+            {
+                continue;
+            }
+
+            var disk = _disks.FirstOrDefault(item => string.Equals(item.DiskId, diskId, StringComparison.Ordinal));
+            if (disk is not null)
+            {
+                DeleteFileQuietly(Path.Combine(disk.RootPath, manifestRelativePath));
+                continue;
+            }
+
+            if (!_shardTransport.Enabled)
+            {
+                continue;
+            }
+
+            try
+            {
+                var node = await TryFindRemoteNodeForDiskAsync(diskId, cancellationToken);
+                if (node is not null)
+                {
+                    await _shardTransport.DeleteManifestAsync(node, diskId, manifestRelativePath, cancellationToken);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         foreach (var shard in stagedNewShards)
         {
             await DeleteShardLocationQuietlyAsync(shard, cancellationToken);
         }
+    }
+
+    private static IReadOnlyList<XlShardManifest> MergeShardsForRepair(
+        IReadOnlyList<XlShardManifest> originalShards,
+        IReadOnlyList<XlShardManifest> updatedShards)
+    {
+        if (updatedShards.Count == 0)
+        {
+            return originalShards;
+        }
+
+        var merged = originalShards
+            .GroupBy(shard => shard.SetIndex)
+            .ToDictionary(group => group.Key, group => group.First());
+        foreach (var shard in updatedShards)
+        {
+            merged[shard.SetIndex] = shard;
+        }
+
+        return merged.Values.OrderBy(shard => shard.SetIndex).ToArray();
     }
 
     private async Task DeleteShardLocationQuietlyAsync(
@@ -1439,13 +1500,20 @@ public sealed partial class XlFsStore
 
             try
             {
-                return System.Text.Json.JsonSerializer.Deserialize(
+                var manifest = System.Text.Json.JsonSerializer.Deserialize(
                     await File.ReadAllTextAsync(path, cancellationToken),
                     XlJsonContext.Default.XlObjectManifest);
+                if (manifest is not null)
+                {
+                    return manifest;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch
             {
-                return null;
             }
         }
 

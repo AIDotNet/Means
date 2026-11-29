@@ -10,6 +10,7 @@ using Means.Serialization;
 using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateSlimBuilder(args);
+builder.ConfigureMeansStructuredLogging();
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -63,6 +64,7 @@ builder.Services.AddMeansDataPlane(builder.Configuration, builder.Environment);
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+app.UseMeansStructuredRequestLogging();
 app.UseConsoleSecurityHeaders();
 app.UseDefaultFiles();
 app.UseStaticFiles();
