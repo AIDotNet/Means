@@ -2,9 +2,9 @@
 
 > **S3-Compatible Object Storage — Enterprise-Grade, Self-Deployable, .NET-Powered.**
 
-Means is a self-deployable S3-compatible object storage service built on ASP.NET Core. It uses the custom `XlFs` storage backend (inspired by MinIO's architecture — single-node multi-disk, object manifest, quorum-based writes, LogDb metadata indexing), powered entirely by the self-developed **MeansLogDb** metadata engine.
+Means is a self-deployable S3-compatible object storage service built on ASP.NET Core. It uses the custom `XlFs` storage backend (inspired by MinIO's architecture — multi-disk layout, Cauchy MDS Reed-Solomon erasure coding, object manifest, quorum-based writes, automated repair/rebalance) powered by the self-developed **MeansLogDb** metadata engine, with built-in IAM/STS, SSE-S3/KMS, Object Lock, quotas, replication, Console RBAC, and structured observability.
 
-> **As of 2026-05-09:** This document reflects the **current code state** of the repository, not aspirational design goals.
+> This document reflects the **current code state** of the repository. See [docs/README.md](docs/README.md) for the full documentation index.
 
 ---
 
@@ -12,9 +12,10 @@ Means is a self-deployable S3-compatible object storage service built on ASP.NET
 
 - [Architecture Overview](#architecture-overview)
 - [Implemented Capabilities](#implemented-capabilities)
-  - [S3 Data Plane](#s3-data-plane-v1-baseline)
+  - [S3 Data Plane](#s3-data-plane)
+  - [Security, Governance & Storage Engine](#security-governance--storage-engine)
   - [Console Management Plane](#console-management-plane)
-- [Not Yet Implemented](#not-yet-implemented)
+- [Current Boundaries](#current-boundaries)
 - [Quick Start](#quick-start)
   - [Prerequisites](#1-prerequisites)
   - [Run with .NET CLI](#2-start-the-service)
@@ -73,12 +74,12 @@ Means.slnx
 
 ## Implemented Capabilities
 
-### S3 Data Plane (v1 Baseline)
+### S3 Data Plane
 
 | Category | Operations | Status |
 |---|---|---|
-| **Service** | `ListBuckets` | ✅ |
-| **Bucket** | `CreateBucket`, `HeadBucket`, `DeleteBucket`, `GetBucketLocation` | ✅ |
+| **Service** | `ListBuckets` (tenant-scoped when using tenant credentials) | ✅ |
+| **Bucket** | `CreateBucket` (with `x-amz-bucket-object-lock-enabled`), `HeadBucket`, `DeleteBucket`, `GetBucketLocation` | ✅ |
 | **Object** | `PutObject`, `GetObject`, `HeadObject`, `DeleteObject`, `DeleteObjects` | ✅ |
 | **Listing** | `ListObjects` (`marker`) and `ListObjectsV2` (`continuation-token`, `start-after`), plus `prefix`, `delimiter`, `max-keys`, `encoding-type` | ✅ |
 | **ACL** | `?acl` on buckets and objects, owner-only canned ACLs | ⚠️ Limited |
@@ -88,17 +89,33 @@ Means.slnx
 | **Tagging** | `?tagging` (current & specific version) | ✅ |
 | **Lifecycle** | `?lifecycle` (expiration, noncurrent cleanup, AbortIncompleteMultipartUpload) | ✅ |
 | **CORS** | `?cors` config CRUD, OPTIONS preflight | ✅ |
-| **Notification** | `?notification` config persistence (reserved interface) | ✅ |
-| **Policy** | `?policy` sub-resource (`GET`/`PUT`/`DELETE`) | ✅ |
-| **Pre-signed URL** | SigV4 pre-signed `GET`, `PUT`, multipart `UploadPart` | ✅ |
-| **Upload integrity** | `aws-chunked` decoding, `x-amz-decoded-content-length` enforcement, `Content-MD5` and `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA1, SHA256) verification | ✅ |
+| **Notification** | `?notification` config persistence (event delivery worker reserved) | ⚠️ Config only |
+| **Policy & Conditions** | `?policy` CRUD, IAM/STS/Bucket policies with `Condition` operators (`String*`, `IpAddress`, `Bool`, `Numeric*`, `Date*`, `Arn*`, `IfExists`) | ✅ |
+| **Encryption (SSE)** | `?encryption`, SSE-S3 (`AES256`) & SSE-KMS (`aws:kms`), chunked AES-256-GCM with `O(1)` Range GET | ✅ |
+| **Object Lock** | `?object-lock`, `?retention`, `?legal-hold`, `GOVERNANCE` / `COMPLIANCE`, Legal Hold `ON`/`OFF`, bypass governance header | ✅ |
+| **Storage Class** | `x-amz-storage-class` (`STANDARD`, `STANDARD_IA`, `ONEZONE_IA`, `GLACIER`, `DEEP_ARCHIVE`, `REDUCED_REDUNDANCY`, `INTELLIGENT_TIERING`) | ✅ |
+| **Replication** | `?replication`, cross-bucket & cross-cluster async replication, `x-amz-replication-status` (`PENDING`, `COMPLETED`, `FAILED`, `REPLICA`), backoff retry | ✅ |
+| **Pre-signed URL** | SigV4 pre-signed `GET`, `PUT`, multipart `UploadPart` (including `X-Amz-Security-Token` for STS credentials) | ✅ |
+| **Upload Integrity** | `aws-chunked` decoding, `x-amz-decoded-content-length` enforcement, `Content-MD5` and `x-amz-checksum-*` (CRC32, CRC32C, CRC64NVME, SHA1, SHA256) verification | ✅ |
+
+### Security, Governance & Storage Engine
+
+| Capability | Highlights |
+|---|---|
+| **IAM & STS** | `POST /sts` (`AssumeRole`, `GetSessionToken`, `x-amz-security-token`) and SigV4-authenticated `/api/iam/...` REST API for users, roles, managed policies, tenants, and `RotateAccessKey` |
+| **Multi-Tenancy** | Per-tenant isolation across IAM identities, access keys, STS sessions, and buckets (`means:tenant` condition key) |
+| **Server-Side Encryption** | Streaming chunked AES-256-GCM envelope encryption (SSE-S3 / SSE-KMS) with configurable `MasterKeyBase64`, named `KmsKeys`, and HKDF-SHA256 key derivation |
+| **WORM & Quotas** | Object Lock (`GOVERNANCE`/`COMPLIANCE` retention + Legal Hold) and hard/soft bucket & tenant byte/object quotas (`QuotaExceeded`) |
+| **Immutable Audit Log** | SHA-256 hash-chained audit trail with online verification (`GET /api/console/audit/verify`) and optional append-only NDJSON sink (`AuditLogFilePath`) |
+| **Erasure Coding & Rebalance** | Cauchy MDS Reed-Solomon erasure coding for `PutObject` and `UploadPart`, degraded read reconstruction, automated shard repair, and placement-driven rebalance |
+| **Structured Logging** | `Means:Logging:Format=Json` with request scopes (`RequestId`, `TraceId`, `ClientIp`, `S3Operation`, `S3Bucket`, `S3Key`) |
 
 #### Key Implementation Details
 
-- **Address Resolution:** Supports both `path-style` and `virtual-hosted-style` S3 addressing.
+- **Address Resolution:** Supports both `path-style` and `virtual-hosted-style` S3 addressing, plus same-origin `/s3` alias.
 - **Response Format:** Unified S3-compatible XML (listings, errors, copy results).
-- **Range Reads:** `Range` header → `206 Partial Content`; invalid ranges → `416 InvalidRange` with `Content-Range` header.
-- **Compression:** Content-negotiated (`br` / `gzip`) on responses; disabled for Range requests.
+- **Range Reads:** `Range` header → `206 Partial Content`; invalid ranges → `416 InvalidRange` with `Content-Range` header (works transparently on SSE-encrypted objects).
+- **Compression:** Content-negotiated (`br` / `gzip`) streaming compression on responses; disabled for Range requests.
 - **Atomic Writes:** `PutObject` is atomic — objects become visible only after the metadata transaction commits.
 - **Multipart Rules:**
   - `partNumber`: `1`–`10000`
@@ -114,29 +131,27 @@ Built-in management API (`/api/console`, JSON) and web dashboard (React):
 
 | Feature | Endpoint / Details |
 |---|---|
-| **Authentication** | Cookie-based login/logout/session check |
-| **Bucket Management** | Create, delete, browse objects |
-| **Bucket Policy** | View and edit bucket policies |
-| **Pre-signed URLs** | Generate upload/download links |
+| **Authentication & RBAC** | Cookie-based login/logout/session check with 4 built-in roles (`Admin`, `Operator`, `Auditor`, `ReadOnly`), supporting `Means:Console:Users` and IAM console accounts |
+| **Bucket & Object Management** | Create, delete, browse objects/versions, copy, batch delete, presigned upload/download links |
+| **Governance & Security UI/API** | Bucket policy, versioning, lifecycle, default SSE encryption, bucket/tenant quotas, replication rules & manual task retry |
 | **Large File Upload** | Multipart from 5 MiB, 16 MiB parts, 3 concurrent |
-| **AccessKey Management** | Create, delete, list access keys |
+| **AccessKey & IAM Management** | Create, disable, delete, attach policies, rotate access keys, and manage IAM users/roles/policies/tenants |
 | **System Settings** | Configure max upload size |
-| **Audit & Metrics** | Audit log, hourly request statistics dashboard |
-| **Cluster Status** | Node/disk health, diagnostics export (`/api/console/cluster`, `/api/console/diagnostics`) |
-| **Monitoring Export** | Prometheus `/metrics`, optional OpenTelemetry (OTLP) |
-| **Background Tasks** | Unified management with manual triggers — heartbeat, disk health, metadata consistency, storage GC, repair, rebalance, lifecycle, replication worker |
+| **Immutable Audit & Metrics** | SHA-256 hash-chained audit log, chain verification (`/api/console/audit/verify`), hourly request statistics dashboard |
+| **Cluster Status** | Node/disk health, EC profiles, storage classes, diagnostics export (`/api/console/cluster`, `/api/console/diagnostics`) |
+| **Monitoring & Logging** | Prometheus `/metrics`, optional OpenTelemetry (OTLP), structured JSON request logging |
+| **Background Tasks** | Unified management with manual triggers — heartbeat, disk health, replica repair, EC repair, rebalance, lifecycle, scrub, metadata consistency, storage GC, replication worker |
 | **Rate Limiting** | Fixed-window limits for Console login, Console API, and S3 data plane |
 
 ---
 
-## Not Yet Implemented
+## Current Boundaries
 
-The following features are **not present** in the current codebase:
+Milestones M1–M6 are implemented; the remaining boundaries are:
 
-- 🔲 **Replication** — Cross-bucket/bucket replication rules
-- 🔲 **Object Lock / Retention** — WORM compliance
-- 🔲 **IAM / STS** — Full identity and access management model
-- 🔲 **Distributed Sharding / EC** — Multi-node data sharding and erasure coding across nodes
+- 🚧 **M7 S3 Compatibility Matrix** — Continuous client verification across AWS CLI, boto3, aws-sdk-js v3, rclone, `mc`, and `s3fs-fuse` (`scripts/compatibility/run-s3-client-matrix.ps1`)
+- 🔲 **Shared Distributed Metadata Namespace** — `MeansLogDb` is currently a node-local WAL/snapshot store (`metadata.sharedNamespace=false`); do not load-balance active-active S3 writes across independent nodes
+- 🔲 **Bucket Notification Delivery Worker** — `?notification` configuration CRUD is implemented; outbound webhook/queue event delivery is reserved
 
 ---
 
@@ -220,7 +235,7 @@ http://localhost:5178/s3/{bucket}/{key}
 
 ## Configuration Reference
 
-All configuration is in `src/Means/appsettings.json` under the `Means` section.
+All configuration is in `src/Means/appsettings.json` under the `Means` section. See [docs/reference/configuration.md](docs/reference/configuration.md) for the complete reference.
 
 ### S3 Settings
 
@@ -229,27 +244,50 @@ All configuration is in `src/Means/appsettings.json` under the `Means` section.
 | `Means:S3:ServiceHost` | `api.means.local` | Path-style hostname |
 | `Means:S3:DomainSuffix` | `means.local` | Virtual-hosted-style domain suffix |
 | `Means:S3:AliasPrefix` | `/s3` | Same-origin S3 alias prefix |
+| `Means:S3:Region` | `us-east-1` | Region reported by `GetBucketLocation` and `x-amz-bucket-region` |
 
-### Storage Settings
+### Storage & Replication Settings
 
 | Key | Default | Description |
 |---|---|---|
 | `Means:Storage:ObjectsPath` | `data/objects` | Single-disk directory (when `Disks` not configured) |
 | `Means:Storage:Disks` | `/data/xlfs/disk1...` | XlFs multi-disk root directories; each gets `.means.sys/format.json` |
-| `Means:Storage:ErasureDataShards` | `2` | Reed-Solomon data shards; used when online disks satisfy data+parity |
-| `Means:Storage:ErasureParityShards` | `2` | Reed-Solomon parity shards; falls back to full-copy quorum when insufficient disks |
+| `Means:Storage:ErasureDataShards` | `2` | Cauchy MDS Reed-Solomon data shards; used when online disks satisfy data+parity |
+| `Means:Storage:ErasureParityShards` | `2` | Cauchy MDS Reed-Solomon parity shards; falls back to full-copy quorum when insufficient disks |
 | `Means:Storage:WriteQuorum` | `3` | Minimum disks required for write success |
 | `Means:Storage:ReadQuorum` | `1` | Minimum disks required for read success |
 | `Means:Storage:MetaSyncMode` | `Always` | Metadata WAL flush strategy |
 | `Means:Storage:VerifyChecksumOnRead` | `false` | Synchronous SHA256 verification on read (adds full I/O) |
 | `Means:Storage:DefaultAccessKey` | `meansadmin` | Default S3 access key |
 | `Means:Storage:DefaultSecretKey` | `meansadminsecret` | Default S3 secret key |
+| `Means:Storage:AuditLogFilePath` | *(empty)* | Optional append-only NDJSON file sink for SHA-256 hash-chained audit entries |
 | `Means:Storage:MultipartUploadCleanupAgeHours` | `24` | Age threshold for incomplete multipart upload cleanup |
 | `Means:Storage:MultipartUploadCleanupIntervalMinutes` | `60` | Cleanup background task interval |
 | `Means:Storage:GarbageCollectionIntervalSeconds` | `3600` | Orphan file GC scan interval |
 | `Means:Storage:GarbageCollectionBatchSize` | `1000` | Max candidates per GC run |
 | `Means:Storage:GarbageCollectionTempFileAgeMinutes` | `60` | Min age for temp/unreferenced file GC eligibility |
-| `Means:Storage:ReplicationIntervalSeconds` | `3600` | Replication worker interval (reports status only when no rules configured) |
+| `Means:Storage:ReplicationIntervalSeconds` | `3600` | Async replication worker polling interval (seconds) |
+| `Means:Storage:ReplicationBatchSize` | `100` | Max pending replication tasks processed per run |
+| `Means:Storage:ReplicationMaxAttempts` | `5` | Max attempts before marking a replication task `FAILED` |
+| `Means:Storage:ReplicationBaseRetryDelaySeconds` | `5` | Base delay (seconds) for exponential backoff retries |
+
+### Encryption (SSE-S3 / SSE-KMS)
+
+| Key | Default | Description |
+|---|---|---|
+| `Means:Encryption:MasterKeyBase64` | *(empty)* | Optional 32-byte (256-bit) Base64 master KEK; auto-generates and persists a fallback key when omitted |
+| `Means:Encryption:DefaultKmsKeyId` | `alias/means/s3` | Default KMS key ID for `aws:kms` requests omitting a key ID |
+| `Means:Encryption:KmsKeys` | `{}` | Named KMS key map (`keyId -> Base64 32-byte key`) |
+| `Means:Encryption:ChunkSizeBytes` | `65536` (64 KiB) | Plaintext chunk size for streaming AES-256-GCM encryption (`4096..4194304`) |
+
+### Structured Logging
+
+| Key | Default | Description |
+|---|---|---|
+| `Means:Logging:Format` | `Text` | Console log format: `Text` or `Json` |
+| `Means:Logging:IncludeScopes` | `true` | Attach request scopes (`RequestId`, `TraceId`, `Method`, `Path`, `ClientIp`, `S3Operation`, `S3Bucket`, `S3Key`) |
+| `Means:Logging:LogRequests` | `true` | Emit structured HTTP request completion/failure logs (`Means.Http.Requests`) |
+| `Means:Logging:UseUtcTimestamp` | `true` | Format log timestamps in UTC (ISO-8601) |
 
 ### Request Limits
 
@@ -290,8 +328,9 @@ All configuration is in `src/Means/appsettings.json` under the `Means` section.
 
 | Key | Default | Description |
 |---|---|---|
-| `Means:Console:AdminUser` | `admin` | Admin username |
+| `Means:Console:AdminUser` | `admin` | Admin username (`Admin` role) |
 | `Means:Console:AdminPassword` | `meansadmin` | Admin password; minimum 12 characters outside Development |
+| `Means:Console:Users` | `[]` | Additional Console RBAC accounts (`UserName`, `Password`, `Role`: `Admin`/`Operator`/`Auditor`/`ReadOnly`, `Enabled`, `TenantId`) |
 | `Means:Console:SessionHours` | `8` | Session duration (hours) |
 | `Means:Console:MaxFailedAttemptsPerIp` | `10` | Failed logins per source IP inside the window before lockout |
 | `Means:Console:MaxFailedAttemptsPerUser` | `20` | Failed logins per user name before lockout; stops distributed attempts that rotate IPs |
@@ -426,10 +465,13 @@ Means/
 │   ├── vite.config.ts              # Vite configuration
 │   └── package.json
 │
-├── docs/                           # Documentation site (Next.js)
-│   ├── content/docs/               # Documentation content
-│   ├── app/                        # Next.js app router pages
-│   └── source.config.ts
+├── docs/                           # Documentation (Markdown)
+│   ├── README.md                   # Documentation index
+│   ├── architecture/               # System architecture & storage consistency
+│   ├── reference/                  # Configuration & S3 API compatibility
+│   ├── operations/                 # Deployment, observability, RBAC & alerts
+│   ├── sdk/                        # C#, TypeScript & Node SDK examples
+│   └── development/                # Testing & milestone roadmap
 │
 └── scripts/                        # Utility scripts
     ├── benchmarks/                 # S3 benchmark scripts

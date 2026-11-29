@@ -2,9 +2,9 @@
 
 > **S3 兼容对象存储 — 企业级、可自部署、基于 .NET 构建。**
 
-Means 是一个可自部署的 S3 兼容对象存储服务，基于 ASP.NET Core 构建。默认运行时使用 MinIO 架构启发的 `XlFs` 自研存储后端（单节点多盘、对象 manifest、quorum 写入、LogDb 元数据索引），完全采用自研 **MeansLogDb** 元数据引擎。
+Means 是一个可自部署的 S3 兼容对象存储服务，基于 ASP.NET Core 构建。默认运行时使用 MinIO 架构启发的 `XlFs` 自研存储后端（多盘布局、Cauchy MDS Reed-Solomon 纠删码、对象 manifest、quorum 写入、自动修复与均衡），完全采用自研 **MeansLogDb** 元数据引擎，并内置 IAM/STS、SSE-S3/KMS、Object Lock、配额、跨桶/跨集群复制、Console RBAC 与结构化可观测性。
 
-> **截至 2026-05-09：** 本文档反映的是仓库**当前代码状态**，而非仅设计目标。
+> 本文档反映的是仓库**当前代码状态**。完整中文文档见 [docs/README.md](docs/README.md)。
 
 ---
 
@@ -12,9 +12,10 @@ Means 是一个可自部署的 S3 兼容对象存储服务，基于 ASP.NET Core
 
 - [架构概览](#架构概览)
 - [已实现能力](#已实现能力)
-  - [S3 数据面](#s3-数据面v1-基线)
+  - [S3 数据面](#s3-数据面)
+  - [安全、治理与存储引擎](#安全治理与存储引擎)
   - [Console 管理面](#console-管理面)
-- [尚未实现](#尚未实现)
+- [当前边界](#当前边界)
 - [快速开始](#快速开始)
   - [环境要求](#1-环境要求)
   - [启动服务](#2-启动服务)
@@ -27,7 +28,7 @@ Means 是一个可自部署的 S3 兼容对象存储服务，基于 ASP.NET Core
   - [前端开发](#前端开发)
 - [SDK 与规范](#sdk-与规范)
 - [项目地图](#项目地图)
-- [许可证](#license)
+- [许可证](#许可证)
 
 ---
 
@@ -73,12 +74,12 @@ Means.slnx
 
 ## 已实现能力
 
-### S3 数据面（v1 基线）
+### S3 数据面
 
 | 分类 | 操作 | 状态 |
 |---|---|---|
-| **服务** | `ListBuckets` | ✅ |
-| **存储桶** | `CreateBucket`, `HeadBucket`, `DeleteBucket`, `GetBucketLocation` | ✅ |
+| **服务** | `ListBuckets`（租户凭证自动按租户隔离过滤） | ✅ |
+| **存储桶** | `CreateBucket`（支持 `x-amz-bucket-object-lock-enabled`）, `HeadBucket`, `DeleteBucket`, `GetBucketLocation` | ✅ |
 | **对象** | `PutObject`, `GetObject`, `HeadObject`, `DeleteObject`, `DeleteObjects` | ✅ |
 | **列表** | `ListObjects`（`marker`）与 `ListObjectsV2`（`continuation-token`, `start-after`），均支持 `prefix`, `delimiter`, `max-keys`, `encoding-type` | ✅ |
 | **ACL** | bucket 与 object 的 `?acl`，仅接受 owner-only canned ACL | ⚠️ 有限 |
@@ -88,16 +89,33 @@ Means.slnx
 | **对象标签** | `?tagging`（当前版本及指定 `versionId`） | ✅ |
 | **生命周期** | `?lifecycle`（过期、noncurrent 清理、AbortIncompleteMultipartUpload） | ✅ |
 | **CORS** | `?cors` 配置 CRUD、OPTIONS preflight | ✅ |
-| **通知** | `?notification` 配置持久化（预留接口） | ✅ |
-| **策略** | `?policy` 子资源（`GET`/`PUT`/`DELETE`） | ✅ |
-| **预签名 URL** | SigV4 预签名 `GET`、`PUT`、multipart `UploadPart` | ✅ |
+| **通知** | `?notification` 配置持久化（事件投递 worker 预留） | ⚠️ 仅配置 |
+| **策略与条件** | `?policy` CRUD，IAM/STS/Bucket Policy 及完整 `Condition` 操作符（`String*`、`IpAddress`、`Bool`、`Numeric*`、`Date*`、`Arn*`、`IfExists`） | ✅ |
+| **服务端加密（SSE）** | `?encryption`，SSE-S3（`AES256`）与 SSE-KMS（`aws:kms`），分块 AES-256-GCM 支持 `O(1)` Range GET 解密 | ✅ |
+| **Object Lock** | `?object-lock`、`?retention`、`?legal-hold`，支持 `GOVERNANCE` / `COMPLIANCE`、Legal Hold `ON`/`OFF` 及治理绕过头 | ✅ |
+| **存储类别** | `x-amz-storage-class`（`STANDARD`、`STANDARD_IA`、`ONEZONE_IA`、`GLACIER`、`DEEP_ARCHIVE`、`REDUCED_REDUNDANCY`、`INTELLIGENT_TIERING`） | ✅ |
+| **对象复制（Replication）** | `?replication`，跨 bucket / 跨 cluster 异步复制，`x-amz-replication-status`（`PENDING`、`COMPLETED`、`FAILED`、`REPLICA`）与指数退避重试 | ✅ |
+| **预签名 URL** | SigV4 预签名 `GET`、`PUT`、multipart `UploadPart`（支持 STS `X-Amz-Security-Token`） | ✅ |
+| **上传完整性** | `aws-chunked` 解码、`x-amz-decoded-content-length` 校验、`Content-MD5` 与 `x-amz-checksum-*`（CRC32/CRC32C/CRC64NVME/SHA1/SHA256）校验 | ✅ |
+
+### 安全、治理与存储引擎
+
+| 能力 | 要点 |
+|---|---|
+| **IAM 与 STS** | `POST /sts`（`AssumeRole`、`GetSessionToken`、`x-amz-security-token`）与 SigV4 鉴权的 `/api/iam/...` REST API（用户、角色、托管策略、租户与 `RotateAccessKey` 密钥轮换） |
+| **多租户隔离** | 覆盖 IAM 身份、AccessKey、STS 会话与存储桶的租户边界隔离（内置 `means:tenant` 条件键） |
+| **服务端加密** | 流式分块 AES-256-GCM 信封加密（SSE-S3 / SSE-KMS），支持配置 `MasterKeyBase64`、命名 `KmsKeys` 与 HKDF-SHA256 派生 |
+| **WORM 与配额** | Object Lock（`GOVERNANCE`/`COMPLIANCE` 保留期 + Legal Hold）及存储桶/租户级硬软配额（字节数与对象数，超限返回 `QuotaExceeded`） |
+| **不可篡改审计日志** | SHA-256 哈希链审计日志，支持在线完整性校验（`GET /api/console/audit/verify`）与可选只追加 NDJSON 落盘（`AuditLogFilePath`） |
+| **纠删码与均衡** | 基于 Cauchy MDS 矩阵的 Reed-Solomon EC（支持 `PutObject` 与 `UploadPart`）、降级读重建、后台自动修复与按 placement 自动均衡 |
+| **结构化日志** | 支持 `Means:Logging:Format=Json`，自动注入请求上下文（`RequestId`、`TraceId`、`ClientIp`、`S3Operation`、`S3Bucket`、`S3Key`） |
 
 #### 关键实现细节
 
-- **地址解析：** 同时支持 `path-style` 和 `virtual-hosted-style` 两种 S3 寻址方式。
+- **地址解析：** 同时支持 `path-style`、`virtual-hosted-style` 以及同源 `/s3` 别名寻址方式。
 - **响应格式：** 统一返回 S3 兼容 XML（列表、错误、复制结果）。
-- **Range 读取：** `Range` 头 → `206 Partial Content`；非法范围 → `416 InvalidRange` 并带 `Content-Range` 头。
-- **压缩：** 响应支持内容协商压缩（`br` / `gzip`），Range 请求下禁用。
+- **Range 读取：** `Range` 头 → `206 Partial Content`；非法范围 → `416 InvalidRange` 并带 `Content-Range` 头（SSE 加密对象透明支持）。
+- **压缩：** 响应支持内容协商流式压缩（`br` / `gzip`），Range 请求下禁用。
 - **原子写入：** `PutObject` 为原子语义——对象仅在元数据事务提交后才对外可见。
 - **Multipart 规则：**
   - `partNumber`：`1`–`10000`
@@ -113,29 +131,27 @@ Means.slnx
 
 | 功能 | 端点 / 说明 |
 |---|---|
-| **身份认证** | 基于 Cookie 的登录/登出/会话检查 |
-| **存储桶管理** | 创建、删除、对象浏览 |
-| **存储桶策略** | 查看和编辑 Bucket Policy |
-| **预签名 URL** | 生成上传/下载链接 |
+| **身份认证与 RBAC** | 基于 Cookie 的登录/登出/会话检查，内置 4 级 RBAC 角色（`Admin`、`Operator`、`Auditor`、`ReadOnly`），支持 `Means:Console:Users` 与 IAM 控制台用户 |
+| **存储桶与对象管理** | 创建、删除、对象/版本浏览、复制、批量删除、生成预签名上传/下载链接 |
+| **治理与安全配置** | Bucket Policy、Versioning、Lifecycle、默认 SSE 加密、Bucket/Tenant 配额、Replication 规则与失败任务手动重试 |
 | **大文件上传** | 5 MiB 起启用 multipart，16 MiB 分片，3 并发 |
-| **AccessKey 管理** | 创建、删除、列出访问密钥 |
+| **AccessKey 与 IAM 管理** | 创建、禁用、删除、绑定策略、密钥轮换，以及 IAM 用户/角色/策略/租户管理 |
 | **系统设置** | 配置最大上传大小 |
-| **审计与指标** | 审计日志、小时级请求统计看板 |
-| **集群状态** | 节点/磁盘健康页、诊断导出（`/api/console/cluster`, `/api/console/diagnostics`） |
-| **监控导出** | Prometheus `/metrics`、可选 OpenTelemetry（OTLP） |
-| **后台任务** | 统一管理及手动触发——heartbeat、disk health、metadata consistency、storage GC、repair、rebalance、lifecycle、replication worker |
+| **不可篡改审计与指标** | SHA-256 哈希链审计日志、链校验（`/api/console/audit/verify`）、小时级请求统计看板 |
+| **集群状态** | 节点/磁盘健康页、EC profile、存储类别、诊断导出（`/api/console/cluster`, `/api/console/diagnostics`） |
+| **监控与日志** | Prometheus `/metrics`、可选 OpenTelemetry（OTLP）、结构化 JSON 请求日志 |
+| **后台任务** | 统一管理及手动触发——heartbeat、disk health、replica repair、EC repair、rebalance、lifecycle、scrub、metadata consistency、storage GC、replication worker |
 | **速率限制** | Console 登录、Console API、S3 数据面均支持固定窗口限流 |
 
 ---
 
-## 尚未实现
+## 当前边界
 
-以下功能**当前代码中未实现**：
+里程碑 M1–M6 已实现，当前剩余边界如下：
 
-- 🔲 **Replication** — 跨存储桶/存储桶复制规则
-- 🔲 **Object Lock / Retention** — WORM 合规
-- 🔲 **IAM / STS** — 完整的身份与访问管理模型
-- 🔲 **分布式分片 / 纠删码** — 多节点数据分片和跨节点纠删码
+- 🚧 **M7 S3 兼容矩阵回归** — AWS CLI、boto3、aws-sdk-js v3、rclone、`mc`、`s3fs-fuse` 真实客户端兼容矩阵持续验证（`scripts/compatibility/run-s3-client-matrix.ps1`）
+- 🔲 **共享分布式元数据命名空间** — 当前 `MeansLogDb` 为节点本地 WAL/snapshot（`metadata.sharedNamespace=false`），暂不建议在多独立节点前直接放置无状态数据面写负载均衡
+- 🔲 **Bucket Notification 事件投递 Worker** — 已实现 `?notification` 配置读写持久化，外部事件投递 worker 为预留能力
 
 ---
 
@@ -219,7 +235,7 @@ http://localhost:5178/s3/{bucket}/{key}
 
 ## 配置参考
 
-所有配置项位于 `src/Means/appsettings.json` 的 `Means` 节下。
+所有配置项位于 `src/Means/appsettings.json` 的 `Means` 节下。完整配置说明见 [docs/reference/configuration.md](docs/reference/configuration.md)。
 
 ### S3 设置
 
@@ -228,27 +244,50 @@ http://localhost:5178/s3/{bucket}/{key}
 | `Means:S3:ServiceHost` | `api.means.local` | Path-style 主机名 |
 | `Means:S3:DomainSuffix` | `means.local` | Virtual-hosted-style 域后缀 |
 | `Means:S3:AliasPrefix` | `/s3` | 同源 S3 别名前缀 |
+| `Means:S3:Region` | `us-east-1` | `GetBucketLocation` 与 `x-amz-bucket-region` 返回的 region |
 
-### 存储设置
+### 存储与复制设置
 
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
 | `Means:Storage:ObjectsPath` | `data/objects` | 未配置 `Disks` 时的单盘目录 |
 | `Means:Storage:Disks` | `/data/xlfs/disk1...` | XlFs 多盘根目录，每盘写入 `.means.sys/format.json` |
-| `Means:Storage:ErasureDataShards` | `2` | Reed-Solomon 数据分片数；在线磁盘满足 data+parity 时启用 |
-| `Means:Storage:ErasureParityShards` | `2` | Reed-Solomon 校验分片数；磁盘不足时回退至 full-copy quorum |
+| `Means:Storage:ErasureDataShards` | `2` | Cauchy MDS Reed-Solomon 数据分片数；在线磁盘满足 `data + parity` 时启用 |
+| `Means:Storage:ErasureParityShards` | `2` | Cauchy MDS Reed-Solomon 校验分片数；磁盘不足时回退至 full-copy quorum |
 | `Means:Storage:WriteQuorum` | `3` | 写入成功所需最少磁盘数 |
 | `Means:Storage:ReadQuorum` | `1` | 读取成功所需最少磁盘数 |
 | `Means:Storage:MetaSyncMode` | `Always` | 元数据 WAL flush 策略 |
 | `Means:Storage:VerifyChecksumOnRead` | `false` | 读取时同步校验 SHA256（增加一次完整 I/O） |
 | `Means:Storage:DefaultAccessKey` | `meansadmin` | 默认 S3 AccessKey |
 | `Means:Storage:DefaultSecretKey` | `meansadminsecret` | 默认 S3 SecretKey |
+| `Means:Storage:AuditLogFilePath` | *（空）* | 可选的只追加 NDJSON 审计日志落盘路径（同步写入 SHA-256 哈希链条目） |
 | `Means:Storage:MultipartUploadCleanupAgeHours` | `24` | 未完成分片上传的清理年龄阈值 |
 | `Means:Storage:MultipartUploadCleanupIntervalMinutes` | `60` | 分片上传清理后台任务间隔 |
 | `Means:Storage:GarbageCollectionIntervalSeconds` | `3600` | 孤儿文件 GC 扫描间隔 |
 | `Means:Storage:GarbageCollectionBatchSize` | `1000` | 每次 GC 最多处理的候选文件数 |
 | `Means:Storage:GarbageCollectionTempFileAgeMinutes` | `60` | 临时/未引用文件可被 GC 的最小年龄 |
-| `Means:Storage:ReplicationIntervalSeconds` | `3600` | replication worker 间隔（未配置规则时仅上报状态） |
+| `Means:Storage:ReplicationIntervalSeconds` | `3600` | 异步复制 worker 轮询间隔（秒） |
+| `Means:Storage:ReplicationBatchSize` | `100` | 每轮复制 worker 最多处理的任务数 |
+| `Means:Storage:ReplicationMaxAttempts` | `5` | 单个复制任务标记为 `FAILED` 前的最大重试次数 |
+| `Means:Storage:ReplicationBaseRetryDelaySeconds` | `5` | 复制失败指数退避基础延迟（秒） |
+
+### 服务端加密（SSE-S3 / SSE-KMS）
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `Means:Encryption:MasterKeyBase64` | *（空）* | 可选 32 字节（256-bit）Base64 主 KEK；为空时自动生成并持久化本地回退密钥 |
+| `Means:Encryption:DefaultKmsKeyId` | `alias/means/s3` | `aws:kms` 请求省略密钥 ID 时使用的默认 KMS Key ID |
+| `Means:Encryption:KmsKeys` | `{}` | 命名 KMS 密钥映射（`keyId -> Base64 32 字节密钥`） |
+| `Means:Encryption:ChunkSizeBytes` | `65536`（64 KiB） | 流式分块 AES-256-GCM 明文块大小（`4096..4194304`） |
+
+### 结构化日志
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `Means:Logging:Format` | `Text` | 控制台日志格式：`Text` 或 `Json` |
+| `Means:Logging:IncludeScopes` | `true` | 附加请求作用域字段（`RequestId`、`TraceId`、`Method`、`Path`、`ClientIp`、`S3Operation`、`S3Bucket`、`S3Key`） |
+| `Means:Logging:LogRequests` | `true` | 启用结构化 HTTP 请求日志（`Means.Http.Requests`） |
+| `Means:Logging:UseUtcTimestamp` | `true` | 日志时间戳使用 UTC（ISO-8601） |
 
 ### 请求限制
 
@@ -289,8 +328,9 @@ http://localhost:5178/s3/{bucket}/{key}
 
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
-| `Means:Console:AdminUser` | `admin` | 管理员用户名 |
+| `Means:Console:AdminUser` | `admin` | 管理员用户名（`Admin` 角色） |
 | `Means:Console:AdminPassword` | `meansadmin` | 管理员密码；非 Development 环境最少 12 个字符 |
+| `Means:Console:Users` | `[]` | 额外 Console RBAC 账号列表（`UserName`、`Password`、`Role`：`Admin`/`Operator`/`Auditor`/`ReadOnly`、`Enabled`、`TenantId`） |
 | `Means:Console:SessionHours` | `8` | 会话有效时长（小时） |
 | `Means:Console:MaxFailedAttemptsPerIp` | `10` | 窗口内单个来源 IP 允许的失败次数，超过后锁定 |
 | `Means:Console:MaxFailedAttemptsPerUser` | `20` | 单个用户名允许的失败次数，用于阻止轮换 IP 的分布式爆破 |
@@ -425,10 +465,13 @@ Means/
 │   ├── vite.config.ts              # Vite 配置
 │   └── package.json
 │
-├── docs/                           # 文档站点（Next.js）
-│   ├── content/docs/               # 文档内容
-│   ├── app/                        # Next.js App Router 页面
-│   └── source.config.ts
+├── docs/                           # 文档目录（Markdown）
+│   ├── README.md                   # 文档索引
+│   ├── architecture/               # 系统架构与存储一致性
+│   ├── reference/                  # 配置参考与 S3 API 兼容说明
+│   ├── operations/                 # 部署、可观测性、RBAC 与告警规则
+│   ├── sdk/                        # C# / TypeScript / Node SDK 使用案例
+│   └── development/                # 开发测试与里程碑路线图
 │
 └── scripts/                        # 工具脚本
     ├── benchmarks/                 # S3 基准测试脚本

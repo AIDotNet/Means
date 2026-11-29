@@ -114,6 +114,7 @@ Means 使用 opaque object id 作为 version id，这让物理数据布局不暴
 
 ## 当前边界
 
-- XlFs 普通 `PutObject` 与 multipart `UploadPart` 已支持本地/跨节点对象级 `reed-solomon-v1` data/parity shards，并可在缺失 shard 时从剩余 shard 重建读取；后台 repair/rebalance 已有初版，生产级扩缩容、限速和故障域策略仍是后续项。
-- 多节点 compose 不共享同一个分布式 metadata 命名空间，不应作为生产数据面负载均衡。
-- Replication worker、Bucket notification 事件投递、Object Lock、IAM/STS、SSE 仍是规划能力。
+- **纠删码与均衡**：XlFs 普通 `PutObject` 与 multipart `UploadPart` 已支持基于 Cauchy MDS 矩阵的 Reed-Solomon EC（任意 `data + parity` 组合）本地/跨节点写入、缺失 shard 重建读取，以及后台自动 EC repair 与 rebalance 迁移。
+- **加密与合规**：SSE-S3/SSE-KMS 分块 AES-256-GCM 透明加解密（含 Range GET 随机寻址）、Object Lock（GOVERNANCE/COMPLIANCE Retention 与 Legal Hold）、Bucket/Tenant 配额、Storage Class、跨 bucket/跨 cluster 异步 Replication 与 IAM/STS 均已落地。
+- **多节点元数据边界**：当前 `MeansLogDb` 仍是节点本地 WAL/snapshot 命名空间（`metadata.sharedNamespace=false`），多节点 compose 不共享同一个分布式共识 metadata，不应作为无状态写入口直接承载生产数据面负载均衡。
+- **Notification 事件投递**：`?notification` 已支持配置持久化与读取，异步事件投递 worker 仍是预留能力。

@@ -225,13 +225,274 @@ await client.putBucketLifecycle({
 
 Lifecycle day 值必须是正整数。删除所有规则使用 `deleteBucketLifecycle` / `DeleteBucketLifecycleAsync`。
 
+## STS 临时凭证（AssumeRole / GetSessionToken + SessionToken）
+
+> 提示：`/sts` 与 `/api/iam/...` 挂载在服务根路径（如 `http://localhost:5178/`）。若 S3 数据面使用同源 `/s3/` 前缀，请用服务根地址实例化 STS/IAM 客户端，再用返回的临时凭证配合 S3 数据面 endpoint 访问对象。
+
+### C#（`Means.Client`）
+
+```csharp
+using Means;
+
+using var adminClient = new MeansClient(new MeansClientOptions
+{
+    Endpoint = new Uri("http://localhost:5178/"),
+    Credentials = new MeansCredentials("meansadmin", "meansadminsecret"),
+    ForcePathStyle = true
+});
+
+// 1) AssumeRole 获取带会话裁剪策略的临时凭证
+var assumed = await adminClient.AssumeRoleAsync(
+    roleArn: "arn:aws:iam::means:role/photo-reader",
+    roleSessionName: "worker-1",
+    durationSeconds: 1800);
+
+// 2) 或直接调用 GetSessionToken 获取短期会话凭证
+var session = await adminClient.GetSessionTokenAsync(durationSeconds: 3600);
+
+// 使用 SessionToken 访问 S3 数据面（自动附加 x-amz-security-token / X-Amz-Security-Token）
+using var tempClient = new MeansClient(new MeansClientOptions
+{
+    Endpoint = new Uri("http://localhost:5178/s3/"),
+    Credentials = assumed.Credentials.ToMeansCredentials(),
+    // 等价于 new MeansCredentials(accessKeyId, secretAccessKey, sessionToken)
+    ForcePathStyle = true
+});
+
+var listed = await tempClient.ListObjectsAsync("photos", prefix: "2026/");
+var tempUrl = tempClient.CreatePresignedGetUrl("photos", "2026/image.jpg", TimeSpan.FromMinutes(10));
+Console.WriteLine($"{listed.Objects.Count} objects, url={tempUrl.Url}");
+```
+
+### Node.js（`@means/sdk-node`）与 TypeScript（`@means/sdk`）
+
+```ts
+import { MeansNodeClient, fromStsCredentials } from "@means/sdk-node";
+
+const stsClient = new MeansNodeClient({
+  endpoint: "http://localhost:5178/",
+  credentials: {
+    accessKey: process.env.MEANS_ACCESS_KEY!,
+    secretKey: process.env.MEANS_SECRET_KEY!,
+  },
+});
+
+const assumed = await stsClient.assumeRole({
+  roleArn: "arn:aws:iam::means:role/photo-reader",
+  roleSessionName: "worker-1",
+  durationSeconds: 1800,
+});
+
+// 或获取短期会话令牌：
+const session = await stsClient.getSessionToken({ durationSeconds: 3600 });
+
+// 用临时凭证构造数据面客户端（自动附加 x-amz-security-token）
+const tempS3 = new MeansNodeClient({
+  endpoint: "http://localhost:5178/s3/",
+  addressingStyle: "path",
+  credentials: fromStsCredentials(assumed.credentials),
+  // 等价于 { accessKey, secretKey, sessionToken }
+});
+
+const objects = await tempS3.listObjects({ bucket: "photos", prefix: "2026/" });
+console.log(objects.objects.length, session.credentials.expiration);
+```
+
+`@means/sdk`（浏览器安全共享包）同时导出 `MeansClient` 及全部 STS/IAM/Object Lock 类型与方法，可搭配自定义 `signer` 在受控环境使用；浏览器端不应内嵌永久或高权限 `secretKey`。
+
+## IAM 管理与 AccessKey 轮换（RotateAccessKey）
+
+### C#（`Means.Client`）
+
+```csharp
+var readOnlyPolicy = """
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Action": ["s3:ListBucket", "s3:GetObject"], "Resource": ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"] }
+  ]
+}
+""";
+
+var trustPolicy = """
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Effect": "Allow", "Principal": { "AWS": "*" }, "Action": "sts:AssumeRole" }
+  ]
+}
+""";
+
+await adminClient.PutIamPolicyAsync("photos-readonly", readOnlyPolicy, description: "Read-only access to photos");
+
+await adminClient.CreateIamUserAsync(new CreateIamUserOptions
+{
+    UserName = "alice",
+    TenantId = "tenant-a",
+    Policies = new[] { "photos-readonly" }
+});
+
+await adminClient.CreateIamRoleAsync(new CreateIamRoleOptions
+{
+    RoleName = "photo-reader",
+    TenantId = "tenant-a",
+    AssumeRolePolicyDocument = trustPolicy,
+    Policies = new[] { "photos-readonly" },
+    MaxSessionDurationSeconds = 3600
+});
+
+// 轮换已有 AccessKey（默认立即停用旧密钥；设 DeactivateOldKey = false 可先保留过渡）
+var rotated = await adminClient.RotateAccessKeyAsync(
+    "AKIAOLDKEYEXAMPLE",
+    new RotateAccessKeyOptions { DeactivateOldKey = true });
+
+Console.WriteLine($"New key: {rotated.AccessKey} (previous: {rotated.PreviousAccessKey})");
+```
+
+### TypeScript / Node.js（`@means/sdk` / `@means/sdk-node`）
+
+```ts
+await stsClient.putIamPolicy({
+  policyName: "photos-readonly",
+  description: "Read-only access to photos",
+  document: JSON.stringify({
+    Version: "2012-10-17",
+    Statement: [
+      {
+        Effect: "Allow",
+        Action: ["s3:ListBucket", "s3:GetObject"],
+        Resource: ["arn:aws:s3:::photos", "arn:aws:s3:::photos/*"],
+      },
+    ],
+  }),
+});
+
+await stsClient.createIamUser({
+  userName: "alice",
+  tenantId: "tenant-a",
+  policies: ["photos-readonly"],
+});
+
+await stsClient.createIamRole({
+  roleName: "photo-reader",
+  tenantId: "tenant-a",
+  assumeRolePolicyDocument: JSON.stringify({
+    Version: "2012-10-17",
+    Statement: [{ Effect: "Allow", Principal: { AWS: "*" }, Action: "sts:AssumeRole" }],
+  }),
+  policies: ["photos-readonly"],
+  maxSessionDurationSeconds: 3600,
+});
+
+const rotated = await stsClient.rotateAccessKey({
+  accessKey: "AKIAOLDKEYEXAMPLE",
+  deactivateOldKey: true,
+});
+
+console.log(rotated.accessKey, rotated.secretKey);
+```
+
+## Object Lock（默认保留策略、对象 Retention 与 Legal Hold）
+
+### C#（`Means.Client`）
+
+```csharp
+// 1) 创建启用 Object Lock 的 bucket
+await client.CreateBucketAsync("compliance-archive", objectLockEnabledForBucket: true);
+
+// 2) 配置 bucket 级默认保留策略
+await client.PutObjectLockConfigurationAsync(
+    "compliance-archive",
+    new ObjectLockConfiguration
+    {
+        ObjectLockEnabled = "Enabled",
+        Rule = new ObjectLockRule
+        {
+            DefaultRetention = new ObjectLockDefaultRetention
+            {
+                Mode = "GOVERNANCE",
+                Days = 30
+            }
+        }
+    });
+
+// 3) 上传对象并单独设置 Retention 与 Legal Hold
+using var stream = new MemoryStream("immutable-record"u8.ToArray());
+var uploaded = await client.PutObjectAsync("compliance-archive", "audit/2026.txt", stream, "text/plain");
+
+await client.PutObjectRetentionAsync(
+    "compliance-archive",
+    "audit/2026.txt",
+    new ObjectRetention
+    {
+        Mode = "GOVERNANCE",
+        RetainUntilDate = DateTimeOffset.UtcNow.AddDays(90)
+    },
+    versionId: uploaded.VersionId);
+
+await client.PutObjectLegalHoldAsync(
+    "compliance-archive",
+    "audit/2026.txt",
+    status: "ON",
+    versionId: uploaded.VersionId);
+```
+
+### TypeScript / Node.js（`@means/sdk` / `@means/sdk-node`）
+
+```ts
+await client.createBucket({
+  bucket: "compliance-archive",
+  objectLockEnabledForBucket: true,
+});
+
+await client.putObjectLockConfiguration({
+  bucket: "compliance-archive",
+  configuration: {
+    objectLockEnabled: "Enabled",
+    rule: {
+      defaultRetention: {
+        mode: "GOVERNANCE",
+        days: 30,
+      },
+    },
+  },
+});
+
+const uploaded = await client.putObject({
+  bucket: "compliance-archive",
+  key: "audit/2026.txt",
+  body: "immutable-record",
+  contentType: "text/plain",
+});
+
+await client.putObjectRetention({
+  bucket: "compliance-archive",
+  key: "audit/2026.txt",
+  versionId: uploaded.versionId,
+  retention: {
+    mode: "GOVERNANCE",
+    retainUntilDate: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
+  },
+});
+
+await client.putObjectLegalHold({
+  bucket: "compliance-archive",
+  key: "audit/2026.txt",
+  versionId: uploaded.versionId,
+  status: "ON",
+});
+```
+
 ## 常见 SDK 排查
 
 | 问题 | 检查项 |
 | --- | --- |
 | `SignatureDoesNotMatch` | endpoint host/path、请求方法、query、region、service、系统时间 |
+| `ExpiredToken` / `InvalidToken` | STS 临时凭证是否过期；请求是否携带了对应的 `sessionToken`（永久凭证不能带 token） |
+| STS/IAM 请求返回 404 | `assumeRole`/`getSessionToken`/IAM API 需指向根地址（如 `http://host:5178/`），不含 `/s3/` 后缀 |
 | presigned PUT 返回 404 | endpoint 是否包含真实 S3 数据面路径，例如 `/s3/` |
 | presigned URL 在负载均衡后失败 | presigner 是否使用外部可达 origin，代理是否保留 host/path/query |
 | 浏览器上传 403 | presigned URL 是否过期，method 是否为 PUT，bucket policy 是否允许 |
 | CORS preflight 失败 | bucket CORS 是否包含来源、方法、header |
 | Multipart complete 失败 | part 顺序、ETag、非最终 part 是否至少 5 MiB |
+| 删除受保护对象返回 403 | 对象是否处于 Legal Hold `ON` 或有效 `GOVERNANCE`/`COMPLIANCE` 保留期内 |

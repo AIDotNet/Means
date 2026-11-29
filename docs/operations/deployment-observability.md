@@ -70,6 +70,76 @@ http://localhost:5183  means-node3
 
 Console 登录同时按来源 IP 与用户名做滑动窗口锁定，并采用指数退避与 `Retry-After`。锁定计数保存在进程内；多节点部署时每个节点独立计数，因此还应在边缘层实施限流，并避免直接暴露多个节点入口。
 
+## Console RBAC 配置
+
+Console 管理面支持 4 种内置角色（按角色策略绑定在 ASP.NET Core 授权中间件）：
+
+| 角色 | 权限范围 |
+| --- | --- |
+| `Admin` | 全部路由：系统设置、AccessKey 管理与轮换、IAM 用户/角色/策略/租户管理、EC profile、租户配额、运维操作及审计日志 |
+| `Operator` | 运维与存储操作：bucket/object CRUD、bucket settings/versioning/lifecycle/encryption/quota/replication/policy、复制任务手动重试、预签名 URL 生成、手动触发后台任务 |
+| `Auditor` | 所有只读视图，加上 `GET /api/console/audit` 和 `GET /api/console/audit/verify` 审计链校验 |
+| `ReadOnly` | 只读浏览 overview、dashboard stats、cluster、diagnostics、background-tasks、storage-classes、buckets/objects/versions/detail、quota、replication tasks |
+
+RBAC 账号支持两种来源：
+
+1. **静态配置（`Means:Console:Users`）**：在 `appsettings.json` 或环境变量中配置，适合固定运维/审计账号。修改密码、禁用账号或变更角色后，基于安全戳（`means:security-stamp`）的 Cookie 校验会立即使旧会话失效。
+2. **IAM 用户控制台登录**：通过 `/api/iam/users` 或 `/api/console/iam/users` 创建 IAM 用户时同时设置 `ConsoleRole` 和 `ConsolePassword`，即可使用该身份登录 Console。
+
+配置示例（环境变量）：
+
+```bash
+Means__Console__Users__0__UserName=ops-operator
+Means__Console__Users__0__Password=replace-with-strong-password
+Means__Console__Users__0__Role=Operator
+Means__Console__Users__1__UserName=sec-auditor
+Means__Console__Users__1__Password=replace-with-auditor-password
+Means__Console__Users__1__Role=Auditor
+```
+
+## 结构化日志（Structured Logging）
+
+生产环境建议将控制台日志切换为 JSON 格式，以便直接被 Fluent Bit、Vector、Loki 或 ELK 采集：
+
+```bash
+Means__Logging__Format=Json
+Means__Logging__IncludeScopes=true
+Means__Logging__LogRequests=true
+Means__Logging__UseUtcTimestamp=true
+```
+
+- `Means:Logging:Format` 支持 `Text`（默认单行文本）和 `Json`（ISO-8601 UTC 时间戳）。
+- 启用 `LogRequests=true` 后，`StructuredRequestLoggingMiddleware`（日志类别 `Means.Http.Requests`）会为每个请求记录方法、路径、状态码、耗时（ms）、`RequestId`（优先取 `x-amz-request-id` / `X-Request-ID`）、`TraceId`、`ClientIp`，并对 S3 请求自动解析 `S3Operation`、`S3Bucket`、`S3Key`。
+- `IncludeScopes=true` 时，上述上下文键同时附加到请求作用域内所有下游日志条目中，可直接按 `RequestId` / `TraceId` / `S3Bucket` 关联排障。
+
+## 不可篡改审计日志与哈希链校验
+
+Means 将管理面、IAM/STS 及关键操作写入递增序号的 SHA-256 哈希链审计日志（每条 `AuditEntry` 包含 `SequenceNumber`、`PreviousHash` 与 `EntryHash`）：
+
+- **落盘只追加副本**：配置 `Means:Storage:AuditLogFilePath`（例如 `/data/audit/means-audit.ndjson`）后，每条哈希链审计记录都会同步以单行 NDJSON 追加写入该文件，便于外部只读归档或接入 SIEM。
+- **在线完整性校验**：具备 `Admin` 或 `Auditor` 角色的账号可调用 `GET /api/console/audit/verify` 校验整条审计链：
+
+```bash
+curl -fsS -b cookies.txt http://localhost:5178/api/console/audit/verify
+```
+
+响应返回 `AuditChainVerificationResult`（包含 `isValid`、`totalEntries`、`verifiedEntries`、`firstBrokenSequence`、`firstBrokenReason`、`latestEntryHash`）。若 `isValid=false`，说明底层审计记录出现缺失或篡改，应立即告警并核查 `firstBrokenSequence` 前后的存储卷访问记录。
+
+## Replication 后台任务监控与重试
+
+跨 bucket / 跨 cluster 复制由 `StorageMaintenanceService` 中的 `replication-worker` 后台任务驱动（包装 `ReplicationWorkerService`）：
+
+- **调度与退避参数**（位于 `Means:Storage`）：
+  - `ReplicationIntervalSeconds`（默认 `3600`）：轮询周期；对复制延迟敏感的部署建议调低（如 `15`–`60` 秒）。
+  - `ReplicationBatchSize`（默认 `100`）：每轮最多处理的待复制任务数。
+  - `ReplicationMaxAttempts`（默认 `5`）：单个任务失败重试上限，超过后标记为 `FAILED` 并同步将对象 `x-amz-replication-status` 更新为 `FAILED`。
+  - `ReplicationBaseRetryDelaySeconds`（默认 `5`）：指数退避基础延迟，每次失败按尝试次数计算 `NextAttemptAt`。
+- **任务查看与手动重试**（Console API）：
+  - `GET /api/console/replication/tasks`：查看 `pendingCount`、`completedCount`、`failedCount` 及任务明细（含 `attemptCount`、`maxAttempts`、`nextAttemptAt`、`lastError`）。
+  - `POST /api/console/replication/tasks/{taskId}/retry`（需 `Admin`/`Operator`）：将失败或挂起的复制任务重新入队。
+  - `POST /api/console/background-tasks/replication-worker/run`（需 `Admin`/`Operator`）：立即触发一轮 `replication-worker`。
+- **Prometheus 监控**：`/metrics` 通过 `means_background_task_success_count{task="replication-worker"}`、`means_background_task_failure_count{task="replication-worker"}`、`means_background_task_last_duration_milliseconds{task="replication-worker"}` 和 `means_background_task_status{task="replication-worker",status="..."}` 暴露执行状态。复制重试与失败明细同时写入应用日志（`ReplicationWorkerService`）。
+
 ## Metrics
 
 Means 在 `/metrics` 暴露 Prometheus 文本指标，不依赖 Console cookie。示例 scrape：
@@ -269,8 +339,12 @@ groups:
 
 ## 生产检查清单
 
-- Console 管理员密码已替换。
-- 默认 access key/secret key 已替换。
+- Console 管理员密码已替换，并已按最小权限配置 `Means:Console:Users` 或 IAM Console RBAC 账号。
+- 默认 access key/secret key 已替换，且定期通过 `/api/iam/access-keys/{accessKey}/rotate` 轮换密钥。
+- 如使用 SSE-S3 / SSE-KMS，已显式配置 `Means:Encryption:MasterKeyBase64`（及所需 `KmsKeys`）并纳入外部密钥备份。
+- 已设置 `Means:Logging:Format=Json` 接入集中日志系统。
+- 已配置 `Means:Storage:AuditLogFilePath` 持久化只追加审计副本，并定期调用 `/api/console/audit/verify` 验证哈希链。
+- 如启用跨 bucket/跨 cluster replication，已合理调低 `ReplicationIntervalSeconds` 并监控 `replication-worker` 任务与失败队列。
 - `/metrics` 只允许 Prometheus 或内网访问。
 - `Means:Storage:Disks` 指向持久化卷。
 - `WriteQuorum`、`ReadQuorum` 与磁盘数匹配。
