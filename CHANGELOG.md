@@ -2,26 +2,47 @@
 
 ## Unreleased
 
-- Hardened console login against brute-force attacks: per-IP and per-user sliding-window lockouts with exponential backoff, constant-time credential comparison, configurable failed-attempt delay, and `Retry-After` responses. Lockout state is process-local.
+## 1.0.0000 - 2026-11-29
+
+First official `1.0.0000` release of Means, adopting the `x.x.xxxx` release versioning scheme across the server, Web Console, documentation site, and C# / TypeScript SDKs.
+
+### Security
+
+- Hardened console login against brute-force attacks: per-IP and per-user sliding-window lockouts with exponential backoff, constant-time credential comparison, configurable failed-attempt delay, and `Retry-After` responses (lockout state is process-local).
 - Console sessions now carry a security stamp derived from the configured credentials, so changing the administrator password immediately invalidates existing cookies.
-- Fixed `X-Forwarded-*` spoofing: forwarded headers are now opt-in via `Means:Network:TrustedProxies` / `TrustedNetworks` (or `TrustAllProxies`), so clients can no longer forge their source address to bypass login rate limits and lockouts.
+- Fixed `X-Forwarded-*` spoofing: forwarded headers are now opt-in via `Means:Network:TrustedProxies` / `TrustedNetworks` (or `TrustAllProxies`), preventing clients from forging their source address to bypass login rate limits and lockouts.
 - Added security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`) and `Cache-Control: no-store` for console API responses.
 - Production startup now rejects console passwords shorter than 12 characters or equal to the admin user name.
 - Removed the prefilled default password from the console login page and added a lockout countdown plus proper autocomplete attributes.
-- Added S3 `ListObjects` (v1) so clients that do not send `list-type=2`, including s3fs-fuse and older SDKs, can list buckets; truncated pages return `NextMarker`, and a marker naming a `CommonPrefix` resumes after that whole prefix instead of repeating it.
+- Hardened S3 authentication and added access-key-level IAM-style policy support for S3 authorization, Console management APIs, and console UI.
+
+### S3 Protocol & Compatibility
+
+- Added S3 `ListObjects` (v1) so clients that do not send `list-type=2` (including `s3fs-fuse` and older SDKs) can list buckets; truncated pages return `NextMarker`, and markers naming a `CommonPrefix` resume after that prefix.
 - Added `GetBucketLocation`, the `x-amz-bucket-region` response header, and the `Means:S3:Region` setting so clients can discover the signing region.
-- Added `DeleteObjects` (`POST /{bucket}?delete`) with per-key authorization, so a denied key is reported as an entry-level error while the remaining keys are deleted.
-- Added bucket and object `?acl` support: reads report the deployment owner plus a public-read grant derived from bucket policy, and writes accept only owner-only canned ACLs. Non-owner grants on `?acl`, `PutObject`, `CopyObject`, and multipart initiate now return `NotImplemented` instead of being silently dropped.
-- Added `start-after` to `ListObjectsV2`, `encoding-type=url` to both listing generations, and fixed `MaxKeys` to echo the requested limit rather than the number of returned keys.
-- S3 subresources that Means does not implement (`?website`, `?logging`, `?replication`, `?torrent`, and similar) now return `NotImplemented` for authenticated callers instead of falling through to an unrelated operation.
-- Fixed Docker Compose bootstrap credential handling: configured `DefaultSecretKey` is reapplied on startup without wiping volumes, Compose env interpolation guidance was clarified, and the Console can disable/delete the bootstrap AccessKey after another enabled key exists.
-- Fixed AWS S3 SDK `PutObject`/`UploadPart` compatibility: SigV4 `aws-chunked` streaming uploads (with `chunk-signature` frames and trailers) are decoded before storage so object content no longer includes framing bytes.
-- Fixed silent corruption of `aws-chunked` uploads: the decoded payload size must now match `x-amz-decoded-content-length`, so a body truncated on a frame boundary fails with `IncompleteBody` instead of being stored short.
-- Added upload integrity verification for `PutObject`/`UploadPart`: `x-amz-checksum-crc32`, `x-amz-checksum-crc32c`, `x-amz-checksum-crc64nvme`, `x-amz-checksum-sha1`, `x-amz-checksum-sha256` (sent as `aws-chunked` trailers or request headers) and `Content-MD5` are validated against the payload, and the negotiated checksum is echoed on the response.
-- Fixed a startup failure introduced with the access-key enable/disable endpoint: `SetAccessKeyStatusRequest` was missing from the source-generated JSON context, so the host threw `NoMetadataForType` while building endpoints.
-- Fixed AWS S3 SDK `PutBucket` against path-style endpoints: trailing-slash paths such as `PUT /bucket/` and `PUT /s3//bucket/` are now treated as bucket operations instead of empty object keys (`Invalid bucket name.`).
-- Added access-key-level IAM-style policy support for S3 authorization, Console management APIs, and console UI.
-- Documented access-key policy evaluation order and Principal optional semantics in the SDK contract.
+- Added `DeleteObjects` (`POST /{bucket}?delete`) with per-key authorization so denied keys are reported as entry-level errors while remaining keys are deleted.
+- Added bucket and object `?acl` support: reads report the deployment owner plus policy-derived public-read grants, and writes accept owner-only canned ACLs; non-owner grants on `?acl`, `PutObject`, `CopyObject`, and multipart initiate now return `NotImplemented`.
+- Added `start-after` to `ListObjectsV2`, `encoding-type=url` to both listing generations, and fixed `MaxKeys` to echo the requested limit.
+- Added support for `response-*` query overrides (such as `response-content-disposition`) on presigned GET URLs.
+- Fixed AWS S3 SDK `PutObject`/`UploadPart` compatibility by decoding SigV4 `aws-chunked` streaming uploads and validating `x-amz-decoded-content-length` against truncated frames (`IncompleteBody`).
+- Added upload integrity verification for `PutObject`/`UploadPart` (`x-amz-checksum-crc32`, `crc32c`, `crc64nvme`, `sha1`, `sha256`, and `Content-MD5`) with response checksum echoing.
+- Fixed AWS S3 SDK `PutBucket` against path-style endpoints with trailing slashes (`PUT /bucket/`, `PUT /s3//bucket/`).
+- Unimplemented S3 subresources (`?website`, `?logging`, `?replication`, `?torrent`, etc.) now return `NotImplemented` for authenticated callers instead of falling through.
+
+### Storage Engine, Performance & Reliability
+
+- Added WAL group commit, batched metrics recording, HEAD fast path, and erasure-coding read optimizations.
+- Fixed LogDb and GC data-loss bugs and improved storage I/O efficiency.
+- Added `MetadataStoreWarmupService` to initialize the local metadata store on host startup and enhanced LogDb exception handling.
+- Fixed XlFs disk discovery and capacity reporting, and hardened Unix WAL exclusive locking.
+
+### Console, Operations & Tooling
+
+- Added batch delete for bucket objects in the Console API and Web UI, raised Console listing and batch-delete limits to 10,000 items, and refreshed bucket statistics after deletion.
+- Fixed Docker Compose bootstrap credential handling: configured `DefaultSecretKey` is reapplied on startup without wiping volumes, and the Console can disable/delete the bootstrap AccessKey once another enabled key exists.
+- Fixed missing source-generated JSON context registrations (`BatchDeleteObjectsRequest`, `SetAccessKeyStatusRequest`) in `MeansJsonContext`.
+- Added Chinese README documentation (`README.zh.md`) and documented access-key policy evaluation order in the SDK contract.
+- Standardized the release workflow (`.agents/skills/release`) with centralized `.NET` version reporting (`Directory.Build.props` and `MeansVersion`), and bumped all packages and SDKs to `1.0.0000`.
 
 ## 0.1.2 - 2026-06-05
 
