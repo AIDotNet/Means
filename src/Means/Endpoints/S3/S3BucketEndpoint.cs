@@ -25,7 +25,6 @@ internal static class S3BucketEndpoint
         "object-lock",
         "ownershipControls",
         "publicAccessBlock",
-        "replication",
         "requestPayment",
         "tagging",
         "website"
@@ -36,6 +35,7 @@ internal static class S3BucketEndpoint
         string bucketName,
         string region,
         IObjectStore store,
+        IReplicationStore replicationStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
@@ -49,6 +49,12 @@ internal static class S3BucketEndpoint
         if (context.Request.Query.ContainsKey("lifecycle"))
         {
             await HandleLifecycleAsync(context, bucketName, store, authorizer, cancellationToken);
+            return;
+        }
+
+        if (context.Request.Query.ContainsKey("replication"))
+        {
+            await HandleReplicationAsync(context, bucketName, replicationStore, authorizer, cancellationToken);
             return;
         }
 
@@ -358,6 +364,45 @@ internal static class S3BucketEndpoint
         }
 
         throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported lifecycle operation.", 400);
+    }
+
+    private static async Task HandleReplicationAsync(
+        HttpContext context,
+        string bucketName,
+        IReplicationStore replicationStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        if (HttpMethods.IsGet(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.GetReplicationConfiguration, bucketName, null, requireAuthenticated: true, cancellationToken);
+            var replication = await replicationStore.GetBucketReplicationAsync(bucketName, cancellationToken)
+                ?? throw new MeansException(
+                    MeansErrorCodes.ReplicationConfigurationNotFoundError,
+                    "The replication configuration was not found.",
+                    404);
+            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.BucketReplication(replication), cancellationToken);
+            return;
+        }
+
+        if (HttpMethods.IsPut(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutReplicationConfiguration, bucketName, null, requireAuthenticated: true, cancellationToken);
+            var replication = await S3RequestParser.ParseReplicationAsync(context.Request.Body, cancellationToken);
+            await replicationStore.PutBucketReplicationAsync(bucketName, replication, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return;
+        }
+
+        if (HttpMethods.IsDelete(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutReplicationConfiguration, bucketName, null, requireAuthenticated: true, cancellationToken);
+            await replicationStore.DeleteBucketReplicationAsync(bucketName, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status204NoContent;
+            return;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported replication operation.", 400);
     }
 
     private static async Task HandleCorsAsync(

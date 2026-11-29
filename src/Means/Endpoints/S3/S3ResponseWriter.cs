@@ -298,6 +298,11 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
         }
+
+        if (!string.IsNullOrWhiteSpace(info.ReplicationStatus))
+        {
+            context.Response.Headers["x-amz-replication-status"] = info.ReplicationStatus;
+        }
     }
 
     private static bool TryWriteConditionalResponse(HttpContext context, ObjectInfo info, bool headOnly)

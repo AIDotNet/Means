@@ -30,6 +30,10 @@ public static class S3Actions
     public const string PutBucketCORS = "s3:PutBucketCORS";
     public const string GetBucketNotification = "s3:GetBucketNotification";
     public const string PutBucketNotification = "s3:PutBucketNotification";
+    public const string GetReplicationConfiguration = "s3:GetReplicationConfiguration";
+    public const string PutReplicationConfiguration = "s3:PutReplicationConfiguration";
+    public const string ReplicateObject = "s3:ReplicateObject";
+    public const string ReplicateDelete = "s3:ReplicateDelete";
     public const string AbortMultipartUpload = "s3:AbortMultipartUpload";
     public const string ListMultipartUploadParts = "s3:ListMultipartUploadParts";
 }

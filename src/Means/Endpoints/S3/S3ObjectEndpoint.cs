@@ -29,6 +29,7 @@ internal static class S3ObjectEndpoint
         string bucketName,
         string key,
         IObjectStore store,
+        IReplicationStore replicationStore,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
@@ -126,7 +127,14 @@ internal static class S3ObjectEndpoint
         if (HttpMethods.IsDelete(method))
         {
             await authorizer.AuthorizeAsync(context, S3Actions.DeleteObject, bucketName, key, requireAuthenticated: false, cancellationToken);
-            var result = await store.DeleteObjectAsync(bucketName, key, context.Request.Query["versionId"].FirstOrDefault(), cancellationToken);
+            var versionId = context.Request.Query["versionId"].FirstOrDefault();
+            var isReplica = string.Equals(
+                S3RequestParser.GetHeader(context, "x-amz-replication-status"),
+                ObjectReplicationStatuses.Replica,
+                StringComparison.OrdinalIgnoreCase);
+            var result = isReplica
+                ? await replicationStore.DeleteReplicaObjectAsync(bucketName, key, versionId, cancellationToken)
+                : await store.DeleteObjectAsync(bucketName, key, versionId, cancellationToken);
             context.Response.StatusCode = StatusCodes.Status204NoContent;
             if (!string.IsNullOrWhiteSpace(result.VersionId))
             {
@@ -285,6 +293,10 @@ internal static class S3ObjectEndpoint
         await authorizer.AuthorizeAsync(context, S3Actions.PutObject, bucketName, key, requireAuthenticated: false, cancellationToken);
         S3RequestParser.EnsureSupportedCannedAcl(context);
         await using var content = S3RequestParser.OpenUploadBody(context);
+        var isReplica = string.Equals(
+            S3RequestParser.GetHeader(context, "x-amz-replication-status"),
+            ObjectReplicationStatuses.Replica,
+            StringComparison.OrdinalIgnoreCase);
         var info = await store.PutObjectAsync(
             new PutObjectRequest(
                 bucketName,
@@ -294,7 +306,9 @@ internal static class S3ObjectEndpoint
                 S3RequestParser.ExtractMetadata(context),
                 S3RequestParser.GetHeader(context, HeaderNames.CacheControl),
                 S3RequestParser.GetHeader(context, HeaderNames.ContentDisposition),
-                S3RequestParser.GetHeader(context, "x-means-idempotency-key")),
+                S3RequestParser.GetHeader(context, "x-means-idempotency-key"),
+                S3RequestParser.ExtractTagging(context),
+                isReplica),
             cancellationToken);
 
         context.Items[S3MetricsItems.IngressBytes] = info.ContentLength;

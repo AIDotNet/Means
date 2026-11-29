@@ -80,6 +80,12 @@ public sealed class XlFsOptions
 
     public int ReplicationIntervalSeconds { get; set; } = 3600;
 
+    public int ReplicationBatchSize { get; set; } = 100;
+
+    public int ReplicationMaxAttempts { get; set; } = 5;
+
+    public int ReplicationBaseRetryDelaySeconds { get; set; } = 5;
+
     public long HotObjectCacheMaxBytes { get; set; } = 64L * 1024 * 1024;
 
     public long HotObjectCacheMaxObjectBytes { get; set; } = 1L * 1024 * 1024;

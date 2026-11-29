@@ -21,12 +21,14 @@ public static class S3Endpoint
         "location",
         "notification",
         "policy",
+        "replication",
         "versioning"
     ];
 
     public static async Task HandleAsync(
         HttpContext context,
         IObjectStore store,
+        IReplicationStore replicationStore,
         IBucketPolicyRepository policies,
         IAccessKeyStore accessKeys,
         IConsoleStore consoleStore,
@@ -65,6 +67,7 @@ public static class S3Endpoint
                 address,
                 string.IsNullOrWhiteSpace(addressing.Region) ? "us-east-1" : addressing.Region.Trim(),
                 store,
+                replicationStore,
                 consoleStore,
                 authorizer,
                 cancellationToken);

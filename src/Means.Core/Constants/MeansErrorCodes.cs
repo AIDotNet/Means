@@ -29,6 +29,7 @@ public static class MeansErrorCodes
     public const string NotImplemented = "NotImplemented";
     public const string NotModified = "NotModified";
     public const string PreconditionFailed = "PreconditionFailed";
+    public const string ReplicationConfigurationNotFoundError = "ReplicationConfigurationNotFoundError";
     public const string SignatureDoesNotMatch = "SignatureDoesNotMatch";
     public const string SlowDown = "SlowDown";
     public const string XAmzContentChecksumMismatch = "XAmzContentChecksumMismatch";

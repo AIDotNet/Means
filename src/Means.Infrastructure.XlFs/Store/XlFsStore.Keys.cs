@@ -14,6 +14,8 @@ public sealed partial class XlFsStore
         public const string EcProfilePrefix = "ecp:";
         public const string ClusterNodePrefix = "cluster:node:";
         public const string ClusterPoolGlobalPrefix = "cluster:pool:";
+        public const string ReplicationTaskPrefix = "replication/tasks/";
+        public const string ReplicationStatusPrefix = "replication/status/";
         public const string SystemSettings = "sys:settings";
         public const string ClusterInfo = "cluster:info";
 
@@ -56,6 +58,16 @@ public sealed partial class XlFsStore
         public static string Cors(string bucket) => "cors:" + Escape(bucket);
 
         public static string Notification(string bucket) => "notif:" + Escape(bucket);
+
+        public static string BucketReplication(string bucket) => "buckets/" + Escape(bucket) + "/replication";
+
+        public static string ReplicationTask(string taskId) => ReplicationTaskPrefix + Escape(taskId);
+
+        public static string ReplicationStatus(string bucket, string key, string? versionId)
+        {
+            var normalizedVersion = string.IsNullOrWhiteSpace(versionId) ? "null" : versionId;
+            return ReplicationStatusPrefix + Escape(bucket) + "/" + Escape(key) + "/" + Escape(normalizedVersion);
+        }
 
         public static string BucketSettings(string bucket) => "bs:" + Escape(bucket);
 

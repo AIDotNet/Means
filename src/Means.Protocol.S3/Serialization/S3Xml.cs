@@ -251,6 +251,132 @@ public static class S3Xml
         return xml.ToString();
     }
 
+    public static string BucketReplication(BucketReplicationConfiguration configuration)
+    {
+        var xml = BeginS3("ReplicationConfiguration");
+        if (!string.IsNullOrWhiteSpace(configuration.Role))
+        {
+            Element(xml, "Role", configuration.Role);
+        }
+
+        foreach (var rule in configuration.Rules)
+        {
+            Open(xml, "Rule");
+            Element(xml, "ID", rule.Id);
+            Element(xml, "Priority", rule.Priority);
+            Element(xml, "Status", rule.Status);
+
+            Open(xml, "Filter");
+            var hasPrefix = !string.IsNullOrEmpty(rule.Prefix);
+            var tagCount = rule.Tags?.Count ?? 0;
+            if (tagCount == 0)
+            {
+                Element(xml, "Prefix", rule.Prefix);
+            }
+            else if (tagCount == 1 && !hasPrefix)
+            {
+                var tag = rule.Tags!.First();
+                Open(xml, "Tag");
+                Element(xml, "Key", tag.Key);
+                Element(xml, "Value", tag.Value);
+                Close(xml, "Tag");
+            }
+            else
+            {
+                Open(xml, "And");
+                if (hasPrefix)
+                {
+                    Element(xml, "Prefix", rule.Prefix);
+                }
+
+                foreach (var tag in rule.Tags!)
+                {
+                    Open(xml, "Tag");
+                    Element(xml, "Key", tag.Key);
+                    Element(xml, "Value", tag.Value);
+                    Close(xml, "Tag");
+                }
+
+                Close(xml, "And");
+            }
+
+            Close(xml, "Filter");
+
+            Open(xml, "DeleteMarkerReplication");
+            Element(
+                xml,
+                "Status",
+                string.IsNullOrWhiteSpace(rule.DeleteMarkerReplicationStatus)
+                    ? ReplicationRuleStatuses.Disabled
+                    : rule.DeleteMarkerReplicationStatus);
+            Close(xml, "DeleteMarkerReplication");
+
+            Open(xml, "Destination");
+            Element(xml, "Bucket", rule.Destination.Bucket);
+            if (!string.IsNullOrWhiteSpace(rule.Destination.StorageClass))
+            {
+                Element(xml, "StorageClass", rule.Destination.StorageClass);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.Destination.Endpoint))
+            {
+                Element(xml, "Endpoint", rule.Destination.Endpoint);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.Destination.Region))
+            {
+                Element(xml, "Region", rule.Destination.Region);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.Destination.AccessKey))
+            {
+                Element(xml, "AccessKey", rule.Destination.AccessKey);
+            }
+
+            if (!string.IsNullOrWhiteSpace(rule.Destination.SecretKey))
+            {
+                Element(xml, "SecretKey", rule.Destination.SecretKey);
+            }
+
+            Close(xml, "Destination");
+            Close(xml, "Rule");
+        }
+
+        Close(xml, "ReplicationConfiguration");
+        return xml.ToString();
+    }
+
+    public static BucketReplicationConfiguration ParseBucketReplication(string xml)
+    {
+        if (string.IsNullOrWhiteSpace(xml)
+            || !TryReadNextElement(xml, 0, out var rootName, out var rootContent, out _)
+            || !string.Equals(rootName, "ReplicationConfiguration", StringComparison.Ordinal))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Malformed ReplicationConfiguration XML.", 400);
+        }
+
+        var role = string.Empty;
+        var rules = new List<BucketReplicationRule>();
+        foreach (var (name, content) in ChildElements(rootContent))
+        {
+            if (string.Equals(name, "Role", StringComparison.Ordinal))
+            {
+                role = DecodeXml(content).Trim();
+            }
+            else if (string.Equals(name, "Rule", StringComparison.Ordinal))
+            {
+                rules.Add(ParseReplicationRule(content));
+            }
+        }
+
+        if (rules.Count == 0)
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "ReplicationConfiguration requires at least one Rule.", 400);
+        }
+
+        return new BucketReplicationConfiguration(role, rules);
+    }
+
     public static string InitiateMultipartUploadResult(MultipartUploadInfo upload)
     {
         var xml = BeginS3("InitiateMultipartUploadResult");
@@ -530,5 +656,375 @@ public static class S3Xml
     private static string FormatDate(DateTimeOffset value)
     {
         return value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+    }
+
+    private static BucketReplicationRule ParseReplicationRule(string ruleXml)
+    {
+        string? id = null;
+        var priority = 1;
+        string? status = null;
+        string? v1Prefix = null;
+        string? filterPrefix = null;
+        var hasFilter = false;
+        Dictionary<string, string>? tags = null;
+        var deleteMarkerStatus = ReplicationRuleStatuses.Disabled;
+        ReplicationDestination? destination = null;
+
+        foreach (var (name, content) in ChildElements(ruleXml))
+        {
+            if (string.Equals(name, "ID", StringComparison.Ordinal))
+            {
+                id = DecodeXml(content).Trim();
+            }
+            else if (string.Equals(name, "Priority", StringComparison.Ordinal))
+            {
+                var rawPriority = DecodeXml(content).Trim();
+                if (!int.TryParse(rawPriority, NumberStyles.None, CultureInfo.InvariantCulture, out priority))
+                {
+                    throw new MeansException(MeansErrorCodes.MalformedXML, "Replication rule Priority must be a non-negative integer.", 400);
+                }
+            }
+            else if (string.Equals(name, "Status", StringComparison.Ordinal))
+            {
+                status = DecodeXml(content).Trim();
+            }
+            else if (string.Equals(name, "Prefix", StringComparison.Ordinal))
+            {
+                v1Prefix = DecodeXml(content);
+            }
+            else if (string.Equals(name, "Filter", StringComparison.Ordinal))
+            {
+                hasFilter = true;
+                ParseReplicationFilter(content, ref filterPrefix, ref tags);
+            }
+            else if (string.Equals(name, "DeleteMarkerReplication", StringComparison.Ordinal))
+            {
+                foreach (var (dmName, dmContent) in ChildElements(content))
+                {
+                    if (string.Equals(dmName, "Status", StringComparison.Ordinal))
+                    {
+                        deleteMarkerStatus = DecodeXml(dmContent).Trim();
+                    }
+                }
+            }
+            else if (string.Equals(name, "Destination", StringComparison.Ordinal))
+            {
+                destination = ParseReplicationDestination(content);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(status))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Replication rule requires a Status.", 400);
+        }
+
+        if (destination is null)
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Replication rule requires a Destination.", 400);
+        }
+
+        return new BucketReplicationRule(
+            string.IsNullOrWhiteSpace(id) ? Guid.NewGuid().ToString("N") : id,
+            priority,
+            status,
+            hasFilter ? (filterPrefix ?? string.Empty) : (v1Prefix ?? string.Empty),
+            tags,
+            deleteMarkerStatus,
+            destination);
+    }
+
+    private static void ParseReplicationFilter(
+        string filterXml,
+        ref string? prefix,
+        ref Dictionary<string, string>? tags)
+    {
+        foreach (var (name, content) in ChildElements(filterXml))
+        {
+            if (string.Equals(name, "Prefix", StringComparison.Ordinal))
+            {
+                prefix = DecodeXml(content);
+            }
+            else if (string.Equals(name, "Tag", StringComparison.Ordinal))
+            {
+                AddReplicationTag(content, ref tags);
+            }
+            else if (string.Equals(name, "And", StringComparison.Ordinal))
+            {
+                foreach (var (andName, andContent) in ChildElements(content))
+                {
+                    if (string.Equals(andName, "Prefix", StringComparison.Ordinal))
+                    {
+                        prefix = DecodeXml(andContent);
+                    }
+                    else if (string.Equals(andName, "Tag", StringComparison.Ordinal))
+                    {
+                        AddReplicationTag(andContent, ref tags);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void AddReplicationTag(string tagXml, ref Dictionary<string, string>? tags)
+    {
+        string? key = null;
+        var value = string.Empty;
+        foreach (var (name, content) in ChildElements(tagXml))
+        {
+            if (string.Equals(name, "Key", StringComparison.Ordinal))
+            {
+                key = DecodeXml(content);
+            }
+            else if (string.Equals(name, "Value", StringComparison.Ordinal))
+            {
+                value = DecodeXml(content);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            throw new MeansException(MeansErrorCodes.InvalidTag, "Replication filter tag requires a Key.", 400);
+        }
+
+        tags ??= new Dictionary<string, string>(StringComparer.Ordinal);
+        tags[key] = value;
+    }
+
+    private static ReplicationDestination ParseReplicationDestination(string destXml)
+    {
+        string? bucket = null;
+        string? storageClass = null;
+        string? endpoint = null;
+        string? region = null;
+        string? accessKey = null;
+        string? secretKey = null;
+
+        foreach (var (name, content) in ChildElements(destXml))
+        {
+            var value = DecodeXml(content).Trim();
+            if (string.Equals(name, "Bucket", StringComparison.Ordinal))
+            {
+                bucket = value;
+            }
+            else if (string.Equals(name, "StorageClass", StringComparison.Ordinal))
+            {
+                storageClass = string.IsNullOrEmpty(value) ? null : value;
+            }
+            else if (string.Equals(name, "Endpoint", StringComparison.Ordinal))
+            {
+                endpoint = string.IsNullOrEmpty(value) ? null : value;
+            }
+            else if (string.Equals(name, "Region", StringComparison.Ordinal))
+            {
+                region = string.IsNullOrEmpty(value) ? null : value;
+            }
+            else if (string.Equals(name, "AccessKey", StringComparison.Ordinal))
+            {
+                accessKey = string.IsNullOrEmpty(value) ? null : value;
+            }
+            else if (string.Equals(name, "SecretKey", StringComparison.Ordinal))
+            {
+                secretKey = string.IsNullOrEmpty(value) ? null : value;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(bucket))
+        {
+            throw new MeansException(MeansErrorCodes.MalformedXML, "Replication Destination requires a Bucket.", 400);
+        }
+
+        return new ReplicationDestination(bucket, storageClass, endpoint, region, accessKey, secretKey);
+    }
+
+    private static IEnumerable<(string Name, string Content)> ChildElements(string xml)
+    {
+        var position = 0;
+        while (TryReadNextElement(xml, position, out var name, out var content, out var next))
+        {
+            yield return (name, content);
+            position = next;
+        }
+    }
+
+    private static bool TryReadNextElement(
+        string xml,
+        int start,
+        out string localName,
+        out string content,
+        out int next)
+    {
+        localName = string.Empty;
+        content = string.Empty;
+        next = start;
+        var position = start;
+        while (position < xml.Length)
+        {
+            var openStart = xml.IndexOf('<', position);
+            if (openStart < 0 || openStart + 1 >= xml.Length)
+            {
+                return false;
+            }
+
+            var marker = xml[openStart + 1];
+            if (marker == '/')
+            {
+                position = openStart + 2;
+                continue;
+            }
+
+            if (marker == '?')
+            {
+                position = SkipUntil(xml, openStart + 2, "?>");
+                continue;
+            }
+
+            if (marker == '!')
+            {
+                position = xml.AsSpan(openStart).StartsWith("<!--", StringComparison.Ordinal)
+                    ? SkipUntil(xml, openStart + 4, "-->")
+                    : SkipUntil(xml, openStart + 2, ">");
+                continue;
+            }
+
+            var nameStart = openStart + 1;
+            var nameEnd = nameStart;
+            while (nameEnd < xml.Length && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '/' && xml[nameEnd] != '>')
+            {
+                nameEnd++;
+            }
+
+            if (nameEnd == nameStart)
+            {
+                return false;
+            }
+
+            localName = LocalName(xml[nameStart..nameEnd]);
+            var openEnd = xml.IndexOf('>', nameEnd);
+            if (openEnd < 0)
+            {
+                return false;
+            }
+
+            if (IsSelfClosing(xml, openEnd))
+            {
+                next = openEnd + 1;
+                return true;
+            }
+
+            var closeStart = FindCloseTag(xml, localName, openEnd + 1);
+            if (closeStart < 0)
+            {
+                return false;
+            }
+
+            var closeEnd = xml.IndexOf('>', closeStart);
+            if (closeEnd < 0)
+            {
+                return false;
+            }
+
+            content = xml[(openEnd + 1)..closeStart];
+            next = closeEnd + 1;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static int FindCloseTag(string xml, string localName, int start)
+    {
+        var position = start;
+        var depth = 1;
+        while (position < xml.Length)
+        {
+            var lt = xml.IndexOf('<', position);
+            if (lt < 0 || lt + 1 >= xml.Length)
+            {
+                return -1;
+            }
+
+            var marker = xml[lt + 1];
+            if (marker == '?')
+            {
+                position = SkipUntil(xml, lt + 2, "?>");
+                continue;
+            }
+
+            if (marker == '!')
+            {
+                position = xml.AsSpan(lt).StartsWith("<!--", StringComparison.Ordinal)
+                    ? SkipUntil(xml, lt + 4, "-->")
+                    : SkipUntil(xml, lt + 2, ">");
+                continue;
+            }
+
+            var isClose = marker == '/';
+            var nameStart = isClose ? lt + 2 : lt + 1;
+            var nameEnd = nameStart;
+            while (nameEnd < xml.Length && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '/' && xml[nameEnd] != '>')
+            {
+                nameEnd++;
+            }
+
+            var gt = xml.IndexOf('>', nameEnd);
+            if (gt < 0)
+            {
+                return -1;
+            }
+
+            var tagName = LocalName(xml[nameStart..nameEnd]);
+            if (string.Equals(tagName, localName, StringComparison.Ordinal))
+            {
+                if (isClose)
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        return lt;
+                    }
+                }
+                else if (!IsSelfClosing(xml, gt))
+                {
+                    depth++;
+                }
+            }
+
+            position = gt + 1;
+        }
+
+        return -1;
+    }
+
+    private static int SkipUntil(string xml, int start, string marker)
+    {
+        var end = xml.IndexOf(marker, start, StringComparison.Ordinal);
+        return end < 0 ? xml.Length : end + marker.Length;
+    }
+
+    private static bool IsSelfClosing(string xml, int openEnd)
+    {
+        var index = openEnd - 1;
+        while (index >= 0 && char.IsWhiteSpace(xml[index]))
+        {
+            index--;
+        }
+
+        return index >= 0 && xml[index] == '/';
+    }
+
+    private static string LocalName(string name)
+    {
+        var separator = name.IndexOf(':', StringComparison.Ordinal);
+        return separator < 0 ? name : name[(separator + 1)..];
+    }
+
+    private static string DecodeXml(string value)
+    {
+        return value
+            .Replace("&lt;", "<", StringComparison.Ordinal)
+            .Replace("&gt;", ">", StringComparison.Ordinal)
+            .Replace("&quot;", "\"", StringComparison.Ordinal)
+            .Replace("&apos;", "'", StringComparison.Ordinal)
+            .Replace("&amp;", "&", StringComparison.Ordinal);
     }
 }

@@ -50,6 +50,9 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.AddSingleton<IErasureCodingProfileStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IMetadataMaintenanceStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IStorageMaintenanceOperations>(services => services.GetRequiredService<XlFsStore>());
+        services.AddSingleton<IReplicationStore>(services => services.GetRequiredService<XlFsStore>());
+        services.AddSingleton<IObjectReplicationClient, HttpObjectReplicationClient>();
+        services.AddSingleton<ReplicationWorkerService>();
         services.AddSingleton<IObjectPlacementPlanner>(
             _ => new DeterministicObjectPlacementPlanner(configuration["Means:Cluster:PlacementSeed"] ?? "means-v1"));
         services.AddSingleton<IBackgroundTaskRegistry, BackgroundTaskRegistry>();

@@ -14,6 +14,7 @@ internal static class S3RequestRouter
         S3Address address,
         string region,
         IObjectStore store,
+        IReplicationStore replicationStore,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
@@ -27,12 +28,12 @@ internal static class S3RequestRouter
         S3RequestParser.ValidateBucketName(address.BucketName);
         if (address.ObjectKey is null)
         {
-            await S3BucketEndpoint.HandleAsync(context, address.BucketName, region, store, authorizer, cancellationToken);
+            await S3BucketEndpoint.HandleAsync(context, address.BucketName, region, store, replicationStore, authorizer, cancellationToken);
             return;
         }
 
         S3RequestParser.ValidateObjectKey(address.ObjectKey);
-        await S3ObjectEndpoint.HandleAsync(context, address.BucketName, address.ObjectKey, store, consoleStore, authorizer, cancellationToken);
+        await S3ObjectEndpoint.HandleAsync(context, address.BucketName, address.ObjectKey, store, replicationStore, consoleStore, authorizer, cancellationToken);
     }
 
     private static async Task DispatchServiceAsync(
