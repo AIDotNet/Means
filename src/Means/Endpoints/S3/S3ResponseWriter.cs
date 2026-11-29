@@ -17,6 +17,21 @@ internal static class S3ResponseWriter
         context.Response.Headers["x-amz-id-2"] = S3RequestIds.New() + S3RequestIds.New();
     }
 
+    public static void WriteEncryptionHeaders(HttpContext context, string? serverSideEncryption, string? kmsKeyId)
+    {
+        if (string.IsNullOrWhiteSpace(serverSideEncryption))
+        {
+            return;
+        }
+
+        context.Response.Headers["x-amz-server-side-encryption"] = serverSideEncryption;
+        if (string.Equals(serverSideEncryption, ServerSideEncryptionAlgorithms.AwsKms, StringComparison.Ordinal)
+            && !string.IsNullOrWhiteSpace(kmsKeyId))
+        {
+            context.Response.Headers["x-amz-server-side-encryption-aws-kms-key-id"] = kmsKeyId;
+        }
+    }
+
     public static async Task WriteXmlAsync(HttpContext context, int statusCode, string xml, CancellationToken cancellationToken)
     {
         context.Response.StatusCode = statusCode;
@@ -298,6 +313,8 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
         }
+
+        WriteEncryptionHeaders(context, info.ServerSideEncryption, info.KmsKeyId);
     }
 
     private static bool TryWriteConditionalResponse(HttpContext context, ObjectInfo info, bool headOnly)

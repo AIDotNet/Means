@@ -8,6 +8,7 @@ namespace Means.Infrastructure.XlFs;
 
 public sealed partial class XlFsStore : IObjectStore,
     IAccessKeyStore,
+    IBucketEncryptionStore,
     IBucketPolicyRepository,
     IConsoleStore,
     IClusterStore,
@@ -22,6 +23,7 @@ public sealed partial class XlFsStore : IObjectStore,
     private readonly XlFsOptions _options;
     private readonly IObjectPlacementPlanner _placementPlanner;
     private readonly IClusterShardTransport _shardTransport;
+    private IServerSideEncryptionProvider? _encryptionProvider;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private bool _initialized;
     private MeansLogDb? _db;
@@ -29,19 +31,21 @@ public sealed partial class XlFsStore : IObjectStore,
     private long _auditId;
 
     public XlFsStore(IOptions<XlFsOptions> options)
-        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance)
+        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null)
     {
     }
 
     public XlFsStore(
         IOptions<XlFsOptions> options,
         IObjectPlacementPlanner placementPlanner,
-        IClusterShardTransport shardTransport)
+        IClusterShardTransport shardTransport,
+        IServerSideEncryptionProvider? encryptionProvider = null)
     {
         _options = options.Value;
         _options.ObjectsPath = ResolvePath(_options.ObjectsPath);
         _placementPlanner = placementPlanner;
         _shardTransport = shardTransport;
+        _encryptionProvider = encryptionProvider;
     }
 
     public async ValueTask DisposeAsync()
@@ -102,6 +106,9 @@ public sealed partial class XlFsStore : IObjectStore,
                 Path.Combine(_disks[0].RootPath, ".means.sys", "meta"),
                 cancellationToken,
                 _options.MetaSyncMode);
+            _encryptionProvider ??= new ChunkedAesGcmEncryptionProvider(
+                new LocalKmsKeyProvider(
+                    fallbackKeyFilePath: Path.Combine(_disks[0].RootPath, ".means.sys", "meta", "kms-master.key")));
             await EnsureBootstrapAccessKeyAsync(cancellationToken);
 
             _initialized = true;
@@ -474,7 +481,9 @@ public sealed partial class XlFsStore : IObjectStore,
             record.Metadata,
             record.CacheControl,
             record.ContentDisposition,
-            string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId);
+            string.IsNullOrWhiteSpace(record.VersionId) ? null : record.VersionId,
+            record.Encryption?.Algorithm,
+            record.Encryption?.KmsKeyId);
     }
 
     private ErasureCodingProfile DefaultEcProfile()
@@ -494,6 +503,9 @@ public sealed partial class XlFsStore : IObjectStore,
     private int ReadQuorum => _options.ReadQuorum > 0 ? _options.ReadQuorum : 1;
 
     private MeansLogDb Db => _db ?? throw new InvalidOperationException("XlFs store is not initialized.");
+
+    private IServerSideEncryptionProvider EncryptionProvider =>
+        _encryptionProvider ?? throw new InvalidOperationException("XlFs store encryption provider is not initialized.");
 
     private static IReadOnlyDictionary<string, string> NormalizeMetadata(IReadOnlyDictionary<string, string> metadata)
     {

@@ -28,7 +28,8 @@ public sealed record XlObjectManifest(
     IReadOnlyDictionary<string, string> Metadata,
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    ObjectEncryptionMetadata? Encryption = null);
 
 public sealed record XlErasureInfo(
     string Algorithm,
@@ -44,7 +45,8 @@ public sealed record XlPartManifest(
     long Size,
     string ETag,
     string ChecksumSha256,
-    IReadOnlyList<XlShardManifest> Shards);
+    IReadOnlyList<XlShardManifest> Shards,
+    ObjectEncryptionMetadata? Encryption = null);
 
 public sealed record XlShardManifest(
     string DiskId,
@@ -66,7 +68,8 @@ public sealed record XlObjectRecord(
     IReadOnlyDictionary<string, string> Metadata,
     IReadOnlyDictionary<string, string> Tags,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    ObjectEncryptionMetadata? Encryption = null);
 
 public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt);
 
@@ -78,7 +81,9 @@ public sealed record XlMultipartUploadRecord(
     DateTimeOffset InitiatedAt,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);
 
 public sealed record XlMultipartPartRecord(
     string BucketName,
@@ -93,7 +98,8 @@ public sealed record XlMultipartPartRecord(
     string ChecksumSha256,
     IReadOnlyList<XlShardManifest> Shards,
     XlErasureInfo? Erasure,
-    int FailedShardCount);
+    int FailedShardCount,
+    ObjectEncryptionMetadata? Encryption = null);
 
 public sealed record XlHealRecord(
     string BucketName,
@@ -148,11 +154,13 @@ public sealed record XlRequestMetricAggregate(
 [JsonSerializable(typeof(XlRequestMetricAggregate))]
 [JsonSerializable(typeof(AuditEntry))]
 [JsonSerializable(typeof(BucketCorsConfiguration))]
+[JsonSerializable(typeof(BucketEncryptionConfiguration))]
 [JsonSerializable(typeof(BucketLifecycleConfiguration))]
 [JsonSerializable(typeof(BucketNotificationConfiguration))]
 [JsonSerializable(typeof(BucketSettings))]
 [JsonSerializable(typeof(ClusterNodeInfo))]
 [JsonSerializable(typeof(ErasureCodingProfile))]
+[JsonSerializable(typeof(ObjectEncryptionMetadata))]
 [JsonSerializable(typeof(StorageClusterInfo))]
 [JsonSerializable(typeof(SystemSettings))]
 [JsonSerializable(typeof(Dictionary<string, string>))]

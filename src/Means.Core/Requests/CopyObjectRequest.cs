@@ -14,4 +14,6 @@ public sealed record CopyObjectRequest(
     string MetadataDirective,
     string? ContentType,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);

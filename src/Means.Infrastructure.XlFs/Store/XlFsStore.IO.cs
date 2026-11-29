@@ -702,6 +702,71 @@ public sealed partial class XlFsStore
         }
     }
 
+    private async Task<Stream> OpenEncryptedErasureCodedMultipartObjectAsync(
+        ObjectInfo info,
+        XlObjectManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(TempPath("probe.tmp"))!);
+        var plaintextTempPath = TempPath(Guid.NewGuid().ToString("N") + ".ec.dec.read.tmp");
+        try
+        {
+            await using (var plaintextOutput = new FileStream(
+                plaintextTempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                XlStreamBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
+            {
+                foreach (var part in manifest.Parts.OrderBy(part => part.PartNumber))
+                {
+                    if (part.Encryption is null)
+                    {
+                        await ReconstructErasureCodedPartToStreamAsync(info, manifest, part, plaintextOutput, cancellationToken);
+                        continue;
+                    }
+
+                    var partCipherPath = TempPath(Guid.NewGuid().ToString("N") + ".ec.part.tmp");
+                    try
+                    {
+                        await ReconstructErasureCodedPartAsync(info, manifest, part, partCipherPath, cancellationToken);
+                        await using var cipherStream = new FileStream(
+                            partCipherPath,
+                            FileMode.Open,
+                            FileAccess.Read,
+                            FileShare.Read,
+                            XlStreamBufferSize,
+                            FileOptions.Asynchronous | FileOptions.SequentialScan);
+                        await using var decryptStream = await EncryptionProvider.CreateDecryptStreamAsync(
+                            cipherStream,
+                            part.Encryption,
+                            leaveOpen: true,
+                            cancellationToken);
+                        await decryptStream.CopyToAsync(plaintextOutput, XlStreamBufferSize, cancellationToken);
+                    }
+                    finally
+                    {
+                        DeleteFileQuietly(partCipherPath);
+                    }
+                }
+            }
+
+            return new FileStream(
+                plaintextTempPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                XlStreamBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
+        }
+        catch
+        {
+            DeleteFileQuietly(plaintextTempPath);
+            throw;
+        }
+    }
+
     private async Task ReconstructErasureCodedMultipartObjectAsync(
         ObjectInfo info,
         XlObjectManifest manifest,
@@ -1692,6 +1757,325 @@ public sealed partial class XlFsStore
             _current = null;
             _segmentIndex++;
             _segmentOffset = 0;
+        }
+    }
+
+    /// <summary>
+    /// Seekable read-only file stream that defers opening the underlying file descriptor until the first read.
+    /// Allows multipart decrypt streams to validate DEKs up front without holding all part files open at once.
+    /// </summary>
+    private sealed class LazyFileReadStream(string path, long length) : Stream
+    {
+        private FileStream? _inner;
+        private long _position;
+        private bool _disposed;
+
+        public override bool CanRead => !_disposed;
+
+        public override bool CanSeek => !_disposed;
+
+        public override bool CanWrite => false;
+
+        public override long Length => length;
+
+        public override long Position
+        {
+            get => _position;
+            set => Seek(value, SeekOrigin.Begin);
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var stream = EnsureOpen();
+            var read = stream.Read(buffer, offset, count);
+            _position += read;
+            return read;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var stream = EnsureOpen();
+            var read = await stream.ReadAsync(buffer, cancellationToken);
+            _position += read;
+            return read;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var target = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                SeekOrigin.End => length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            if (target < 0)
+            {
+                throw new IOException("Cannot seek before the beginning of the stream.");
+            }
+
+            _position = Math.Min(target, length);
+            if (_inner is not null)
+            {
+                _inner.Seek(_position, SeekOrigin.Begin);
+            }
+
+            return _position;
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed && disposing)
+            {
+                _disposed = true;
+                _inner?.Dispose();
+                _inner = null;
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                if (_inner is not null)
+                {
+                    await _inner.DisposeAsync();
+                    _inner = null;
+                }
+            }
+
+            GC.SuppressFinalize(this);
+        }
+
+        private FileStream EnsureOpen()
+        {
+            if (_inner is not null)
+            {
+                return _inner;
+            }
+
+            _inner = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                XlStreamBufferSize,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (_position > 0)
+            {
+                _inner.Seek(_position, SeekOrigin.Begin);
+            }
+
+            return _inner;
+        }
+    }
+
+    /// <summary>
+    /// Seekable composite stream over multiple ordered part streams (e.g., per-part decrypting streams).
+    /// Supports Range GET seeking across multipart part boundaries in O(P) / O(1) without buffering.
+    /// </summary>
+    private sealed class XlCompositeStream : Stream
+    {
+        private readonly IReadOnlyList<Stream> _parts;
+        private readonly long _length;
+        private int _partIndex;
+        private long _partOffset;
+        private long _position;
+        private bool _disposed;
+
+        public XlCompositeStream(IReadOnlyList<Stream> parts)
+        {
+            _parts = parts;
+            _length = parts.Sum(part => part.Length);
+        }
+
+        public override bool CanRead => !_disposed;
+
+        public override bool CanSeek => !_disposed && _parts.All(part => part.CanSeek);
+
+        public override bool CanWrite => false;
+
+        public override long Length => _length;
+
+        public override long Position
+        {
+            get => _position;
+            set => Seek(value, SeekOrigin.Begin);
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (count == 0)
+            {
+                return 0;
+            }
+
+            while (_partIndex < _parts.Count)
+            {
+                var current = _parts[_partIndex];
+                if (current.Position != _partOffset)
+                {
+                    current.Seek(_partOffset, SeekOrigin.Begin);
+                }
+
+                var max = (int)Math.Min(count, current.Length - _partOffset);
+                if (max <= 0)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                    continue;
+                }
+
+                var read = current.Read(buffer, offset, max);
+                if (read == 0)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                    continue;
+                }
+
+                _position += read;
+                _partOffset += read;
+                if (_partOffset >= current.Length)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                }
+
+                return read;
+            }
+
+            return 0;
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (buffer.Length == 0)
+            {
+                return 0;
+            }
+
+            while (_partIndex < _parts.Count)
+            {
+                var current = _parts[_partIndex];
+                if (current.Position != _partOffset)
+                {
+                    current.Seek(_partOffset, SeekOrigin.Begin);
+                }
+
+                var max = (int)Math.Min(buffer.Length, current.Length - _partOffset);
+                if (max <= 0)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                    continue;
+                }
+
+                var read = await current.ReadAsync(buffer[..max], cancellationToken);
+                if (read == 0)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                    continue;
+                }
+
+                _position += read;
+                _partOffset += read;
+                if (_partOffset >= current.Length)
+                {
+                    _partIndex++;
+                    _partOffset = 0;
+                }
+
+                return read;
+            }
+
+            return 0;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var target = origin switch
+            {
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => _position + offset,
+                SeekOrigin.End => _length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            if (target < 0)
+            {
+                throw new IOException("Cannot seek before the beginning of the stream.");
+            }
+
+            _position = Math.Min(target, _length);
+            _partIndex = 0;
+            var remaining = _position;
+            while (_partIndex < _parts.Count && remaining >= _parts[_partIndex].Length)
+            {
+                remaining -= _parts[_partIndex].Length;
+                _partIndex++;
+            }
+
+            _partOffset = remaining;
+            if (_partIndex < _parts.Count)
+            {
+                _parts[_partIndex].Seek(_partOffset, SeekOrigin.Begin);
+            }
+
+            return _position;
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (!_disposed && disposing)
+            {
+                _disposed = true;
+                foreach (var part in _parts)
+                {
+                    part.Dispose();
+                }
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (!_disposed)
+            {
+                _disposed = true;
+                foreach (var part in _parts)
+                {
+                    await part.DisposeAsync();
+                }
+            }
+
+            GC.SuppressFinalize(this);
         }
     }
 }

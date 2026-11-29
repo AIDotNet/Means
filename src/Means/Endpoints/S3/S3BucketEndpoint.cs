@@ -17,7 +17,6 @@ internal static class S3BucketEndpoint
     [
         "accelerate",
         "analytics",
-        "encryption",
         "intelligent-tiering",
         "inventory",
         "logging",
@@ -36,6 +35,7 @@ internal static class S3BucketEndpoint
         string bucketName,
         string region,
         IObjectStore store,
+        IBucketEncryptionStore encryptionStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
@@ -43,6 +43,12 @@ internal static class S3BucketEndpoint
         if (context.Request.Query.ContainsKey("versioning"))
         {
             await HandleVersioningAsync(context, bucketName, store, authorizer, cancellationToken);
+            return;
+        }
+
+        if (context.Request.Query.ContainsKey("encryption"))
+        {
+            await HandleEncryptionAsync(context, bucketName, encryptionStore, authorizer, cancellationToken);
             return;
         }
 
@@ -322,6 +328,45 @@ internal static class S3BucketEndpoint
         }
 
         throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported versioning operation.", 400);
+    }
+
+    private static async Task HandleEncryptionAsync(
+        HttpContext context,
+        string bucketName,
+        IBucketEncryptionStore encryptionStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        if (HttpMethods.IsGet(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.GetBucketEncryption, bucketName, null, requireAuthenticated: false, cancellationToken);
+            var encryption = await encryptionStore.GetBucketEncryptionAsync(bucketName, cancellationToken)
+                ?? throw new MeansException(
+                    MeansErrorCodes.ServerSideEncryptionConfigurationNotFoundError,
+                    "The server side encryption configuration was not found.",
+                    404);
+            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.BucketEncryption(encryption), cancellationToken);
+            return;
+        }
+
+        if (HttpMethods.IsPut(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutBucketEncryption, bucketName, null, requireAuthenticated: true, cancellationToken);
+            var configuration = await S3RequestParser.ParseBucketEncryptionAsync(context.Request.Body, cancellationToken);
+            await encryptionStore.PutBucketEncryptionAsync(bucketName, configuration, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            return;
+        }
+
+        if (HttpMethods.IsDelete(context.Request.Method))
+        {
+            await authorizer.AuthorizeAsync(context, S3Actions.PutBucketEncryption, bucketName, null, requireAuthenticated: true, cancellationToken);
+            await encryptionStore.DeleteBucketEncryptionAsync(bucketName, cancellationToken);
+            context.Response.StatusCode = StatusCodes.Status204NoContent;
+            return;
+        }
+
+        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported encryption operation.", 400);
     }
 
     private static async Task HandleLifecycleAsync(

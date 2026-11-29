@@ -45,7 +45,10 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.BucketNotEmpty, "Bucket is not empty.", 409);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Bucket(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([
+            new LogDbMutation(Keys.Bucket(bucketName), null, true),
+            new LogDbMutation(Keys.BucketEncryption(bucketName), null, true)
+        ], cancellationToken);
     }
 
     public async Task<ListObjectsResult> ListObjectsAsync(
@@ -294,24 +297,59 @@ public sealed partial class XlFsStore
     public async Task<ObjectInfo> PutObjectAsync(PutObjectRequest request, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(request.BucketName, cancellationToken);
+        var encryptionTarget = await ResolveEncryptionTargetAsync(
+            request.BucketName,
+            request.ServerSideEncryption,
+            request.KmsKeyId,
+            cancellationToken);
         var objectId = Guid.NewGuid().ToString("N");
         var tempPath = TempPath(objectId + ".put.tmp");
         Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
         try
         {
-            var hash = await WriteTempObjectAsync(request.Content, tempPath, cancellationToken);
+            string etag;
+            string checksum;
+            long plaintextLength;
+            long storedLength;
+            ObjectEncryptionMetadata? encryption = null;
+
+            if (encryptionTarget is not null)
+            {
+                var encrypted = await WriteEncryptedTempObjectAsync(
+                    request.Content,
+                    tempPath,
+                    encryptionTarget.Value.Algorithm,
+                    encryptionTarget.Value.KmsKeyId,
+                    cancellationToken);
+                etag = encrypted.PlaintextETag;
+                checksum = encrypted.CiphertextSha256;
+                plaintextLength = encrypted.Metadata.PlaintextLength;
+                storedLength = encrypted.Metadata.CiphertextLength;
+                encryption = encrypted.Metadata;
+            }
+            else
+            {
+                var hash = await WriteTempObjectAsync(request.Content, tempPath, cancellationToken);
+                etag = hash.ETag;
+                checksum = hash.ChecksumSha256;
+                plaintextLength = hash.Length;
+                storedLength = hash.Length;
+            }
+
             return await CommitObjectFromFileAsync(
                 request.BucketName,
                 request.Key,
                 objectId,
                 tempPath,
-                hash.ETag,
-                hash.ChecksumSha256,
-                hash.Length,
+                etag,
+                checksum,
+                plaintextLength,
+                storedLength,
                 string.IsNullOrWhiteSpace(request.ContentType) ? "application/octet-stream" : request.ContentType,
                 NormalizeMetadata(request.Metadata),
                 request.CacheControl,
                 request.ContentDisposition,
+                encryption,
                 cancellationToken);
         }
         finally
@@ -329,9 +367,35 @@ public sealed partial class XlFsStore
     {
         var info = await HeadObjectAsync(bucketName, key, versionId, cancellationToken);
         var manifest = await ReadManifestAsync(info, cancellationToken);
+        var isEncrypted = manifest.Encryption is not null || manifest.Parts.Any(part => part.Encryption is not null);
         if (IsReedSolomonErasure(manifest))
         {
-            return new ObjectData(info, await OpenErasureCodedObjectAsync(info, manifest, cancellationToken));
+            if (!isEncrypted)
+            {
+                return new ObjectData(info, await OpenErasureCodedObjectAsync(info, manifest, cancellationToken));
+            }
+
+            if (manifest.Parts.Count == 1)
+            {
+                var partEncryption = manifest.Parts[0].Encryption ?? manifest.Encryption!;
+                var cipherStream = await OpenErasureCodedObjectAsync(info, manifest, cancellationToken);
+                try
+                {
+                    var decrypted = await EncryptionProvider.CreateDecryptStreamAsync(
+                        cipherStream,
+                        partEncryption,
+                        leaveOpen: false,
+                        cancellationToken);
+                    return new ObjectData(info, decrypted);
+                }
+                catch
+                {
+                    await cipherStream.DisposeAsync();
+                    throw;
+                }
+            }
+
+            return new ObjectData(info, await OpenEncryptedErasureCodedMultipartObjectAsync(info, manifest, cancellationToken));
         }
 
         if (manifest.Parts.Count == 1)
@@ -347,7 +411,26 @@ public sealed partial class XlFsStore
 
                 if (opened.Stream is not null)
                 {
-                    return new ObjectData(info, opened.Stream, opened.Path);
+                    if (!isEncrypted)
+                    {
+                        return new ObjectData(info, opened.Stream, opened.Path);
+                    }
+
+                    var partEncryption = manifest.Parts[0].Encryption ?? manifest.Encryption!;
+                    try
+                    {
+                        var decrypted = await EncryptionProvider.CreateDecryptStreamAsync(
+                            opened.Stream,
+                            partEncryption,
+                            leaveOpen: false,
+                            cancellationToken);
+                        return new ObjectData(info, decrypted);
+                    }
+                    catch
+                    {
+                        await opened.Stream.DisposeAsync();
+                        throw;
+                    }
                 }
             }
 
@@ -356,7 +439,8 @@ public sealed partial class XlFsStore
         }
 
         var segments = new List<ShardReadSegment>(manifest.Parts.Count);
-        foreach (var part in manifest.Parts.OrderBy(part => part.PartNumber))
+        var orderedParts = manifest.Parts.OrderBy(part => part.PartNumber).ToArray();
+        foreach (var part in orderedParts)
         {
             var resolved = false;
             foreach (var shard in part.Shards.OrderBy(shard => shard.SetIndex))
@@ -383,7 +467,50 @@ public sealed partial class XlFsStore
             }
         }
 
-        return new ObjectData(info, new XlCompositeReadStream(segments));
+        if (!isEncrypted)
+        {
+            return new ObjectData(info, new XlCompositeReadStream(segments));
+        }
+
+        var partStreams = new List<Stream>(orderedParts.Length);
+        try
+        {
+            for (var index = 0; index < orderedParts.Length; index++)
+            {
+                var part = orderedParts[index];
+                var segment = segments[index];
+                Stream baseStream = new LazyFileReadStream(segment.Path, segment.Length);
+                if (part.Encryption is not null)
+                {
+                    try
+                    {
+                        baseStream = await EncryptionProvider.CreateDecryptStreamAsync(
+                            baseStream,
+                            part.Encryption,
+                            leaveOpen: false,
+                            cancellationToken);
+                    }
+                    catch
+                    {
+                        await baseStream.DisposeAsync();
+                        throw;
+                    }
+                }
+
+                partStreams.Add(baseStream);
+            }
+
+            return new ObjectData(info, new XlCompositeStream(partStreams));
+        }
+        catch
+        {
+            foreach (var stream in partStreams)
+            {
+                await stream.DisposeAsync();
+            }
+
+            throw;
+        }
     }
 
     public Task<ObjectInfo> HeadObjectAsync(string bucketName, string key, CancellationToken cancellationToken)
@@ -526,7 +653,9 @@ public sealed partial class XlFsStore
             string.IsNullOrWhiteSpace(request.ContentType) ? source.Info.ContentType : request.ContentType,
             replace ? request.Metadata : source.Info.Metadata,
             replace ? request.CacheControl : request.CacheControl ?? source.Info.CacheControl,
-            replace ? request.ContentDisposition : request.ContentDisposition ?? source.Info.ContentDisposition), cancellationToken);
+            replace ? request.ContentDisposition : request.ContentDisposition ?? source.Info.ContentDisposition,
+            ServerSideEncryption: request.ServerSideEncryption,
+            KmsKeyId: request.KmsKeyId), cancellationToken);
     }
 
     private async Task<ObjectInfo> CommitObjectFromFileAsync(
@@ -536,11 +665,13 @@ public sealed partial class XlFsStore
         string sourcePath,
         string etag,
         string checksum,
-        long length,
+        long plaintextLength,
+        long storedLength,
         string contentType,
         IReadOnlyDictionary<string, string> metadata,
         string? cacheControl,
         string? contentDisposition,
+        ObjectEncryptionMetadata? encryption,
         CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
@@ -548,7 +679,7 @@ public sealed partial class XlFsStore
             bucketName,
             objectId,
             sourcePath,
-            length,
+            storedLength,
             cancellationToken);
         var shards = erasureWrite?.Shards
             ?? await WriteFullCopyShardsAsync(
@@ -557,7 +688,7 @@ public sealed partial class XlFsStore
                 objectId,
                 sourcePath,
                 setIndex => ObjectRelativePath(bucketName, objectId, setIndex),
-                length,
+                storedLength,
                 checksum,
                 "Insufficient online disks for write quorum.",
                 cancellationToken);
@@ -566,7 +697,7 @@ public sealed partial class XlFsStore
         var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
         var versionId = isVersioned ? objectId : string.Empty;
 
-        var record = new XlObjectRecord(bucketName, key, versionId, objectId, etag, length, contentType, now, false, metadata, new Dictionary<string, string>(), cacheControl, contentDisposition);
+        var record = new XlObjectRecord(bucketName, key, versionId, objectId, etag, plaintextLength, contentType, now, false, metadata, new Dictionary<string, string>(), cacheControl, contentDisposition, encryption);
         var manifest = new XlObjectManifest(
             FormatVersion,
             bucketName,
@@ -574,16 +705,17 @@ public sealed partial class XlFsStore
             versionId,
             objectId,
             etag,
-            length,
+            plaintextLength,
             contentType,
             now,
             false,
             erasureWrite?.Erasure ?? new XlErasureInfo(FullCopyAlgorithm, Math.Max(1, _options.ErasureDataShards), Math.Max(0, _options.ErasureParityShards), 128 * 1024, WriteQuorum, ReadQuorum),
-            [new XlPartManifest(1, "part.0", length, etag, checksum, shards)],
+            [new XlPartManifest(1, "part.0", storedLength, etag, checksum, shards, encryption)],
             metadata,
             new Dictionary<string, string>(),
             cacheControl,
-            contentDisposition);
+            contentDisposition,
+            encryption);
         try
         {
             await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken);

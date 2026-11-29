@@ -10,4 +10,6 @@ public sealed record InitiateMultipartUploadRequest(
     string ContentType,
     IReadOnlyDictionary<string, string> Metadata,
     string? CacheControl,
-    string? ContentDisposition);
+    string? ContentDisposition,
+    string? ServerSideEncryption = null,
+    string? KmsKeyId = null);
