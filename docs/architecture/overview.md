@@ -31,6 +31,7 @@ Means 的主服务在 `src/Means`，通过 ASP.NET Core 同时承载 S3-compatib
 - `Means:Storage` -> `XlFsOptions`
 - `Means:Cluster` -> `ClusterOptions`
 - `Means:Console` -> `ConsoleOptions`
+- `Means:Network` -> `NetworkOptions`
 - `Means:RequestLimits` -> `RequestLimitsOptions`
 - `Means:RateLimits` -> `MeansRateLimitOptions`
 - `Means:Telemetry` -> `TelemetryOptions`

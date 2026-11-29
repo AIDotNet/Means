@@ -24,6 +24,9 @@ public sealed class AwsChunkedStream : Stream
     private bool _finished;
     private long _decodedLength;
 
+    private readonly int _bufferCapacity;
+    private bool _disposed;
+
     /// <param name="inner">The framed request body.</param>
     /// <param name="expectedDecodedLength">
     /// The payload size the client declared through <c>x-amz-decoded-content-length</c>. When
@@ -36,7 +39,8 @@ public sealed class AwsChunkedStream : Stream
     {
         _inner = inner ?? throw new ArgumentNullException(nameof(inner));
         _expectedDecodedLength = expectedDecodedLength;
-        _buffer = new byte[Math.Max(bufferSize, 1024)];
+        _bufferCapacity = Math.Max(bufferSize, 1024);
+        _buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(_bufferCapacity);
     }
 
     /// <summary>Total number of payload bytes produced so far.</summary>
@@ -298,7 +302,7 @@ public sealed class AwsChunkedStream : Stream
                 _bufferEnd = remaining;
             }
 
-            var read = await _inner.ReadAsync(_buffer.AsMemory(_bufferEnd), cancellationToken);
+            var read = await _inner.ReadAsync(_buffer.AsMemory(_bufferEnd, _bufferCapacity - _bufferEnd), cancellationToken);
             if (read == 0)
             {
                 return _bufferEnd - _bufferStart >= minimumBytes;
@@ -308,6 +312,17 @@ public sealed class AwsChunkedStream : Stream
         }
 
         return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_disposed)
+        {
+            _disposed = true;
+            System.Buffers.ArrayPool<byte>.Shared.Return(_buffer);
+        }
+
+        base.Dispose(disposing);
     }
 
     private static MeansException MalformedChunkedBody()

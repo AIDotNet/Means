@@ -39,9 +39,30 @@ Means configuration lives in `src/Means/appsettings.json` and can be overridden 
 | `Means:RateLimits:Enabled` | `true` | fixed-window API rate limits |
 | `Means:RateLimits:S3PermitLimit` | `1200` | S3 requests per window |
 
+## Console login protection
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `Means:Console:MaxFailedAttemptsPerIp` | `10` | failed logins per source IP inside the window before lockout |
+| `Means:Console:MaxFailedAttemptsPerUser` | `20` | failed logins per user name before lockout; stops distributed attempts that rotate IPs |
+| `Means:Console:FailureWindowMinutes` | `15` | sliding window for failed-attempt counters |
+| `Means:Console:InitialLockoutSeconds` | `30` | first lockout duration; every further failure doubles it |
+| `Means:Console:MaxLockoutSeconds` | `900` | upper bound for exponential lockout |
+| `Means:Console:FailedAuthenticationDelayMilliseconds` | `250` | delay applied to failed credential checks |
+
+## Network (reverse proxy)
+
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `Means:Network:TrustedProxies` | empty | proxy IPs allowed to supply forwarded headers |
+| `Means:Network:TrustedNetworks` | empty | CIDR ranges allowed to supply forwarded headers |
+| `Means:Network:TrustAllProxies` | `false` | trust all forwarded headers; only behind a trusted edge proxy |
+
+Forwarded headers are ignored unless a trusted proxy or network is configured. This prevents clients from spoofing `X-Forwarded-For` to bypass login rate limits and lockouts.
+
 ## Console and Telemetry
 
-Replace `Means:Console:AdminUser`, `Means:Console:AdminPassword`, `Means:Storage:DefaultAccessKey`, and `Means:Storage:DefaultSecretKey` before production use. Enable OpenTelemetry with `Means:Telemetry:Enabled=true` and set `Means:Telemetry:OtlpEndpoint` when exporting traces.
+Replace `Means:Console:AdminUser`, `Means:Console:AdminPassword`, `Means:Storage:DefaultAccessKey`, and `Means:Storage:DefaultSecretKey` before production use. Outside Development, startup rejects default credentials, passwords shorter than 12 characters, and passwords equal to the user name. Enable OpenTelemetry with `Means:Telemetry:Enabled=true` and set `Means:Telemetry:OtlpEndpoint` when exporting traces.
 
 ## Bootstrap access key
 

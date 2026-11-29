@@ -59,13 +59,16 @@ http://localhost:5183  means-node3
 
 生产环境必须：
 
-- 替换 `Means:Console:AdminUser` 和 `Means:Console:AdminPassword`。
+- 替换 `Means:Console:AdminUser` 和 `Means:Console:AdminPassword`，并确保密码至少 12 个字符且不等于用户名。
 - 替换 `Means:Storage:DefaultAccessKey` 和 `Means:Storage:DefaultSecretKey`。
 - 不在浏览器、前端配置、移动端或公开日志中暴露 SecretKey。
 - 让浏览器上传使用短期 presigned URL 或受控 bucket policy。
 - 限制 `/metrics` 和 Console 的公网访问面。
+- 若部署在反向代理之后，显式配置 `Means:Network:TrustedProxies` 或 `Means:Network:TrustedNetworks`；未配置时转发头会被忽略，客户端无法伪造来源 IP 绕过登录锁定。只有可信边缘代理始终覆盖转发头时才可设置 `Means:Network:TrustAllProxies=true`。
 
-非 Development 环境如果仍使用默认 Console 凭证，服务会拒绝启动。
+非 Development 环境如果仍使用默认 Console 凭证、密码过短或密码与用户名相同，服务会拒绝启动。
+
+Console 登录同时按来源 IP 与用户名做滑动窗口锁定，并采用指数退避与 `Retry-After`。锁定计数保存在进程内；多节点部署时每个节点独立计数，因此还应在边缘层实施限流，并避免直接暴露多个节点入口。
 
 ## Metrics
 

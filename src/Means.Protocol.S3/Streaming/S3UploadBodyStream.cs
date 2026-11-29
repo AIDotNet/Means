@@ -123,6 +123,7 @@ public sealed class S3UploadBodyStream : Stream
         {
             _checksum?.Dispose();
             _md5?.Dispose();
+            _chunked?.Dispose();
         }
 
         base.Dispose(disposing);

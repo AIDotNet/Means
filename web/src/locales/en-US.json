@@ -631,9 +631,11 @@
   "login": {
     "error": {
       "fallback": "Login failed",
+      "rateLimited": "Too many failed sign-in attempts. Try again in {{seconds}} seconds.",
       "title": "Unable to sign in"
     },
     "form": {
+      "cooldown": "Try again in {{seconds}}s",
       "description": "Use the administrator account to enter Means Console.",
       "passwordLabel": "Password",
       "submit": "Sign in",

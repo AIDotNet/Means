@@ -291,12 +291,29 @@ All configuration is in `src/Means/appsettings.json` under the `Means` section.
 | Key | Default | Description |
 |---|---|---|
 | `Means:Console:AdminUser` | `admin` | Admin username |
-| `Means:Console:AdminPassword` | `meansadmin` | Admin password |
+| `Means:Console:AdminPassword` | `meansadmin` | Admin password; minimum 12 characters outside Development |
 | `Means:Console:SessionHours` | `8` | Session duration (hours) |
+| `Means:Console:MaxFailedAttemptsPerIp` | `10` | Failed logins per source IP inside the window before lockout |
+| `Means:Console:MaxFailedAttemptsPerUser` | `20` | Failed logins per user name before lockout; stops distributed attempts that rotate IPs |
+| `Means:Console:FailureWindowMinutes` | `15` | Sliding window used for failed-attempt counters |
+| `Means:Console:InitialLockoutSeconds` | `30` | First lockout duration; every further failure doubles it |
+| `Means:Console:MaxLockoutSeconds` | `900` | Upper bound for exponential lockout |
+| `Means:Console:FailedAuthenticationDelayMilliseconds` | `250` | Artificial delay applied to failed credential checks |
+
+### Network (reverse proxy)
+
+| Key | Default | Description |
+|---|---|---|
+| `Means:Network:TrustedProxies` | *(empty)* | Proxy IP addresses allowed to supply `X-Forwarded-*` headers |
+| `Means:Network:TrustedNetworks` | *(empty)* | CIDR ranges allowed to supply `X-Forwarded-*` headers |
+| `Means:Network:TrustAllProxies` | `false` | Trust all forwarded headers; only enable behind an edge proxy that overwrites them |
+
+`X-Forwarded-For`/`X-Forwarded-Host`/`X-Forwarded-Proto` are ignored unless at least one trusted proxy or network is configured. This prevents clients from spoofing their source address to bypass login rate limits and lockouts. Set `Means:Network:TrustAllProxies=true` only when a trusted edge proxy always overwrites the headers.
 
 ### Important Notes
 
-- **Production security:** The service refuses to start if default console credentials are detected. Always replace `AdminUser`/`AdminPassword` and `DefaultAccessKey`/`DefaultSecretKey` for production.
+- **Production security:** The service refuses to start if default console credentials are detected, if the password is shorter than 12 characters, or if the password equals the user name. Always replace `AdminUser`/`AdminPassword` and `DefaultAccessKey`/`DefaultSecretKey` for production.
+- **Login brute-force protection:** The console login combines per-IP and per-user sliding-window lockouts with exponential backoff, constant-time credential comparison, and a security stamp that invalidates sessions when the password changes. Lockout counters are process-local, so multi-node deployments should also throttle at the edge.
 - **Multipart cleanup:** Background tasks automatically clean up incomplete upload metadata and part files. Frontend cancellation best-effort calls abort, but disk reclamation does not depend on browser request success.
 - **Read verification:** SHA256 verification is off by default on reads. Enable `VerifyChecksumOnRead` for strong verification. Background scrub always checksums.
 - **Rate limiting responses:** Console → JSON `SlowDown`; S3 → XML `SlowDown`; both include `Retry-After` header.

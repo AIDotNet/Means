@@ -493,13 +493,24 @@ export type SystemSettings = {
 export class ApiError extends Error {
   readonly statusCode: number
   readonly code: string
+  readonly retryAfterSeconds: number | null
 
-  constructor(message: string, statusCode: number, code: string) {
+  constructor(message: string, statusCode: number, code: string, retryAfterSeconds: number | null = null) {
     super(message)
     this.name = "ApiError"
     this.statusCode = statusCode
     this.code = code
+    this.retryAfterSeconds = retryAfterSeconds
   }
+}
+
+function parseRetryAfter(value: string | null): number | null {
+  if (!value) {
+    return null
+  }
+
+  const seconds = Number.parseInt(value, 10)
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : null
 }
 
 type RequestOptions = Omit<RequestInit, "body"> & {
@@ -523,6 +534,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   if (!response.ok) {
     const fallback = response.statusText || i18n.t("api.requestFailed")
+    const retryAfterSeconds = parseRetryAfter(response.headers.get("Retry-After"))
     try {
       const payload = (await response.json()) as {
         code?: string
@@ -532,14 +544,15 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       throw new ApiError(
         payload.message ?? fallback,
         payload.statusCode ?? response.status,
-        payload.code ?? "HttpError"
+        payload.code ?? "HttpError",
+        retryAfterSeconds
       )
     } catch (error) {
       if (error instanceof ApiError) {
         throw error
       }
 
-      throw new ApiError(fallback, response.status, "HttpError")
+      throw new ApiError(fallback, response.status, "HttpError", retryAfterSeconds)
     }
   }
 

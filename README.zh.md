@@ -290,12 +290,29 @@ http://localhost:5178/s3/{bucket}/{key}
 | 配置键 | 默认值 | 说明 |
 |---|---|---|
 | `Means:Console:AdminUser` | `admin` | 管理员用户名 |
-| `Means:Console:AdminPassword` | `meansadmin` | 管理员密码 |
+| `Means:Console:AdminPassword` | `meansadmin` | 管理员密码；非 Development 环境最少 12 个字符 |
 | `Means:Console:SessionHours` | `8` | 会话有效时长（小时） |
+| `Means:Console:MaxFailedAttemptsPerIp` | `10` | 窗口内单个来源 IP 允许的失败次数，超过后锁定 |
+| `Means:Console:MaxFailedAttemptsPerUser` | `20` | 单个用户名允许的失败次数，用于阻止轮换 IP 的分布式爆破 |
+| `Means:Console:FailureWindowMinutes` | `15` | 失败次数统计的滑动窗口（分钟） |
+| `Means:Console:InitialLockoutSeconds` | `30` | 首次锁定时长，之后每次失败翻倍 |
+| `Means:Console:MaxLockoutSeconds` | `900` | 指数退避锁定的上限 |
+| `Means:Console:FailedAuthenticationDelayMilliseconds` | `250` | 凭据校验失败时附加的延迟 |
+
+### 网络（反向代理）
+
+| 配置键 | 默认值 | 说明 |
+|---|---|---|
+| `Means:Network:TrustedProxies` | *（空）* | 允许提供 `X-Forwarded-*` 头的代理 IP |
+| `Means:Network:TrustedNetworks` | *（空）* | 允许提供 `X-Forwarded-*` 头的 CIDR 网段 |
+| `Means:Network:TrustAllProxies` | `false` | 信任所有转发头；仅当边缘代理会覆盖这些头时启用 |
+
+除非配置了受信代理或网段，否则 `X-Forwarded-For`/`X-Forwarded-Host`/`X-Forwarded-Proto` 会被忽略。这样客户端无法伪造来源地址来绕过登录限流与锁定。只有可信边缘代理始终覆盖这些头时，才应设置 `Means:Network:TrustAllProxies=true`。
 
 ### 重要说明
 
-- **生产安全：** 服务检测到默认控制台凭据时会拒绝启动。生产环境务必替换 `AdminUser`/`AdminPassword` 及 `DefaultAccessKey`/`DefaultSecretKey`。
+- **生产安全：** 服务检测到默认控制台凭据、密码少于 12 个字符或密码与用户名相同时会拒绝启动。生产环境务必替换 `AdminUser`/`AdminPassword` 及 `DefaultAccessKey`/`DefaultSecretKey`。
+- **登录防爆破：** 控制台登录同时按 IP 与用户名做滑动窗口锁定，并采用指数退避、常量时间凭据比较，以及密码变更后立即使会话失效的安全戳。锁定计数为进程内状态，多节点部署还应在边缘层限流。
 - **分片上传清理：** 后台任务自动清理未完成上传的元数据和 part 文件。前端取消会尽力调用 abort，但磁盘释放不依赖浏览器请求成功。
 - **读取校验：** 默认读取路径不做 SHA256 校验以避免大对象双倍 I/O。开启 `VerifyChecksumOnRead` 启用强校验。后台 scrub 始终进行校验和检查。
 - **限流响应：** Console 返回 JSON `SlowDown`；S3 返回 XML `SlowDown`；均包含 `Retry-After` 头。

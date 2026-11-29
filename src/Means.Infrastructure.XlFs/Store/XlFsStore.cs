@@ -291,6 +291,10 @@ public sealed partial class XlFsStore : IObjectStore,
             PlacementMinFaultDomains(replicaCount));
     }
 
+    private readonly object _diskCapacityRefreshLock = new();
+    private long _lastDiskCapacityRefreshTicks;
+    private static readonly long DiskCapacityRefreshIntervalTicks = TimeSpan.FromSeconds(5).Ticks;
+
     private void RefreshLocalDiskCapacity()
     {
         if (_disks.Count == 0)
@@ -298,28 +302,46 @@ public sealed partial class XlFsStore : IObjectStore,
             return;
         }
 
-        _disks = _disks.Select(disk =>
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        var lastTicks = Interlocked.Read(ref _lastDiskCapacityRefreshTicks);
+        if (nowTicks - lastTicks < DiskCapacityRefreshIntervalTicks)
         {
-            try
+            return;
+        }
+
+        lock (_diskCapacityRefreshLock)
+        {
+            nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+            if (nowTicks - _lastDiskCapacityRefreshTicks < DiskCapacityRefreshIntervalTicks)
             {
-                var capacity = StoragePathCapacityReader.Read(disk.RootPath);
-                return disk with
-                {
-                    TotalBytes = capacity.TotalBytes,
-                    AvailableBytes = capacity.AvailableBytes,
-                    CapacityGroupId = capacity.CapacityGroupId
-                };
+                return;
             }
-            catch
+
+            _disks = _disks.Select(disk =>
             {
-                return disk with
+                try
                 {
-                    Online = false,
-                    TotalBytes = 0,
-                    AvailableBytes = 0
-                };
-            }
-        }).ToArray();
+                    var capacity = StoragePathCapacityReader.Read(disk.RootPath);
+                    return disk with
+                    {
+                        TotalBytes = capacity.TotalBytes,
+                        AvailableBytes = capacity.AvailableBytes,
+                        CapacityGroupId = capacity.CapacityGroupId
+                    };
+                }
+                catch
+                {
+                    return disk with
+                    {
+                        Online = false,
+                        TotalBytes = 0,
+                        AvailableBytes = 0
+                    };
+                }
+            }).ToArray();
+
+            Interlocked.Exchange(ref _lastDiskCapacityRefreshTicks, nowTicks);
+        }
     }
 
     private static XlHealRecord DeserializeHealRecord(byte[] value, DateTimeOffset fallbackTimestamp)

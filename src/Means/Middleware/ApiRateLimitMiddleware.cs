@@ -6,6 +6,7 @@ using Means.Endpoints.S3;
 using Means.Protocol.S3;
 using Means.Serialization;
 using Means.Services;
+using Means.Security;
 using Microsoft.Extensions.Options;
 
 namespace Means.Middleware;
@@ -109,7 +110,7 @@ public static class ApiRateLimitMiddleware
 
     private static string ClientPartitionKey(HttpContext context)
     {
-        return context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        return ClientIpResolver.Resolve(context);
     }
 
     private static bool IsS3Request(HttpContext context, S3AddressingOptions addressing)

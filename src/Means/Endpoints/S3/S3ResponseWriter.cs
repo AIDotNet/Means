@@ -76,6 +76,39 @@ internal static class S3ResponseWriter
         bool headOnly,
         CancellationToken cancellationToken)
     {
+        if (headOnly)
+        {
+            var headInfo = await store.HeadObjectAsync(bucketName, key, versionId, cancellationToken);
+            WriteObjectHeaders(context, headInfo, bucketSettings);
+            if (!string.IsNullOrWhiteSpace(headInfo.VersionId))
+            {
+                context.Response.Headers["x-amz-version-id"] = headInfo.VersionId;
+            }
+
+            if (TryWriteConditionalResponse(context, headInfo, headOnly: true))
+            {
+                return;
+            }
+
+            var headRange = context.Request.Headers.Range.ToString();
+            if (!string.IsNullOrWhiteSpace(headRange))
+            {
+                await WriteRangeAsync(context, Stream.Null, contentPath: null, headInfo.ContentLength, headRange, headOnly: true, cancellationToken);
+                return;
+            }
+
+            var headEncoding = S3Compression.Negotiate(context.Request.Headers.AcceptEncoding.ToString(), headInfo.ContentType, headInfo.ContentLength, hasRangeHeader: false);
+            if (headEncoding is not null)
+            {
+                await WriteCompressedAsync(context, Stream.Null, headInfo.ETag, headEncoding, headOnly: true, cancellationToken);
+                return;
+            }
+
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            context.Response.ContentLength = headInfo.ContentLength;
+            return;
+        }
+
         await using var data = await store.GetObjectAsync(bucketName, key, versionId, cancellationToken);
         var info = data.Info;
         WriteObjectHeaders(context, info, bucketSettings);

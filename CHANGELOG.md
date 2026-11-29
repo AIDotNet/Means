@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Hardened console login against brute-force attacks: per-IP and per-user sliding-window lockouts with exponential backoff, constant-time credential comparison, configurable failed-attempt delay, and `Retry-After` responses. Lockout state is process-local.
+- Console sessions now carry a security stamp derived from the configured credentials, so changing the administrator password immediately invalidates existing cookies.
+- Fixed `X-Forwarded-*` spoofing: forwarded headers are now opt-in via `Means:Network:TrustedProxies` / `TrustedNetworks` (or `TrustAllProxies`), so clients can no longer forge their source address to bypass login rate limits and lockouts.
+- Added security response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`) and `Cache-Control: no-store` for console API responses.
+- Production startup now rejects console passwords shorter than 12 characters or equal to the admin user name.
+- Removed the prefilled default password from the console login page and added a lockout countdown plus proper autocomplete attributes.
 - Added S3 `ListObjects` (v1) so clients that do not send `list-type=2`, including s3fs-fuse and older SDKs, can list buckets; truncated pages return `NextMarker`, and a marker naming a `CommonPrefix` resumes after that whole prefix instead of repeating it.
 - Added `GetBucketLocation`, the `x-amz-bucket-region` response header, and the `Means:S3:Region` setting so clients can discover the signing region.
 - Added `DeleteObjects` (`POST /{bucket}?delete`) with per-key authorization, so a denied key is reported as an entry-level error while the remaining keys are deleted.

@@ -1,10 +1,11 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { DatabaseIcon, LockKeyholeIcon } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useTranslation } from "@/i18n"
+import { ApiError } from "@/lib/api-client"
 
 type LoginPageProps = {
   onLogin: (userName: string, password: string) => Promise<void>
@@ -12,23 +13,47 @@ type LoginPageProps = {
 
 export function LoginPage({ onLogin }: LoginPageProps) {
   const { t } = useTranslation()
-  const [userName, setUserName] = useState("admin")
-  const [password, setPassword] = useState("meansadmin")
+  const [userName, setUserName] = useState("")
+  const [password, setPassword] = useState("")
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [cooldown, setCooldown] = useState(0)
+
+  useEffect(() => {
+    if (cooldown <= 0) {
+      return
+    }
+
+    const timer = window.setTimeout(() => {
+      setCooldown((current) => Math.max(0, current - 1))
+    }, 1000)
+
+    return () => window.clearTimeout(timer)
+  }, [cooldown])
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (loading || cooldown > 0) {
+      return
+    }
+
     setLoading(true)
     setError(null)
     try {
       await onLogin(userName, password)
     } catch (nextError) {
-      setError(nextError instanceof Error ? nextError.message : t("login.error.fallback"))
+      if (nextError instanceof ApiError && nextError.retryAfterSeconds) {
+        setCooldown(nextError.retryAfterSeconds)
+        setError(t("login.error.rateLimited", { seconds: nextError.retryAfterSeconds }))
+      } else {
+        setError(nextError instanceof Error ? nextError.message : t("login.error.fallback"))
+      }
     } finally {
       setLoading(false)
     }
   }
+
+  const disabled = loading || cooldown > 0
 
   return (
     <main className="grid min-h-svh bg-background lg:grid-cols-[1.05fr_0.95fr]">
@@ -68,7 +93,7 @@ export function LoginPage({ onLogin }: LoginPageProps) {
             <p className="mt-2 text-sm text-muted-foreground">{t("login.form.description")}</p>
           </div>
           {error ? (
-            <Alert variant="destructive" className="mb-4">
+            <Alert variant="destructive" className="mb-4" aria-live="polite">
               <AlertTitle>{t("login.error.title")}</AlertTitle>
               <AlertDescription>{error}</AlertDescription>
             </Alert>
@@ -76,19 +101,34 @@ export function LoginPage({ onLogin }: LoginPageProps) {
           <div className="space-y-4">
             <label className="grid gap-1.5 text-sm">
               {t("login.form.userNameLabel")}
-              <Input value={userName} onChange={(event) => setUserName(event.target.value)} />
+              <Input
+                autoComplete="username"
+                maxLength={256}
+                required
+                disabled={disabled}
+                value={userName}
+                onChange={(event) => setUserName(event.target.value)}
+              />
             </label>
             <label className="grid gap-1.5 text-sm">
               {t("login.form.passwordLabel")}
               <Input
                 type="password"
+                autoComplete="current-password"
+                maxLength={1024}
+                required
+                disabled={disabled}
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
               />
             </label>
           </div>
-          <Button className="mt-6 w-full" disabled={loading}>
-            {loading ? t("login.form.submitting") : t("login.form.submit")}
+          <Button className="mt-6 w-full" disabled={disabled}>
+            {cooldown > 0
+              ? t("login.form.cooldown", { seconds: cooldown })
+              : loading
+                ? t("login.form.submitting")
+                : t("login.form.submit")}
           </Button>
         </form>
       </section>

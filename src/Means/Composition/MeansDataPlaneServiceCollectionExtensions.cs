@@ -4,6 +4,7 @@ using Means.Infrastructure.XlFs;
 using Means.Protocol.S3;
 using Means.Security;
 using Means.Services;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.Options;
 #if MEANS_OPENTELEMETRY
@@ -55,6 +56,7 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.AddSingleton<IBackgroundTaskManager, BackgroundTaskManager>();
         services.AddSingleton<UploadConcurrencyLimiter>();
         services.AddSingleton<ApiRateLimitStore>();
+        services.AddSingleton<LoginAttemptTracker>();
 
         services.AddSingleton<BucketPolicyEvaluator>();
         services.AddSingleton<SigV4RequestVerifier>();
@@ -71,7 +73,10 @@ public static class MeansDataPlaneServiceCollectionExtensions
             {
                 options.Cookie.Name = "Means.Console";
                 options.Cookie.HttpOnly = true;
+                options.Cookie.IsEssential = true;
                 options.Cookie.SameSite = SameSiteMode.Strict;
+                options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                options.Cookie.Path = "/";
                 options.SlidingExpiration = true;
                 options.LoginPath = "/";
                 options.Events.OnRedirectToLogin = context =>
@@ -83,6 +88,20 @@ public static class MeansDataPlaneServiceCollectionExtensions
                 {
                     context.Response.StatusCode = StatusCodes.Status403Forbidden;
                     return Task.CompletedTask;
+                };
+                options.Events.OnValidatePrincipal = async context =>
+                {
+                    // Invalidates existing cookies as soon as the configured administrator password changes.
+                    var consoleOptions = context.HttpContext.RequestServices
+                        .GetRequiredService<IOptions<ConsoleOptions>>().Value;
+                    var stamp = context.Principal?.FindFirst(ConsoleCredentials.SecurityStampClaim)?.Value;
+                    if (ConsoleCredentials.SecurityStampMatches(consoleOptions, stamp))
+                    {
+                        return;
+                    }
+
+                    context.RejectPrincipal();
+                    await context.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
                 };
             });
         services.AddAuthorization();
@@ -148,6 +167,17 @@ public static class MeansDataPlaneServiceCollectionExtensions
         if (user == ConsoleOptions.DefaultAdminUser || password == ConsoleOptions.DefaultAdminPassword)
         {
             throw new InvalidOperationException("Means:Console admin credentials must be changed outside Development.");
+        }
+
+        if (password.Length < ConsoleOptions.MinimumAdminPasswordLength)
+        {
+            throw new InvalidOperationException(
+                $"Means:Console:AdminPassword must be at least {ConsoleOptions.MinimumAdminPasswordLength} characters outside Development.");
+        }
+
+        if (string.Equals(user, password, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("Means:Console admin password must not equal the admin user name.");
         }
     }
 }

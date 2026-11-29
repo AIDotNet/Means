@@ -631,9 +631,11 @@
   "login": {
     "error": {
       "fallback": "登录失败",
+      "rateLimited": "登录失败次数过多，请在 {{seconds}} 秒后重试。",
       "title": "无法登录"
     },
     "form": {
+      "cooldown": "{{seconds}} 秒后重试",
       "description": "使用管理员账号进入 Means 控制台。",
       "passwordLabel": "密码",
       "submit": "登录",

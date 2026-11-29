@@ -1,4 +1,6 @@
-﻿using System.Buffers.Binary;
+﻿using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -15,6 +17,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     private readonly string _walPath;
     private readonly string _syncMode;
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly ConcurrentQueue<PendingWrite> _pendingWrites = new();
     private readonly ReaderWriterLockSlim _indexLock = new(LockRecursionPolicy.NoRecursion);
     private readonly Dictionary<string, byte[]> _items = new(StringComparer.Ordinal);
     private readonly SortedSet<string> _orderedKeys = new(StringComparer.Ordinal);
@@ -107,40 +110,157 @@ public sealed partial class MeansLogDb : IAsyncDisposable
             return;
         }
 
+        var pending = new PendingWrite(mutations);
+        _pendingWrites.Enqueue(pending);
+
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
-            var payload = EncodeMutations(mutations);
-            var header = new byte[12];
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), BinaryMagic);
-            BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4, 4), payload.Length);
-            BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), Crc32(payload));
-            await _wal!.WriteAsync(header, cancellationToken);
-            await _wal.WriteAsync(payload, cancellationToken);
-            if (string.Equals(_syncMode, XlMetaSyncModes.Always, StringComparison.OrdinalIgnoreCase))
+            // Another writer may have already flushed our batch in its group commit.
+            if (pending.Completion.Task.IsCompleted)
             {
-                await _wal.FlushAsync(cancellationToken);
-                _wal.Flush(flushToDisk: true);
-            }
-            else if (string.Equals(_syncMode, XlMetaSyncModes.Batch, StringComparison.OrdinalIgnoreCase))
-            {
-                await _wal.FlushAsync(cancellationToken);
+                await pending.Completion.Task;
+                return;
             }
 
-            _indexLock.EnterWriteLock();
+            var batch = new List<PendingWrite>(8);
+            var totalMutations = 0;
+            while (batch.Count < 256 && _pendingWrites.TryDequeue(out var item))
+            {
+                batch.Add(item);
+                totalMutations += item.Mutations.Count;
+            }
+
+            if (batch.Count == 0)
+            {
+                return;
+            }
+
             try
             {
-                Apply(mutations);
+                var allMutations = batch.Count == 1
+                    ? batch[0].Mutations
+                    : FlattenMutations(batch, totalMutations);
+
+                var frame = EncodeFrame(allMutations);
+                await _wal!.WriteAsync(frame, cancellationToken);
+                if (string.Equals(_syncMode, XlMetaSyncModes.Always, StringComparison.OrdinalIgnoreCase))
+                {
+                    await _wal.FlushAsync(cancellationToken);
+                    _wal.Flush(flushToDisk: true);
+                }
+                else if (string.Equals(_syncMode, XlMetaSyncModes.Batch, StringComparison.OrdinalIgnoreCase))
+                {
+                    await _wal.FlushAsync(cancellationToken);
+                }
+
+                _indexLock.EnterWriteLock();
+                try
+                {
+                    Apply(allMutations);
+                }
+                finally
+                {
+                    _indexLock.ExitWriteLock();
+                }
+
+                foreach (var item in batch)
+                {
+                    item.Completion.TrySetResult();
+                }
             }
-            finally
+            catch (Exception ex)
             {
-                _indexLock.ExitWriteLock();
+                foreach (var item in batch)
+                {
+                    item.Completion.TrySetException(ex);
+                }
+
+                throw;
             }
         }
         finally
         {
             _writeLock.Release();
         }
+    }
+
+    public async Task<bool> CompactIfNeededAsync(long minWalBytes, CancellationToken cancellationToken)
+    {
+        if (GetStats().WalBytes < minWalBytes)
+        {
+            return false;
+        }
+
+        await CompactAsync(cancellationToken);
+        return true;
+    }
+
+    private static LogDbMutation[] FlattenMutations(List<PendingWrite> batch, int totalMutations)
+    {
+        var result = new LogDbMutation[totalMutations];
+        var index = 0;
+        foreach (var item in batch)
+        {
+            foreach (var mutation in item.Mutations)
+            {
+                result[index++] = mutation;
+            }
+        }
+
+        return result;
+    }
+
+    private static ReadOnlyMemory<byte> EncodeFrame(IReadOnlyList<LogDbMutation> mutations)
+    {
+        var writer = new ArrayBufferWriter<byte>(256);
+        var headerSpan = writer.GetSpan(12);
+        writer.Advance(12);
+
+        WriteInt32(writer, mutations.Count);
+        foreach (var mutation in mutations)
+        {
+            var keyByteCount = Encoding.UTF8.GetByteCount(mutation.Key);
+            WriteInt32(writer, keyByteCount);
+            var keySpan = writer.GetSpan(keyByteCount);
+            Encoding.UTF8.GetBytes(mutation.Key, keySpan);
+            writer.Advance(keyByteCount);
+
+            var flagSpan = writer.GetSpan(1);
+            flagSpan[0] = mutation.Delete ? (byte)1 : (byte)0;
+            writer.Advance(1);
+
+            if (mutation.Value is null)
+            {
+                WriteInt32(writer, -1);
+                continue;
+            }
+
+            WriteInt32(writer, mutation.Value.Length);
+            writer.Write(mutation.Value);
+        }
+
+        var written = writer.WrittenSpan;
+        var payloadLength = written.Length - 12;
+        var crc = Crc32(written[12..]);
+        var fullSpan = System.Runtime.InteropServices.MemoryMarshal.AsMemory(writer.WrittenMemory).Span;
+        BinaryPrimitives.WriteUInt32LittleEndian(fullSpan[..4], BinaryMagic);
+        BinaryPrimitives.WriteInt32LittleEndian(fullSpan.Slice(4, 4), payloadLength);
+        BinaryPrimitives.WriteUInt32LittleEndian(fullSpan.Slice(8, 4), crc);
+        return writer.WrittenMemory;
+    }
+
+    private static void WriteInt32(ArrayBufferWriter<byte> writer, int value)
+    {
+        var span = writer.GetSpan(4);
+        BinaryPrimitives.WriteInt32LittleEndian(span, value);
+        writer.Advance(4);
+    }
+
+    private sealed class PendingWrite(IReadOnlyList<LogDbMutation> mutations)
+    {
+        public IReadOnlyList<LogDbMutation> Mutations { get; } = mutations;
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     public LogDbStats GetStats()

@@ -106,10 +106,26 @@ SDK endpoint 应指向数据面。例如同源 alias 部署时使用 `https://ho
 | `Means:Telemetry:OtlpEndpoint` | 空 | OTLP exporter endpoint |
 | `Means:Telemetry:SampleRatio` | `1.0` | trace 采样比例 |
 | `Means:Console:AdminUser` | `admin` | Console 管理员用户名 |
-| `Means:Console:AdminPassword` | `meansadmin` | Console 管理员密码 |
+| `Means:Console:AdminPassword` | `meansadmin` | Console 管理员密码；非 Development 环境最少 12 个字符 |
 | `Means:Console:SessionHours` | `8` | Cookie session 有效小时 |
+| `Means:Console:MaxFailedAttemptsPerIp` | `10` | 窗口内单来源 IP 的失败次数上限 |
+| `Means:Console:MaxFailedAttemptsPerUser` | `20` | 单用户名的失败次数上限，用于阻止分布式爆破 |
+| `Means:Console:FailureWindowMinutes` | `15` | 失败次数滑动窗口（分钟） |
+| `Means:Console:InitialLockoutSeconds` | `30` | 首次锁定时长，之后每次失败翻倍 |
+| `Means:Console:MaxLockoutSeconds` | `900` | 指数退避锁定上限 |
+| `Means:Console:FailedAuthenticationDelayMilliseconds` | `250` | 凭据校验失败时附加延迟 |
 
-非 Development 环境下，如果仍使用默认 Console 用户名或密码，服务会拒绝启动。生产环境也应替换默认 S3 access key/secret key。
+非 Development 环境下，如果仍使用默认 Console 用户名或密码、密码少于 12 个字符，或密码与用户名相同，服务会拒绝启动。生产环境也应替换默认 S3 access key/secret key。
+
+## 反向代理与客户端 IP
+
+| Key | 默认值 | 说明 |
+| --- | --- | --- |
+| `Means:Network:TrustedProxies` | 空 | 允许提供 `X-Forwarded-*` 头的代理 IP |
+| `Means:Network:TrustedNetworks` | 空 | 允许提供 `X-Forwarded-*` 头的 CIDR 网段 |
+| `Means:Network:TrustAllProxies` | `false` | 信任所有转发头；仅当可信边缘代理会覆盖这些头时启用 |
+
+未配置受信代理或网段时，转发头会被忽略，避免客户端伪造 `X-Forwarded-For` 绕过登录限流与锁定。
 
 ## 环境变量示例
 
@@ -118,6 +134,8 @@ ASP.NET Core 环境变量使用双下划线：
 ```bash
 Means__Console__AdminUser=ops-admin
 Means__Console__AdminPassword=change-me
+Means__Console__MaxFailedAttemptsPerIp=10
+Means__Network__TrustedNetworks__0=10.0.0.0/8
 Means__Storage__DefaultAccessKey=means-prod
 Means__Storage__DefaultSecretKey=change-me-too
 Means__S3__ServiceHost=s3.example.com

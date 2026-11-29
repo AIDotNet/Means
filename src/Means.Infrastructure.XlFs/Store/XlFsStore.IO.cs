@@ -718,23 +718,7 @@ public sealed partial class XlFsStore
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         foreach (var part in manifest.Parts.OrderBy(part => part.PartNumber))
         {
-            var partTempPath = TempPath(Guid.NewGuid().ToString("N") + ".ec.part.read.tmp");
-            try
-            {
-                await ReconstructErasureCodedPartAsync(info, manifest, part, partTempPath, cancellationToken);
-                await using var partStream = new FileStream(
-                    partTempPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    XlStreamBufferSize,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
-                await partStream.CopyToAsync(output, cancellationToken);
-            }
-            finally
-            {
-                DeleteFileQuietly(partTempPath);
-            }
+            await ReconstructErasureCodedPartToStreamAsync(info, manifest, part, output, cancellationToken);
         }
     }
 
@@ -743,6 +727,24 @@ public sealed partial class XlFsStore
         XlObjectManifest manifest,
         XlPartManifest part,
         string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        await using var output = new FileStream(
+            destinationPath,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            ErasureBufferSize,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await ReconstructErasureCodedPartToStreamAsync(info, manifest, part, output, cancellationToken);
+    }
+
+    private async Task ReconstructErasureCodedPartToStreamAsync(
+        ObjectInfo info,
+        XlObjectManifest manifest,
+        XlPartManifest part,
+        Stream output,
         CancellationToken cancellationToken)
     {
         var dataShards = manifest.Erasure.DataShards;
@@ -805,14 +807,6 @@ public sealed partial class XlFsStore
                 decodeMatrix = BuildDecodeMatrix(dataShards, availableShards);
             }
 
-            Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-            await using var output = new FileStream(
-                destinationPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                ErasureBufferSize,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
             var remainingObjectBytes = part.Size;
             for (var dataIndex = 0; dataIndex < dataShards && remainingObjectBytes > 0; dataIndex++)
             {

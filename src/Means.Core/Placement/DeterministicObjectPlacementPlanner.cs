@@ -180,8 +180,7 @@ public sealed class DeterministicObjectPlacementPlanner(string placementSeed = "
 
     private ulong Score(ObjectPlacementRequest request, PlacementCandidate candidate)
     {
-        var input = string.Join(
-            '|',
+        return HashPipeSeparated(
             placementSeed,
             request.BucketName,
             request.ObjectKey,
@@ -190,24 +189,53 @@ public sealed class DeterministicObjectPlacementPlanner(string placementSeed = "
             candidate.FaultDomain,
             candidate.NodeId,
             candidate.DiskId);
-        Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(Encoding.UTF8.GetBytes(input), hash);
-        return BinaryPrimitives.ReadUInt64BigEndian(hash[..8]);
     }
 
     private ulong PoolScore(ObjectPlacementRequest request, string poolId)
     {
-        var input = string.Join(
-            '|',
+        return HashPipeSeparated(
             placementSeed,
             request.BucketName,
             request.ObjectKey,
             request.VersionId ?? "",
             poolId,
             "pool");
-        Span<byte> hash = stackalloc byte[32];
-        SHA256.HashData(Encoding.UTF8.GetBytes(input), hash);
-        return BinaryPrimitives.ReadUInt64BigEndian(hash[..8]);
+    }
+
+    private static ulong HashPipeSeparated(params ReadOnlySpan<string> parts)
+    {
+        var maxBytes = Math.Max(0, parts.Length - 1);
+        foreach (var part in parts)
+        {
+            maxBytes += Encoding.UTF8.GetMaxByteCount(part.Length);
+        }
+
+        byte[]? rented = maxBytes > 512 ? System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes) : null;
+        try
+        {
+            Span<byte> buffer = rented is not null ? rented.AsSpan(0, maxBytes) : stackalloc byte[maxBytes];
+            var offset = 0;
+            for (var i = 0; i < parts.Length; i++)
+            {
+                if (i > 0)
+                {
+                    buffer[offset++] = (byte)'|';
+                }
+
+                offset += Encoding.UTF8.GetBytes(parts[i], buffer[offset..]);
+            }
+
+            Span<byte> hash = stackalloc byte[32];
+            SHA256.HashData(buffer[..offset], hash);
+            return BinaryPrimitives.ReadUInt64BigEndian(hash[..8]);
+        }
+        finally
+        {
+            if (rented is not null)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
     }
 
     private sealed record PlacementCandidate(

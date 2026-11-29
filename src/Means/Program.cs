@@ -1,4 +1,6 @@
+using System.Net;
 using Means.Composition;
+using Means.Configuration;
 using Means.Endpoints.Cluster;
 using Means.Endpoints.Console;
 using Means.Endpoints.Metrics;
@@ -13,17 +15,55 @@ builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.TypeInfoResolverChain.Insert(0, MeansJsonContext.Default);
 });
-builder.Services.Configure<ForwardedHeadersOptions>(options =>
-{
-    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedProto;
-    options.KnownIPNetworks.Clear();
-    options.KnownProxies.Clear();
-});
+
+// Forwarded headers are opt-in. Trusting them unconditionally lets any client forge
+// X-Forwarded-For and rotate its rate-limit/lockout partition on every login attempt.
+// The decision is made lazily so test hosts and late configuration sources are honored.
+builder.Services.AddOptions<ForwardedHeadersOptions>()
+    .Configure<IConfiguration>((options, configuration) =>
+    {
+        var network = configuration.GetSection("Means:Network").Get<NetworkOptions>() ?? new NetworkOptions();
+        var trustForwardedHeaders = network.TrustAllProxies
+            || network.TrustedProxies is { Length: > 0 }
+            || network.TrustedNetworks is { Length: > 0 };
+        if (!trustForwardedHeaders)
+        {
+            options.ForwardedHeaders = ForwardedHeaders.None;
+            return;
+        }
+
+        options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedHost | ForwardedHeaders.XForwardedProto;
+        options.ForwardLimit = 1;
+        if (network.TrustAllProxies)
+        {
+            options.KnownIPNetworks.Clear();
+            options.KnownProxies.Clear();
+            return;
+        }
+
+        foreach (var proxy in network.TrustedProxies ?? [])
+        {
+            if (IPAddress.TryParse(proxy, out var address))
+            {
+                options.KnownProxies.Add(address);
+            }
+        }
+
+        foreach (var trustedNetwork in network.TrustedNetworks ?? [])
+        {
+            if (System.Net.IPNetwork.TryParse(trustedNetwork, out var parsed))
+            {
+                options.KnownIPNetworks.Add(parsed);
+            }
+        }
+    });
+
 builder.Services.AddMeansDataPlane(builder.Configuration, builder.Environment);
 
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+app.UseConsoleSecurityHeaders();
 app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseRouting();

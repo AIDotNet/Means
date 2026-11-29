@@ -412,6 +412,11 @@ public sealed partial class XlFsStore
         await Db.PutJsonAsync(Keys.BucketSettings(settings.BucketName), saved, cancellationToken);
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(DateTimeOffset HourUtc, string BucketName), PendingMetricDelta> _pendingMetrics = new();
+    private readonly SemaphoreSlim _metricFlushLock = new(1, 1);
+    private long _lastMetricFlushTicks;
+    private static readonly long MetricFlushIntervalTicks = TimeSpan.FromSeconds(5).Ticks;
+
     public async Task RecordRequestMetricAsync(ConsoleRequestMetric metric, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
@@ -419,22 +424,155 @@ public sealed partial class XlFsStore
         var hourUtc = TruncateToHour(occurredAt);
         var bucketName = metric.BucketName ?? string.Empty;
         var method = metric.Method.ToUpperInvariant();
-        var existing = await Db.GetJsonAsync<XlRequestMetricAggregate>(Keys.Metric(hourUtc, bucketName), cancellationToken);
-        var updated = new XlRequestMetricAggregate(
-            hourUtc,
-            bucketName,
-            (existing?.RequestCount ?? 0) + 1,
-            (existing?.ErrorCount ?? 0) + (metric.IsError ? 1 : 0),
-            (existing?.IngressBytes ?? 0) + Math.Max(0, metric.IngressBytes),
-            (existing?.EgressBytes ?? 0) + Math.Max(0, metric.EgressBytes),
-            (existing?.PutCount ?? 0) + (method == "PUT" && !metric.IsListOperation ? 1 : 0),
-            (existing?.GetCount ?? 0) + (method == "GET" && !metric.IsListOperation ? 1 : 0),
-            (existing?.DeleteCount ?? 0) + (method == "DELETE" && !metric.IsListOperation ? 1 : 0),
-            (existing?.HeadCount ?? 0) + (method == "HEAD" && !metric.IsListOperation ? 1 : 0),
-            (existing?.ListCount ?? 0) + (metric.IsListOperation ? 1 : 0),
-            existing is null || occurredAt > existing.LastActivityAt ? occurredAt : existing.LastActivityAt);
-        await Db.PutJsonAsync(Keys.Metric(hourUtc, bucketName), updated, cancellationToken);
+        var delta = _pendingMetrics.GetOrAdd((hourUtc, bucketName), _ => new PendingMetricDelta());
+        delta.Add(
+            metric.IsError,
+            Math.Max(0, metric.IngressBytes),
+            Math.Max(0, metric.EgressBytes),
+            method == "PUT" && !metric.IsListOperation,
+            method == "GET" && !metric.IsListOperation,
+            method == "DELETE" && !metric.IsListOperation,
+            method == "HEAD" && !metric.IsListOperation,
+            metric.IsListOperation,
+            occurredAt);
+
+        var nowTicks = DateTimeOffset.UtcNow.UtcTicks;
+        var lastTicks = Interlocked.Read(ref _lastMetricFlushTicks);
+        if (nowTicks - lastTicks >= MetricFlushIntervalTicks
+            && Interlocked.CompareExchange(ref _lastMetricFlushTicks, nowTicks, lastTicks) == lastTicks)
+        {
+            await FlushPendingMetricsAsync(cancellationToken);
+        }
     }
+
+    private async Task FlushPendingMetricsAsync(CancellationToken cancellationToken)
+    {
+        if (_pendingMetrics.IsEmpty)
+        {
+            return;
+        }
+
+        await _metricFlushLock.WaitAsync(cancellationToken);
+        try
+        {
+            var drained = new List<((DateTimeOffset HourUtc, string BucketName) Key, PendingMetricSnapshot Snapshot)>();
+            foreach (var key in _pendingMetrics.Keys.ToArray())
+            {
+                if (_pendingMetrics.TryRemove(key, out var delta))
+                {
+                    var snapshot = delta.TakeSnapshot();
+                    if (snapshot.RequestCount > 0)
+                    {
+                        drained.Add((key, snapshot));
+                    }
+                }
+            }
+
+            if (drained.Count == 0)
+            {
+                return;
+            }
+
+            var mutations = new List<LogDbMutation>(drained.Count);
+            foreach (var (key, snap) in drained)
+            {
+                var dbKey = Keys.Metric(key.HourUtc, key.BucketName);
+                var existing = await Db.GetJsonAsync<XlRequestMetricAggregate>(dbKey, cancellationToken);
+                var updated = new XlRequestMetricAggregate(
+                    key.HourUtc,
+                    key.BucketName,
+                    (existing?.RequestCount ?? 0) + snap.RequestCount,
+                    (existing?.ErrorCount ?? 0) + snap.ErrorCount,
+                    (existing?.IngressBytes ?? 0) + snap.IngressBytes,
+                    (existing?.EgressBytes ?? 0) + snap.EgressBytes,
+                    (existing?.PutCount ?? 0) + snap.PutCount,
+                    (existing?.GetCount ?? 0) + snap.GetCount,
+                    (existing?.DeleteCount ?? 0) + snap.DeleteCount,
+                    (existing?.HeadCount ?? 0) + snap.HeadCount,
+                    (existing?.ListCount ?? 0) + snap.ListCount,
+                    existing is null || snap.LastActivityAt > existing.LastActivityAt ? snap.LastActivityAt : existing.LastActivityAt);
+                mutations.Add(new LogDbMutation(dbKey, Serialize(updated), false));
+            }
+
+            await Db.PutBatchAsync(mutations, cancellationToken);
+            Interlocked.Exchange(ref _lastMetricFlushTicks, DateTimeOffset.UtcNow.UtcTicks);
+        }
+        finally
+        {
+            _metricFlushLock.Release();
+        }
+    }
+
+    private sealed class PendingMetricDelta
+    {
+        private readonly object _sync = new();
+        private long _requestCount;
+        private long _errorCount;
+        private long _ingressBytes;
+        private long _egressBytes;
+        private long _putCount;
+        private long _getCount;
+        private long _deleteCount;
+        private long _headCount;
+        private long _listCount;
+        private DateTimeOffset _lastActivityAt = DateTimeOffset.MinValue;
+
+        public void Add(
+            bool isError,
+            long ingressBytes,
+            long egressBytes,
+            bool isPut,
+            bool isGet,
+            bool isDelete,
+            bool isHead,
+            bool isList,
+            DateTimeOffset occurredAt)
+        {
+            lock (_sync)
+            {
+                _requestCount++;
+                if (isError) _errorCount++;
+                _ingressBytes += ingressBytes;
+                _egressBytes += egressBytes;
+                if (isPut) _putCount++;
+                if (isGet) _getCount++;
+                if (isDelete) _deleteCount++;
+                if (isHead) _headCount++;
+                if (isList) _listCount++;
+                if (occurredAt > _lastActivityAt) _lastActivityAt = occurredAt;
+            }
+        }
+
+        public PendingMetricSnapshot TakeSnapshot()
+        {
+            lock (_sync)
+            {
+                return new PendingMetricSnapshot(
+                    _requestCount,
+                    _errorCount,
+                    _ingressBytes,
+                    _egressBytes,
+                    _putCount,
+                    _getCount,
+                    _deleteCount,
+                    _headCount,
+                    _listCount,
+                    _lastActivityAt);
+            }
+        }
+    }
+
+    private readonly record struct PendingMetricSnapshot(
+        long RequestCount,
+        long ErrorCount,
+        long IngressBytes,
+        long EgressBytes,
+        long PutCount,
+        long GetCount,
+        long DeleteCount,
+        long HeadCount,
+        long ListCount,
+        DateTimeOffset LastActivityAt);
 
     public async Task<IReadOnlyList<ConsoleHourlyMetric>> ListHourlyMetricsAsync(
         DateTimeOffset startUtc,
@@ -650,7 +788,7 @@ public sealed partial class XlFsStore
 
     private async Task<IReadOnlyList<XlObjectRecord>> CurrentObjectRecordsAsync(CancellationToken cancellationToken)
     {
-        var rows = await Db.ScanPrefixAsync(Keys.CurrentObjectGlobalPrefix, 100_000, null, cancellationToken);
+        var rows = await Db.ScanAllPrefixAsync(Keys.CurrentObjectGlobalPrefix, cancellationToken);
         return rows.Select(row => Deserialize<XlObjectRecord>(row.Value)).ToArray();
     }
 
@@ -660,7 +798,8 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        var rows = await Db.ScanPrefixAsync(Keys.MetricPrefix, 100_000, null, cancellationToken);
+        await FlushPendingMetricsAsync(cancellationToken);
+        var rows = await Db.ScanAllPrefixAsync(Keys.MetricPrefix, cancellationToken);
         var start = startUtc.ToUniversalTime();
         var end = endUtc.ToUniversalTime();
         return rows.Select(row => Deserialize<XlRequestMetricAggregate>(row.Value))

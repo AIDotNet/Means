@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Security.Claims;
 using System.Text.Json;
@@ -6,6 +7,7 @@ using Means.Core;
 using Means.Infrastructure.XlFs;
 using Means.Protocol.S3;
 using Means.Security;
+using Means.Serialization;
 using Means.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -77,25 +79,51 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
     private static async Task<IResult> LoginAsync(
         HttpContext context,
-        LoginRequest request,
+        LoginRequest? request,
         IConsoleStore consoleStore,
         IOptions<ConsoleOptions> options,
+        LoginAttemptTracker attempts,
         CancellationToken cancellationToken)
     {
         var configured = options.Value;
-        var passwordBytes = System.Text.Encoding.UTF8.GetBytes(request.Password ?? string.Empty);
-        var expectedBytes = System.Text.Encoding.UTF8.GetBytes(configured.AdminPassword ?? string.Empty);
-        if (!string.Equals(request.UserName, configured.AdminUser, StringComparison.Ordinal)
-            || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(passwordBytes, expectedBytes))
+        var userName = request?.UserName ?? string.Empty;
+        var password = request?.Password ?? string.Empty;
+        var clientIp = ClientIpResolver.Resolve(context);
+        var now = DateTimeOffset.UtcNow;
+
+        // Reject locked-out sources before doing any credential work so brute-force attempts cannot
+        // use response timing to learn whether a user name exists.
+        var status = attempts.Check(clientIp, userName, now, configured);
+        if (!status.IsAllowed)
         {
-            await AppendAuditAsync(consoleStore, request.UserName, "auth.login", "console", "denied", "Invalid credentials.", cancellationToken);
-            return Results.Unauthorized();
+            return TooManyAttempts(context, status.RetryAfter);
         }
+
+        if (!ConsoleCredentials.Verify(configured, userName, password))
+        {
+            status = attempts.RecordFailure(clientIp, userName, now, configured);
+            await AppendAuditAsync(
+                consoleStore,
+                ConsoleCredentials.NormalizeActor(userName),
+                "auth.login",
+                "console",
+                "denied",
+                "Invalid credentials.",
+                cancellationToken);
+            await ApplyFailedLoginDelayAsync(configured, cancellationToken);
+
+            return status.IsAllowed
+                ? Results.Unauthorized()
+                : TooManyAttempts(context, status.RetryAfter);
+        }
+
+        attempts.RecordSuccess(clientIp, userName);
 
         var claims = new[]
         {
             new Claim(ClaimTypes.Name, configured.AdminUser),
-            new Claim(ClaimTypes.Role, "ConsoleAdmin")
+            new Claim(ClaimTypes.Role, "ConsoleAdmin"),
+            new Claim(ConsoleCredentials.SecurityStampClaim, ConsoleCredentials.ComputeSecurityStamp(configured))
         };
         var identity = new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme);
         await context.SignInAsync(
@@ -962,6 +990,28 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             TimeSpan.FromSeconds(expiresSeconds));
         var url = settings.PublicOrigin is null ? signed.PathAndQuery : signed.AbsoluteUri;
         return new PresignedTransferResponse(method.Method, url, expiresSeconds);
+    }
+
+    private static IResult TooManyAttempts(HttpContext context, TimeSpan retryAfter)
+    {
+        var seconds = Math.Max(1, (int)Math.Ceiling(retryAfter.TotalSeconds));
+        context.Response.Headers.RetryAfter = seconds.ToString(CultureInfo.InvariantCulture);
+        return Results.Json(
+            new ConsoleApiError(
+                MeansErrorCodes.SlowDown,
+                $"Too many failed login attempts. Try again in {seconds} seconds.",
+                StatusCodes.Status429TooManyRequests),
+            MeansJsonContext.Default.ConsoleApiError,
+            statusCode: StatusCodes.Status429TooManyRequests);
+    }
+
+    private static async Task ApplyFailedLoginDelayAsync(ConsoleOptions options, CancellationToken cancellationToken)
+    {
+        var delayMilliseconds = Math.Clamp(options.FailedAuthenticationDelayMilliseconds, 0, 5_000);
+        if (delayMilliseconds > 0)
+        {
+            await Task.Delay(delayMilliseconds, cancellationToken);
+        }
     }
 
     private static async Task AppendAuditAsync(

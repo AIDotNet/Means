@@ -181,6 +181,87 @@ public sealed class ConsoleApiTests
     }
 
     [Fact]
+    public async Task ConsoleLoginLockoutRejectsEvenValidCredentials()
+    {
+        await using var factory = new MeansWebApplicationFactory(new Dictionary<string, string?>
+        {
+            ["Means:Console:MaxFailedAttemptsPerIp"] = "2",
+            ["Means:Console:MaxFailedAttemptsPerUser"] = "100",
+            ["Means:Console:FailedAuthenticationDelayMilliseconds"] = "0",
+            ["Means:RateLimits:ConsoleLoginPermitLimit"] = "1000"
+        });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost")
+        });
+
+        var first = await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "wrong"));
+        Assert.Equal(HttpStatusCode.Unauthorized, first.StatusCode);
+
+        var locked = await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "wrong-again"));
+        Assert.Equal(HttpStatusCode.TooManyRequests, locked.StatusCode);
+        Assert.True(int.Parse(locked.Headers.GetValues("Retry-After").Single()) > 0);
+        var error = await ReadJsonAsync<ConsoleErrorResponse>(locked);
+        Assert.Equal("SlowDown", error.Code);
+
+        // A correct password does not bypass an active lockout.
+        var validButLocked = await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "meansadmin"));
+        Assert.Equal(HttpStatusCode.TooManyRequests, validButLocked.StatusCode);
+    }
+
+    [Fact]
+    public async Task ConsoleLoginSuccessResetsFailureCounter()
+    {
+        await using var factory = new MeansWebApplicationFactory(new Dictionary<string, string?>
+        {
+            ["Means:Console:MaxFailedAttemptsPerIp"] = "3",
+            ["Means:Console:MaxFailedAttemptsPerUser"] = "100",
+            ["Means:Console:FailedAuthenticationDelayMilliseconds"] = "0",
+            ["Means:RateLimits:ConsoleLoginPermitLimit"] = "1000"
+        });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost")
+        });
+
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            (await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "wrong"))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            (await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "wrong"))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.OK,
+            (await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "meansadmin"))).StatusCode);
+        Assert.Equal(
+            HttpStatusCode.Unauthorized,
+            (await client.PostAsJsonAsync("/api/console/auth/login", new LoginRequest("admin", "wrong"))).StatusCode);
+    }
+
+    [Fact]
+    public async Task ConsoleLoginAddsSecurityHeadersAndRejectsOversizedCredentials()
+    {
+        await using var factory = new MeansWebApplicationFactory(new Dictionary<string, string?>
+        {
+            ["Means:Console:FailedAuthenticationDelayMilliseconds"] = "0",
+            ["Means:RateLimits:ConsoleLoginPermitLimit"] = "1000"
+        });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost")
+        });
+
+        var response = await client.PostAsJsonAsync(
+            "/api/console/auth/login",
+            new LoginRequest("admin", new string('x', 100_000)));
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Equal("nosniff", response.Headers.GetValues("X-Content-Type-Options").Single());
+        Assert.Equal("DENY", response.Headers.GetValues("X-Frame-Options").Single());
+        Assert.Contains("no-store", response.Headers.GetValues("Cache-Control").Single());
+    }
+
+    [Fact]
     public async Task ConsoleBatchDeleteUsesTenThousandObjectLimit()
     {
         await using var factory = new MeansWebApplicationFactory();
@@ -234,7 +315,11 @@ public sealed class ConsoleApiTests
     [Fact]
     public async Task ConsolePresignedDownloadUsesForwardedOrigin()
     {
-        await using var factory = new MeansWebApplicationFactory();
+        // Forwarded headers are opt-in; this test simulates a trusted edge proxy that rewrites them.
+        await using var factory = new MeansWebApplicationFactory(new Dictionary<string, string?>
+        {
+            ["Means:Network:TrustAllProxies"] = "true"
+        });
         using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
         {
             BaseAddress = new Uri("http://internal.local")
