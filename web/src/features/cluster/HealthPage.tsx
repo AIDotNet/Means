@@ -10,6 +10,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import { ReplicationTasksPanel } from "@/components/domain/ReplicationTasksPanel"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Separator } from "@/components/ui/separator"
@@ -51,6 +52,7 @@ export function HealthPage() {
   const [state, setState] = useState<HealthPageState | null>(null)
   const [loading, setLoading] = useState(true)
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null)
+  const [refreshToken, setRefreshToken] = useState(0)
 
   const load = async (showLoading: boolean) => {
     if (showLoading) {
@@ -60,6 +62,7 @@ export function HealthPage() {
     try {
       const [diagnostics, tasks] = await Promise.all([api.diagnostics(), api.backgroundTasks()])
       setState({ diagnostics, tasks })
+      setRefreshToken((count) => count + 1)
     } catch (error) {
       toast.error(error instanceof Error ? error.message : t("health.errors.loadFailed"))
     } finally {
@@ -255,6 +258,8 @@ export function HealthPage() {
           <RepairQueueTable items={repair?.items ?? []} loading={loading && !state} />
         </div>
       </Surface>
+
+      <ReplicationTasksPanel refreshToken={refreshToken} />
 
       <Surface>
         <PanelTitle icon={RotateCwIcon} title={t("health.tasks.title")} value={t("health.tasks.count", { count: state?.tasks.tasks.length ?? 0 })} />

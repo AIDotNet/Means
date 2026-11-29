@@ -26,6 +26,11 @@
     "requestFailed": "请求失败",
     "checkingSession": "正在检查登录状态...",
     "loadingPage": "正在加载页面...",
+    "accessDenied": {
+      "title": "访问受限",
+      "description": "当前控制台角色没有访问此页面的权限。",
+      "backToDashboard": "返回仪表盘"
+    },
     "toast": {
       "loginSuccess": "登录成功",
       "logoutSuccess": "已退出登录"
@@ -56,6 +61,7 @@
       "audit": "审计",
       "buckets": "桶",
       "dashboard": "仪表盘",
+      "iam": "IAM 与租户",
       "settings": "设置",
       "cluster": "集群",
       "health": "健康"
@@ -67,7 +73,14 @@
       "cluster": "拓扑、池与维护",
       "dashboard": "容量与请求概览",
       "health": "节点、磁盘与修复",
+      "iam": "用户、角色、策略与租户",
       "settings": "端点、限制与存储"
+    },
+    "roles": {
+      "admin": "管理员",
+      "operator": "运维员",
+      "auditor": "审计员",
+      "readonly": "只读"
     },
     "product": {
       "subtitle": "对象存储控制台",
@@ -112,6 +125,7 @@
     },
     "title": "访问密钥已创建",
     "toast": {
+      "accessKeyCopied": "Access Key 已复制",
       "secretCopied": "Secret Key 已复制"
     }
   },
@@ -121,11 +135,21 @@
       "creating": "创建中...",
       "editPolicy": "编辑策略",
       "disable": "禁用访问密钥",
-      "enable": "启用访问密钥"
+      "enable": "启用访问密钥",
+      "rotate": "轮换密钥",
+      "rotating": "轮换中..."
     },
     "deleteDialog": {
       "description": "删除访问密钥后，使用该密钥的 S3 请求将无法继续认证。",
       "title": "删除访问密钥"
+    },
+    "rotateDialog": {
+      "title": "轮换访问密钥",
+      "description": "生成继承原绑定关系和策略的新 Access Key 与 Secret Key。",
+      "disableOldKey": "立即禁用旧密钥",
+      "disableOldKeyHint": "取消勾选可在客户端平滑切换期间暂时保留旧密钥处于启用状态。",
+      "resultTitle": "访问密钥已轮换",
+      "resultDescription": "请立即保存新的 Access Key 和 Secret Key，关闭此窗口后将无法再次查看 Secret。"
     },
     "errors": {
       "createFailed": "创建访问密钥失败",
@@ -133,6 +157,7 @@
       "loadFailed": "加载访问密钥失败",
       "policySaveFailed": "保存访问密钥策略失败",
       "policyDeleteFailed": "删除访问密钥策略失败",
+      "rotateFailed": "轮换访问密钥失败",
       "statusFailed": "更新访问密钥状态失败"
     },
     "form": {
@@ -169,7 +194,8 @@
       "policySaved": "访问密钥策略已保存",
       "policyDeleted": "访问密钥策略已删除",
       "disabled": "访问密钥已禁用",
-      "enabled": "访问密钥已启用"
+      "enabled": "访问密钥已启用",
+      "rotated": "访问密钥已轮换"
     },
     "policyDialog": {
       "title": "访问密钥策略",
@@ -178,12 +204,25 @@
   },
   "audit": {
     "errors": {
-      "loadFailed": "加载审计记录失败"
+      "loadFailed": "加载审计记录失败",
+      "verifyFailed": "验证审计日志完整性失败"
     },
     "page": {
       "description": "查看控制台操作、资源变更和执行结果。",
       "eyebrow": "安全",
       "title": "审计日志"
+    },
+    "verify": {
+      "action": "验证完整性",
+      "verifying": "验证中...",
+      "toastValid": "审计哈希链校验通过（{{verified}}/{{total}} 条记录）",
+      "toastInvalid": "审计哈希链完整性校验失败",
+      "bannerValidTitle": "哈希链完整性校验通过",
+      "bannerInvalidTitle": "哈希链完整性受损",
+      "bannerValidDescription": "所有审计记录的 SHA-256 哈希链均校验一致，未检测到篡改。",
+      "bannerInvalidDescription": "首个异常记录位于序号 #{{sequence}}：{{reason}}",
+      "countSummary": "已验证 {{verified}} / {{total}}",
+      "latestHash": "最新哈希：{{hash}}"
     }
   },
   "auditTimeline": {
@@ -225,7 +264,10 @@
       "policy": "策略",
       "settings": "设置",
       "versions": "版本",
-      "lifecycle": "生命周期"
+      "lifecycle": "生命周期",
+      "encryption": "加密",
+      "quota": "配额",
+      "replication": "复制"
     },
     "toast": {
       "policyDeleted": "策略已删除",
@@ -287,6 +329,93 @@
         "expire90Abort7": "90 天过期 + 7 天中止未完成分片",
         "noncurrent30": "30 天后清理非当前版本",
         "prefixTempExpire7": "temp/ 前缀 7 天后过期"
+      }
+    },
+    "encryption": {
+      "title": "默认桶加密",
+      "description": "使用 SSE-S3 或 SSE-KMS 自动加密上传到此桶的新对象。",
+      "status": {
+        "enabled": "已启用"
+      },
+      "algorithms": {
+        "aes256": "AES256（SSE-S3 托管加密）",
+        "kms": "aws:kms（SSE-KMS 密钥管理）"
+      },
+      "fields": {
+        "algorithm": "加密算法",
+        "kmsKeyId": "KMS 主密钥 ID（可选）",
+        "kmsKeyIdPlaceholder": "alias/my-key 或密钥 ARN",
+        "bucketKeyEnabled": "启用 Bucket Key",
+        "bucketKeyHint": "通过桶级密钥派生对象密钥，减少 KMS 请求开销。"
+      },
+      "actions": {
+        "delete": "移除加密配置"
+      },
+      "toast": {
+        "saved": "桶加密配置已保存",
+        "deleted": "桶加密配置已移除"
+      },
+      "errors": {
+        "loadFailed": "加载桶加密配置失败",
+        "saveFailed": "保存桶加密配置失败",
+        "deleteFailed": "移除桶加密配置失败"
+      }
+    },
+    "quota": {
+      "usageTitle": "当前用量",
+      "usageDescription": "实时展示此桶已使用的存储容量和对象数量。",
+      "configTitle": "配额策略",
+      "configDescription": "为此桶配置总容量和对象数量的硬限制或软限制。",
+      "toast": {
+        "saved": "桶配额已保存",
+        "deleted": "桶配额已移除"
+      },
+      "errors": {
+        "loadFailed": "加载桶配额失败",
+        "saveFailed": "保存桶配额失败",
+        "deleteFailed": "移除桶配额失败"
+      }
+    },
+    "replication": {
+      "title": "桶复制",
+      "description": "将对象和可选删除标记异步复制到本地或远程 S3 目标桶。",
+      "ruleCount": "{{count}} 条规则",
+      "empty": "暂未配置复制规则，点击「添加规则」创建一条。",
+      "ruleTitle": "规则 #{{index}}",
+      "actions": {
+        "addRule": "添加规则",
+        "removeRule": "移除",
+        "deleteConfig": "删除配置"
+      },
+      "fields": {
+        "role": "IAM 角色 ARN（可选）",
+        "id": "规则 ID",
+        "priority": "优先级",
+        "status": "状态",
+        "prefix": "前缀过滤",
+        "prefixPlaceholder": "留空则匹配所有对象",
+        "deleteMarkers": "删除标记复制",
+        "destinationBucket": "目标桶",
+        "storageClass": "存储类别",
+        "defaultStorageClass": "保持源对象存储类别",
+        "remoteEndpoint": "远程 Endpoint（可选）",
+        "remoteEndpointPlaceholder": "https://s3.remote.example.com",
+        "remoteRegion": "远程 Region（可选）",
+        "remoteAccessKey": "远程 Access Key",
+        "remoteSecretKey": "远程 Secret Key",
+        "optional": "可选"
+      },
+      "toast": {
+        "saved": "复制配置已保存",
+        "deleted": "复制配置已删除"
+      },
+      "errors": {
+        "loadFailed": "加载复制配置失败",
+        "saveFailed": "保存复制配置失败",
+        "deleteFailed": "删除复制配置失败",
+        "rulesRequired": "请至少添加一条复制规则，或点击「删除配置」。",
+        "ruleIdRequired": "每条复制规则都必须填写规则 ID。",
+        "destinationBucketRequired": "每条复制规则都必须填写目标桶名称。"
       }
     }
   },
@@ -353,6 +482,11 @@
         "description": "管理 S3 访问密钥。",
         "keywords": "access key secret api credential",
         "label": "访问密钥"
+      },
+      "iam": {
+        "description": "管理 IAM 用户、角色、策略、租户与配额。",
+        "keywords": "iam user role policy tenant quota rbac sts 用户 角色 策略 租户 配额",
+        "label": "IAM 与租户"
       },
       "audit": {
         "description": "查看控制台操作审计记录。",
@@ -814,6 +948,262 @@
       "succeeded": "成功",
       "failed": "失败",
       "cancelled": "已取消"
+    },
+    "replication": {
+      "title": "复制任务",
+      "loading": "正在加载复制任务...",
+      "empty": "暂无复制任务记录",
+      "counts": {
+        "pending": "{{count}} 待处理",
+        "completed": "{{count}} 已完成",
+        "failed": "{{count}} 失败"
+      },
+      "filters": {
+        "all": "全部状态"
+      },
+      "statuses": {
+        "pending": "待处理",
+        "completed": "已完成",
+        "failed": "失败"
+      },
+      "columns": {
+        "source": "源对象",
+        "destination": "目标",
+        "rule": "规则",
+        "status": "状态",
+        "attempts": "尝试次数",
+        "updatedAt": "更新时间",
+        "action": "操作"
+      },
+      "actions": {
+        "retry": "重试"
+      },
+      "toast": {
+        "retried": "复制任务已重新加入重试队列"
+      },
+      "errors": {
+        "loadFailed": "加载复制任务失败",
+        "retryFailed": "重试复制任务失败"
+      }
+    }
+  },
+  "iam": {
+    "page": {
+      "eyebrow": "身份与多租户",
+      "title": "IAM 与租户",
+      "description": "管理 IAM 用户、STS 角色、可复用策略、多租户命名空间及租户配额。"
+    },
+    "errors": {
+      "loadFailed": "加载 IAM 资源失败"
+    },
+    "tabs": {
+      "users": "用户",
+      "roles": "角色",
+      "policies": "策略",
+      "tenants": "租户与配额"
+    },
+    "common": {
+      "global": "全局",
+      "noPoliciesAvailable": "暂未创建托管 IAM 策略。"
+    },
+    "users": {
+      "title": "IAM 用户",
+      "description": "创建带有附加策略、S3 访问密钥和可选控制台 RBAC 登录凭据的用户身份。",
+      "empty": "暂无 IAM 用户",
+      "actions": {
+        "create": "创建用户",
+        "createKey": "创建访问密钥"
+      },
+      "columns": {
+        "user": "用户",
+        "tenant": "租户",
+        "consoleRole": "控制台角色",
+        "policies": "策略",
+        "accessKeys": "密钥数",
+        "createdAt": "创建时间"
+      },
+      "createDialog": {
+        "title": "创建 IAM 用户",
+        "description": "配置所属租户、附加 IAM 策略及可选的控制台登录权限。",
+        "userName": "用户名",
+        "userNamePlaceholder": "alice",
+        "tenant": "租户",
+        "attachedPolicies": "附加策略",
+        "consoleRole": "控制台 RBAC 角色（可选）",
+        "noConsoleAccess": "不允许登录控制台",
+        "consolePassword": "控制台密码",
+        "consolePasswordPlaceholder": "请输入密码"
+      },
+      "deleteDialog": {
+        "title": "删除 IAM 用户",
+        "description": "删除后将移除该用户的 IAM 身份及控制台登录权限。"
+      },
+      "toast": {
+        "created": "IAM 用户已创建",
+        "deleted": "IAM 用户已删除",
+        "keyCreated": "已为用户 {{userName}} 创建访问密钥"
+      },
+      "errors": {
+        "nameRequired": "请输入用户名",
+        "passwordRequired": "分配控制台角色时必须设置控制台密码",
+        "createFailed": "创建 IAM 用户失败",
+        "createKeyFailed": "为用户创建访问密钥失败",
+        "deleteFailed": "删除 IAM 用户失败"
+      }
+    },
+    "roles": {
+      "title": "IAM 角色",
+      "description": "定义可通过 AWS STS AssumeRole 扮演的角色及信任策略和权限策略。",
+      "empty": "暂无 IAM 角色",
+      "sessionSeconds": "{{seconds}} 秒",
+      "actions": {
+        "create": "创建角色"
+      },
+      "columns": {
+        "role": "角色",
+        "tenant": "租户",
+        "policies": "策略",
+        "maxSession": "最大会话时长",
+        "createdAt": "创建时间"
+      },
+      "createDialog": {
+        "title": "创建 IAM 角色",
+        "description": "配置信任策略 JSON、最大会话时长和附加权限策略。",
+        "roleName": "角色名称",
+        "roleNamePlaceholder": "backup-reader",
+        "tenant": "租户",
+        "maxSessionDuration": "最大会话时长（秒，900 - 43200）",
+        "attachedPolicies": "附加策略",
+        "assumeRolePolicy": "AssumeRole 信任策略（JSON）"
+      },
+      "deleteDialog": {
+        "title": "删除 IAM 角色",
+        "description": "删除后将无法再通过 STS AssumeRole 扮演该角色。"
+      },
+      "toast": {
+        "created": "IAM 角色已创建",
+        "deleted": "IAM 角色已删除"
+      },
+      "errors": {
+        "nameRequired": "请输入角色名称",
+        "invalidTrustJson": "信任策略必须是有效 JSON",
+        "invalidDuration": "会话时长必须在 900 到 43200 秒之间",
+        "createFailed": "创建 IAM 角色失败",
+        "deleteFailed": "删除 IAM 角色失败"
+      }
+    },
+    "policies": {
+      "title": "IAM 策略",
+      "description": "可复用的 JSON 权限策略文档，支持附加到 IAM 用户和角色。",
+      "empty": "暂无 IAM 策略",
+      "actions": {
+        "create": "创建策略",
+        "edit": "编辑策略"
+      },
+      "columns": {
+        "policy": "策略",
+        "tenant": "租户",
+        "description": "描述",
+        "updatedAt": "更新时间"
+      },
+      "dialog": {
+        "createTitle": "创建 IAM 策略",
+        "editTitle": "编辑 IAM 策略",
+        "description": "编写包含 Allow/Deny 语句的 IAM JSON 策略文档。",
+        "policyName": "策略名称",
+        "policyNamePlaceholder": "s3-readonly",
+        "tenant": "租户",
+        "descriptionField": "描述（可选）",
+        "descriptionPlaceholder": "归档桶只读访问权限",
+        "document": "策略文档（JSON）"
+      },
+      "deleteDialog": {
+        "title": "删除 IAM 策略",
+        "description": "删除后将从 IAM 策略存储中移除该策略。"
+      },
+      "toast": {
+        "saved": "IAM 策略已保存",
+        "deleted": "IAM 策略已删除"
+      },
+      "errors": {
+        "nameRequired": "请输入策略名称",
+        "saveFailed": "保存 IAM 策略失败",
+        "deleteFailed": "删除 IAM 策略失败"
+      }
+    },
+    "tenants": {
+      "title": "租户与配额",
+      "description": "将用户、访问密钥与对象桶划分到隔离的租户命名空间，并配置存储配额。",
+      "empty": "暂无租户",
+      "actions": {
+        "create": "创建租户",
+        "quota": "配额"
+      },
+      "columns": {
+        "tenantId": "租户 ID",
+        "name": "名称",
+        "description": "描述",
+        "status": "状态",
+        "createdAt": "创建时间"
+      },
+      "createDialog": {
+        "title": "创建租户",
+        "description": "创建逻辑租户命名空间以隔离身份、访问密钥与配额。",
+        "tenantId": "租户 ID",
+        "tenantIdPlaceholder": "acme-prod",
+        "name": "显示名称",
+        "namePlaceholder": "Acme 生产环境",
+        "descriptionField": "描述（可选）",
+        "descriptionPlaceholder": "生产业务命名空间"
+      },
+      "deleteDialog": {
+        "title": "删除租户",
+        "description": "删除后将移除该租户命名空间记录。"
+      },
+      "toast": {
+        "created": "租户已创建",
+        "deleted": "租户已删除"
+      },
+      "errors": {
+        "fieldsRequired": "请填写租户 ID 和显示名称",
+        "createFailed": "创建租户失败",
+        "deleteFailed": "删除租户失败"
+      }
+    },
+    "quotas": {
+      "unlimited": "不限制",
+      "dialog": {
+        "title": "租户配额",
+        "description": "为租户 {{tenantId}} 配置存储容量和对象数量限制。"
+      },
+      "usage": {
+        "storage": "已用存储",
+        "objects": "已用对象数"
+      },
+      "fields": {
+        "mode": "执行模式",
+        "maxBytes": "最大存储容量",
+        "maxObjects": "最大对象数量"
+      },
+      "modes": {
+        "hard": "Hard（超出限制时拒绝写入）",
+        "soft": "Soft（超出限制时告警/审计）"
+      },
+      "actions": {
+        "remove": "移除配额"
+      },
+      "toast": {
+        "saved": "租户配额已保存",
+        "deleted": "租户配额已移除"
+      },
+      "errors": {
+        "loadFailed": "加载租户配额失败",
+        "saveFailed": "保存租户配额失败",
+        "deleteFailed": "移除租户配额失败",
+        "invalidBytes": "最大存储容量必须是正数",
+        "invalidObjects": "最大对象数量必须是正整数",
+        "atLeastOneLimit": "请至少设置一项限制（最大存储容量或最大对象数量）"
+      }
     }
   },
   "health": {

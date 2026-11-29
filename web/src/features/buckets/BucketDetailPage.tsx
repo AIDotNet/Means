@@ -1,13 +1,16 @@
 ﻿import { useCallback, useEffect, useState, type ComponentType } from "react"
 import {
   ActivityIcon,
+  ArrowRightLeftIcon,
   CalendarClockIcon,
   ChevronDownIcon,
   DatabaseIcon,
   FileJsonIcon,
   FolderTreeIcon,
+  GaugeIcon,
   HistoryIcon,
   ListChecksIcon,
+  LockIcon,
   RefreshCwIcon,
   SaveIcon,
   Settings2Icon,
@@ -16,6 +19,11 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 
+import {
+  BucketEncryptionPanel,
+  BucketQuotaPanel,
+  BucketReplicationPanel,
+} from "@/components/domain/BucketGovernancePanels"
 import { BucketSettingsPanel } from "@/components/domain/BucketSettingsPanel"
 import { ObjectBrowser } from "@/components/domain/ObjectBrowser"
 import { PolicyEditor } from "@/components/domain/PolicyEditor"
@@ -66,7 +74,16 @@ type BucketDetailPageProps = {
   bucketName: string
 }
 
-type BucketTab = "overview" | "objects" | "versions" | "lifecycle" | "policy" | "settings"
+type BucketTab =
+  | "overview"
+  | "objects"
+  | "versions"
+  | "lifecycle"
+  | "encryption"
+  | "quota"
+  | "replication"
+  | "policy"
+  | "settings"
 
 export function BucketDetailPage({ bucketName }: BucketDetailPageProps) {
   const { t } = useTranslation()
@@ -86,6 +103,9 @@ export function BucketDetailPage({ bucketName }: BucketDetailPageProps) {
     { id: "objects", label: t("bucketDetail.tabs.objects"), icon: FolderTreeIcon },
     { id: "versions", label: t("bucketDetail.tabs.versions"), icon: HistoryIcon },
     { id: "lifecycle", label: t("bucketDetail.tabs.lifecycle"), icon: ListChecksIcon },
+    { id: "encryption", label: t("bucketDetail.tabs.encryption"), icon: LockIcon },
+    { id: "quota", label: t("bucketDetail.tabs.quota"), icon: GaugeIcon },
+    { id: "replication", label: t("bucketDetail.tabs.replication"), icon: ArrowRightLeftIcon },
     { id: "policy", label: t("bucketDetail.tabs.policy"), icon: FileJsonIcon },
     { id: "settings", label: t("bucketDetail.tabs.settings"), icon: Settings2Icon },
   ]
@@ -165,7 +185,13 @@ export function BucketDetailPage({ bucketName }: BucketDetailPageProps) {
         await loadPolicy()
       } else if (activeTab === "settings") {
         await loadSettings()
-      } else if (activeTab === "versions" || activeTab === "lifecycle") {
+      } else if (
+        activeTab === "versions" ||
+        activeTab === "lifecycle" ||
+        activeTab === "encryption" ||
+        activeTab === "quota" ||
+        activeTab === "replication"
+      ) {
         // Child panels own their data lifecycle; remounting through the tab key is not needed.
         await Promise.resolve()
       } else {
@@ -202,6 +228,9 @@ export function BucketDetailPage({ bucketName }: BucketDetailPageProps) {
         {activeTab === "objects" ? <ObjectBrowser bucketName={bucketName} onObjectsChanged={loadSummary} /> : null}
         {activeTab === "versions" ? <VersionBrowser bucketName={bucketName} /> : null}
         {activeTab === "lifecycle" ? <LifecycleEditor bucketName={bucketName} /> : null}
+        {activeTab === "encryption" ? <BucketEncryptionPanel bucketName={bucketName} /> : null}
+        {activeTab === "quota" ? <BucketQuotaPanel bucketName={bucketName} /> : null}
+        {activeTab === "replication" ? <BucketReplicationPanel bucketName={bucketName} /> : null}
         {activeTab === "policy" ? (
           <PolicyEditor
             bucketName={bucketName}

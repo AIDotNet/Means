@@ -25,10 +25,24 @@ export function AuditTimeline({ entries }: AuditTimelineProps) {
           <div className="text-xs text-muted-foreground">{formatDateTime(entry.occurredAt)}</div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
+              {entry.sequenceNumber && entry.sequenceNumber > 0 ? (
+                <Badge variant="secondary" className="font-mono text-[10px]">
+                  #{entry.sequenceNumber}
+                </Badge>
+              ) : null}
               <span className="font-medium">{entry.action}</span>
               <Badge variant={entry.status === "success" ? "outline" : "destructive"}>
                 {entry.status}
               </Badge>
+              {entry.entryHash ? (
+                <Badge
+                  variant="outline"
+                  title={entry.entryHash}
+                  className="font-mono text-[10px] text-muted-foreground"
+                >
+                  {entry.entryHash.slice(0, 12)}
+                </Badge>
+              ) : null}
             </div>
             <div className="mt-1 truncate text-sm text-muted-foreground">
               {entry.resource}

@@ -1,5 +1,13 @@
 ﻿import { useCallback, useEffect, useState } from "react"
-import { BanIcon, CheckCircle2Icon, FileJsonIcon, KeyRoundIcon, PlusIcon, Trash2Icon } from "lucide-react"
+import {
+  BanIcon,
+  CheckCircle2Icon,
+  FileJsonIcon,
+  KeyRoundIcon,
+  PlusIcon,
+  RotateCwIcon,
+  Trash2Icon,
+} from "lucide-react"
 import { toast } from "sonner"
 
 import { AccessKeyDialog } from "@/components/domain/AccessKeyDialog"
@@ -17,10 +25,12 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
 import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
@@ -43,8 +53,12 @@ export function AccessKeysPage() {
   const [accessKey, setAccessKey] = useState("")
   const [created, setCreated] = useState<AccessKeySecretResult | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [dialogContext, setDialogContext] = useState<"created" | "rotated">("created")
   const [creating, setCreating] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null)
+  const [rotateTarget, setRotateTarget] = useState<string | null>(null)
+  const [disableOldKey, setDisableOldKey] = useState(true)
+  const [rotating, setRotating] = useState(false)
   const [policyTarget, setPolicyTarget] = useState<string | null>(null)
   const [policyValue, setPolicyValue] = useState("")
   const [policyLoading, setPolicyLoading] = useState(false)
@@ -70,6 +84,7 @@ export function AccessKeysPage() {
     try {
       const result = await api.createAccessKey(accessKey || undefined)
       setCreated(result)
+      setDialogContext("created")
       setDialogOpen(true)
       setAccessKey("")
       await load()
@@ -77,6 +92,32 @@ export function AccessKeysPage() {
       toast.error(error instanceof Error ? error.message : t("accessKeys.errors.createFailed"))
     } finally {
       setCreating(false)
+    }
+  }
+
+  const openRotateDialog = (key: string) => {
+    setRotateTarget(key)
+    setDisableOldKey(true)
+  }
+
+  const rotate = async () => {
+    if (!rotateTarget) {
+      return
+    }
+
+    setRotating(true)
+    try {
+      const result = await api.rotateAccessKey(rotateTarget, disableOldKey)
+      setRotateTarget(null)
+      setCreated(result.newKey)
+      setDialogContext("rotated")
+      setDialogOpen(true)
+      toast.success(t("accessKeys.toast.rotated"))
+      await load()
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : t("accessKeys.errors.rotateFailed"))
+    } finally {
+      setRotating(false)
     }
   }
 
@@ -198,10 +239,22 @@ export function AccessKeysPage() {
             {keys.map((key) => (
               <TableRow key={key.accessKey}>
                 <TableCell className="font-mono text-xs">
-                  <span className="inline-flex items-center gap-2">
-                    <KeyRoundIcon className="size-4 text-primary" />
-                    {key.accessKey}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-2">
+                      <KeyRoundIcon className="size-4 text-primary" />
+                      {key.accessKey}
+                    </span>
+                    {key.userName ? (
+                      <Badge variant="secondary" className="font-sans text-[10px]">
+                        {key.userName}
+                      </Badge>
+                    ) : null}
+                    {key.tenantId ? (
+                      <Badge variant="outline" className="font-sans text-[10px]">
+                        {key.tenantId}
+                      </Badge>
+                    ) : null}
+                  </div>
                 </TableCell>
                 <TableCell>
                   <Badge variant={key.enabled ? "outline" : "destructive"}>
@@ -221,6 +274,20 @@ export function AccessKeysPage() {
                     <Button
                       variant="ghost"
                       size="icon-sm"
+                      title={t("accessKeys.actions.rotate")}
+                      onClick={() => openRotateDialog(key.accessKey)}
+                    >
+                      <RotateCwIcon />
+                      <span className="sr-only">{t("accessKeys.actions.rotate")}</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      title={
+                        key.enabled
+                          ? t("accessKeys.actions.disable")
+                          : t("accessKeys.actions.enable")
+                      }
                       onClick={() => void toggleEnabled(key)}
                     >
                       {key.enabled ? <BanIcon /> : <CheckCircle2Icon />}
@@ -233,12 +300,18 @@ export function AccessKeysPage() {
                     <Button
                       variant="ghost"
                       size="icon-sm"
+                      title={t("accessKeys.actions.editPolicy")}
                       onClick={() => void openPolicyEditor(key.accessKey)}
                     >
                       <FileJsonIcon />
                       <span className="sr-only">{t("accessKeys.actions.editPolicy")}</span>
                     </Button>
-                    <Button variant="ghost" size="icon-sm" onClick={() => setDeleteTarget(key.accessKey)}>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      title={t("common.actions.delete")}
+                      onClick={() => setDeleteTarget(key.accessKey)}
+                    >
                       <Trash2Icon />
                       <span className="sr-only">{t("common.actions.delete")}</span>
                     </Button>
@@ -263,7 +336,59 @@ export function AccessKeysPage() {
           </TableBody>
         </Table>
       </div>
-      <AccessKeyDialog created={created} open={dialogOpen} onOpenChange={setDialogOpen} />
+      <AccessKeyDialog
+        created={created}
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        title={
+          dialogContext === "rotated"
+            ? t("accessKeys.rotateDialog.resultTitle")
+            : undefined
+        }
+        description={
+          dialogContext === "rotated"
+            ? t("accessKeys.rotateDialog.resultDescription")
+            : undefined
+        }
+      />
+      <Dialog open={rotateTarget !== null} onOpenChange={(open) => !open && setRotateTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <RotateCwIcon className="size-4 text-primary" />
+              {t("accessKeys.rotateDialog.title")}
+            </DialogTitle>
+            <DialogDescription>{t("accessKeys.rotateDialog.description")}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4">
+            <div className="rounded-md border bg-muted/40 px-3 py-2 font-mono text-sm break-all">
+              {rotateTarget}
+            </div>
+            <label className="flex cursor-pointer items-start gap-2.5 text-sm">
+              <Checkbox
+                checked={disableOldKey}
+                onCheckedChange={(checked) => setDisableOldKey(checked === true)}
+                className="mt-0.5"
+              />
+              <span className="grid gap-0.5 leading-snug">
+                <span className="font-medium">{t("accessKeys.rotateDialog.disableOldKey")}</span>
+                <span className="text-xs text-muted-foreground">
+                  {t("accessKeys.rotateDialog.disableOldKeyHint")}
+                </span>
+              </span>
+            </label>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRotateTarget(null)}>
+              {t("common.actions.cancel")}
+            </Button>
+            <Button onClick={rotate} disabled={rotating}>
+              <RotateCwIcon className={rotating ? "animate-spin" : ""} />
+              {rotating ? t("accessKeys.actions.rotating") : t("accessKeys.actions.rotate")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog open={policyTarget !== null} onOpenChange={(open) => !open && setPolicyTarget(null)}>
         <DialogContent className="max-w-3xl">
           <DialogHeader>
