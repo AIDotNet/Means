@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 1.0.0001 - 2026-12-03
+
+### Security & Access Control
+
+- Implemented IAM and STS support with IAM-style policy conditions, tenancy isolation, access-key rotation, immutable audit records, and Console RBAC enforcement.
+- Added IAM, STS, and Object Lock APIs to the SDK contract fixtures and client surface.
+
+### Data Protection & Governance
+
+- Implemented SSE-S3 and SSE-KMS server-side encryption for object storage.
+- Implemented Object Lock retention and legal hold, bucket/object quotas, and storage-class support.
+- Implemented cross-bucket and cross-cluster replication with retry tracking and replication task monitoring.
+
+### Storage Engine & Observability
+
+- Added structured logging across storage and control-plane operations.
+- Verified Reed-Solomon erasure coding and rebalance behavior with dedicated distributed tests.
+
+### Console, SDKs & Documentation
+
+- Added Console UI for IAM, encryption, quotas, replication, key rotation, audit verification, and related governance controls.
+- Documented IAM/STS, SSE, Object Lock, quotas, replication, RBAC, and structured logging.
+- Added cross-track end-to-end coverage plus an official AWSSDK.S3 and AWS SDK for JavaScript v3 compatibility matrix; marked the M7 S3 compatibility-matrix milestone verified.
+
 ## 1.0.0000 - 2026-11-29
 
 First official `1.0.0000` release of Means, adopting the `x.x.xxxx` release versioning scheme across the server, Web Console, documentation site, and C# / TypeScript SDKs.
