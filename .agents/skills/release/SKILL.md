@@ -133,16 +133,22 @@ git tag -a "v<x.x.xxxx>" -m "Release v<x.x.xxxx>"
      --notes-file <extracted-release-notes.md>
    ```
    > 如需随 Release 附带 C# SDK 产物，可在命令末尾附加 `SDKs/csharp/bin/Release/Means.Client.<nugetVer>.nupkg` 和 `SDKs/csharp/bin/Release/Means.Client.<nugetVer>.snupkg`。
+3. 推送 Tag 后，`.github/workflows/docker-release.yml` 会自动构建并发布 `linux/amd64` 与 `linux/arm64` Docker 镜像：
+   - 始终发布到 `ghcr.io/aidodotnet/means:<x.x.xxxx>` 与 `ghcr.io/aidodotnet/means:latest`。
+   - 若仓库配置了 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`，同时发布到 `hejiale010426/means:<x.x.xxxx>` 与 `hejiale010426/means:latest`。
+   - 补发历史版本可执行：`gh workflow run docker-release.yml --ref master -f version=<x.x.xxxx>`。
 
 ### 7. 发布后验收
 
 ```bash
 gh release view "v<x.x.xxxx>"
+gh run list --workflow docker-release.yml --limit 3
 git status
 git log -n 2 --decorate --oneline
 ```
 
 确认：
 - GitHub Release 页面已发布且非 Draft、非 Pre-release（正式版本）。
+- Docker release workflow 成功完成，且目标版本镜像 tag 已发布。
 - 远端 `master` 分支与 `v<x.x.xxxx>` Tag 指向同一 release commit。
 - 本地工作区干净。
