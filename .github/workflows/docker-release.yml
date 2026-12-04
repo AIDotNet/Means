@@ -111,7 +111,7 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          tags: ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+          tags: ghcr.io/aidotnet/means:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
           cache-from: type=gha,scope=means-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=means-${{ matrix.arch }}
 
@@ -157,14 +157,14 @@ jobs:
         run: |
           latest_args=()
           if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
-            latest_args=(-t ghcr.io/aidodotnet/means:latest)
+            latest_args=(-t ghcr.io/aidotnet/means:latest)
           fi
           docker buildx imagetools create \
-            -t "ghcr.io/aidodotnet/means:${VERSION}" \
+            -t "ghcr.io/aidotnet/means:${VERSION}" \
             "${latest_args[@]}" \
-            "ghcr.io/aidodotnet/means:${VERSION}-amd64" \
-            "ghcr.io/aidodotnet/means:${VERSION}-arm64"
-          docker buildx imagetools inspect "ghcr.io/aidodotnet/means:${VERSION}"
+            "ghcr.io/aidotnet/means:${VERSION}-amd64" \
+            "ghcr.io/aidotnet/means:${VERSION}-arm64"
+          docker buildx imagetools inspect "ghcr.io/aidotnet/means:${VERSION}"
 
       - name: Create Docker Hub multi-arch manifest
         if: ${{ needs.prepare.outputs.dockerhub_enabled == 'true' }}
@@ -188,12 +188,12 @@ jobs:
           {
             echo "### Docker release"
             echo
-            echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}"
+            echo "- ghcr.io/aidotnet/means:${{ needs.prepare.outputs.version }}"
             if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
-              echo "- ghcr.io/aidodotnet/means:latest"
+              echo "- ghcr.io/aidotnet/means:latest"
             fi
-            echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}-amd64"
-            echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}-arm64"
+            echo "- ghcr.io/aidotnet/means:${{ needs.prepare.outputs.version }}-amd64"
+            echo "- ghcr.io/aidotnet/means:${{ needs.prepare.outputs.version }}-arm64"
             if [ "${{ needs.prepare.outputs.dockerhub_enabled }}" = "true" ]; then
               echo "- hejiale010426/means:${{ needs.prepare.outputs.version }}"
               if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
