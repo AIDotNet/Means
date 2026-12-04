@@ -1,6 +1,8 @@
 ﻿using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -19,9 +21,12 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly ConcurrentQueue<PendingWrite> _pendingWrites = new();
     private readonly ReaderWriterLockSlim _indexLock = new(LockRecursionPolicy.NoRecursion);
-    private readonly Dictionary<string, byte[]> _items = new(StringComparer.Ordinal);
-    private readonly SortedSet<string> _orderedKeys = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, byte[]> _items = [with(comparer: StringComparer.Ordinal)];
+    private readonly SortedSet<string> _orderedKeys = [with(comparer: StringComparer.Ordinal)];
+    private readonly ConcurrentDictionary<string, CachedJsonEntry> _parsedCache = new(StringComparer.Ordinal);
     private FileStream? _wal;
+
+    private readonly record struct CachedJsonEntry(byte[] Source, object? Value);
 
     private MeansLogDb(string rootPath, string syncMode)
     {
@@ -67,6 +72,42 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         return ValueTask.CompletedTask;
     }
 
+    public bool ContainsKey(string key)
+    {
+        _indexLock.EnterReadLock();
+        try
+        {
+            return _items.ContainsKey(key);
+        }
+        finally
+        {
+            _indexLock.ExitReadLock();
+        }
+    }
+
+    public bool HasPrefix(string prefix)
+    {
+        _indexLock.EnterReadLock();
+        try
+        {
+            foreach (var key in _orderedKeys.GetViewBetween(prefix, PrefixUpperBound(prefix)))
+            {
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+
+                break;
+            }
+
+            return false;
+        }
+        finally
+        {
+            _indexLock.ExitReadLock();
+        }
+    }
+
     public Task<byte[]?> GetAsync(string key, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -95,12 +136,26 @@ public sealed partial class MeansLogDb : IAsyncDisposable
             _indexLock.ExitReadLock();
         }
 
-        return Task.FromResult(bytes is null ? default : JsonSerializer.Deserialize(bytes, XlJson.TypeInfo<T>()));
+        if (bytes is null)
+        {
+            return Task.FromResult<T?>(default);
+        }
+
+        if (_parsedCache.TryGetValue(key, out var cached)
+            && ReferenceEquals(cached.Source, bytes)
+            && (cached.Value is T typed || cached.Value is null))
+        {
+            return Task.FromResult(cached.Value is T hit ? hit : default);
+        }
+
+        var deserialized = JsonSerializer.Deserialize(bytes, XlJson.TypeInfo<T>());
+        _parsedCache[key] = new CachedJsonEntry(bytes, deserialized);
+        return Task.FromResult(deserialized);
     }
 
     public async Task PutJsonAsync<T>(string key, T value, CancellationToken cancellationToken)
     {
-        await PutBatchAsync([new LogDbMutation(key, JsonSerializer.SerializeToUtf8Bytes(value, XlJson.TypeInfo<T>()), false)], cancellationToken);
+        await PutBatchAsync([new LogDbPut(key, JsonSerializer.SerializeToUtf8Bytes(value, XlJson.TypeInfo<T>()))], cancellationToken);
     }
 
     public async Task PutBatchAsync(IReadOnlyList<LogDbMutation> mutations, CancellationToken cancellationToken)
@@ -123,7 +178,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
                 return;
             }
 
-            var batch = new List<PendingWrite>(8);
+            List<PendingWrite> batch = [with(capacity: 8)];
             var totalMutations = 0;
             while (batch.Count < 256 && _pendingWrites.TryDequeue(out var item))
             {
@@ -214,40 +269,49 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     private static ReadOnlyMemory<byte> EncodeFrame(IReadOnlyList<LogDbMutation> mutations)
     {
         var writer = new ArrayBufferWriter<byte>(256);
-        var headerSpan = writer.GetSpan(12);
+        _ = writer.GetSpan(12);
         writer.Advance(12);
 
         WriteInt32(writer, mutations.Count);
         foreach (var mutation in mutations)
         {
-            var keyByteCount = Encoding.UTF8.GetByteCount(mutation.Key);
-            WriteInt32(writer, keyByteCount);
-            var keySpan = writer.GetSpan(keyByteCount);
-            Encoding.UTF8.GetBytes(mutation.Key, keySpan);
-            writer.Advance(keyByteCount);
-
-            var flagSpan = writer.GetSpan(1);
-            flagSpan[0] = mutation.Delete ? (byte)1 : (byte)0;
-            writer.Advance(1);
-
-            if (mutation.Value is null)
+            switch (mutation)
             {
-                WriteInt32(writer, -1);
-                continue;
+                case LogDbPut put:
+                    WriteMutationHeader(writer, put.Key, isDelete: false);
+                    WriteInt32(writer, put.Value.Length);
+                    writer.Write(put.Value);
+                    break;
+                case LogDbDelete delete:
+                    WriteMutationHeader(writer, delete.Key, isDelete: true);
+                    WriteInt32(writer, -1);
+                    break;
+                case null:
+                    throw new InvalidOperationException("LogDbMutation has no value.");
             }
-
-            WriteInt32(writer, mutation.Value.Length);
-            writer.Write(mutation.Value);
         }
 
         var written = writer.WrittenSpan;
         var payloadLength = written.Length - 12;
         var crc = Crc32(written[12..]);
-        var fullSpan = System.Runtime.InteropServices.MemoryMarshal.AsMemory(writer.WrittenMemory).Span;
+        var fullSpan = MemoryMarshal.AsMemory(writer.WrittenMemory).Span;
         BinaryPrimitives.WriteUInt32LittleEndian(fullSpan[..4], BinaryMagic);
         BinaryPrimitives.WriteInt32LittleEndian(fullSpan.Slice(4, 4), payloadLength);
         BinaryPrimitives.WriteUInt32LittleEndian(fullSpan.Slice(8, 4), crc);
         return writer.WrittenMemory;
+    }
+
+    private static void WriteMutationHeader(ArrayBufferWriter<byte> writer, string key, bool isDelete)
+    {
+        var keyByteCount = Encoding.UTF8.GetByteCount(key);
+        WriteInt32(writer, keyByteCount);
+        var keySpan = writer.GetSpan(keyByteCount);
+        Encoding.UTF8.GetBytes(key, keySpan);
+        writer.Advance(keyByteCount);
+
+        var flagSpan = writer.GetSpan(1);
+        flagSpan[0] = isDelete ? (byte)1 : (byte)0;
+        writer.Advance(1);
     }
 
     private static void WriteInt32(ArrayBufferWriter<byte> writer, int value)
@@ -282,7 +346,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     public async Task<IReadOnlyList<KeyValuePair<string, byte[]>>> ScanAllPrefixAsync(string prefix, CancellationToken cancellationToken)
     {
         const int pageSize = 10_000;
-        var all = new List<KeyValuePair<string, byte[]>>();
+        List<KeyValuePair<string, byte[]>> all = [];
         string? afterKey = null;
         while (true)
         {
@@ -311,7 +375,7 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         _indexLock.EnterReadLock();
         try
         {
-            var results = new List<KeyValuePair<string, byte[]>>(Math.Min(boundedLimit, 1024));
+            List<KeyValuePair<string, byte[]>> results = [with(capacity: Math.Min(boundedLimit, 1024))];
             var startKey = afterKey is not null && string.CompareOrdinal(afterKey, prefix) > 0 ? afterKey : prefix;
             var endKey = PrefixUpperBound(prefix);
             if (string.CompareOrdinal(startKey, endKey) > 0)
@@ -348,6 +412,86 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         {
             _indexLock.ExitReadLock();
         }
+    }
+
+    public Task<IReadOnlyList<KeyValuePair<string, T>>> ScanPrefixJsonAsync<T>(string prefix, int limit, string? afterKey, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var boundedLimit = Math.Clamp(limit, 1, 100_000);
+        List<KeyValuePair<string, byte[]>> raw;
+        _indexLock.EnterReadLock();
+        try
+        {
+            raw = [with(capacity: Math.Min(boundedLimit, 1024))];
+            var startKey = afterKey is not null && string.CompareOrdinal(afterKey, prefix) > 0 ? afterKey : prefix;
+            var endKey = PrefixUpperBound(prefix);
+            if (string.CompareOrdinal(startKey, endKey) > 0)
+            {
+                return Task.FromResult<IReadOnlyList<KeyValuePair<string, T>>>([]);
+            }
+
+            foreach (var key in _orderedKeys.GetViewBetween(startKey, endKey))
+            {
+                if (afterKey is not null && string.CompareOrdinal(key, afterKey) <= 0)
+                {
+                    continue;
+                }
+
+                if (!key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                if (_items.TryGetValue(key, out var value))
+                {
+                    raw.Add(new KeyValuePair<string, byte[]>(key, value));
+                }
+
+                if (raw.Count >= boundedLimit)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            _indexLock.ExitReadLock();
+        }
+
+        if (raw.Count == 0)
+        {
+            return Task.FromResult<IReadOnlyList<KeyValuePair<string, T>>>([]);
+        }
+
+        var typeInfo = XlJson.TypeInfo<T>();
+        List<KeyValuePair<string, T>> decoded = [with(capacity: raw.Count)];
+        foreach (var entry in raw)
+        {
+            T? item;
+            if (_parsedCache.TryGetValue(entry.Key, out var cached)
+                && ReferenceEquals(cached.Source, entry.Value)
+                && cached.Value is T typed)
+            {
+                item = typed;
+            }
+            else
+            {
+                item = JsonSerializer.Deserialize(entry.Value, typeInfo);
+                if (item is not null)
+                {
+                    _parsedCache[entry.Key] = new CachedJsonEntry(entry.Value, item);
+                }
+            }
+
+            if (item is null)
+            {
+                throw new InvalidOperationException("Stored XlFs metadata is invalid.");
+            }
+
+            decoded.Add(new KeyValuePair<string, T>(entry.Key, item));
+        }
+
+        return Task.FromResult<IReadOnlyList<KeyValuePair<string, T>>>(decoded);
     }
 
     public async Task<MetadataSnapshotInfo> CreateSnapshotAsync(string snapshotPath, CancellationToken cancellationToken)
@@ -397,27 +541,28 @@ public sealed partial class MeansLogDb : IAsyncDisposable
             {
                 _items.Clear();
                 _orderedKeys.Clear();
+                _parsedCache.Clear();
                 foreach (var record in records.Where(record => !record.Delete && record.Value is not null))
                 {
                     _items[record.Key] = Convert.FromBase64String(record.Value!);
                     _orderedKeys.Add(record.Key);
                 }
-
             }
             finally
             {
                 _indexLock.ExitWriteLock();
             }
 
-            var mutations = new List<LogDbMutation>(_items.Count);
+            List<LogDbMutation> mutations;
             _indexLock.EnterReadLock();
             try
             {
+                mutations = [with(capacity: _orderedKeys.Count)];
                 foreach (var key in _orderedKeys)
                 {
                     if (_items.TryGetValue(key, out var val))
                     {
-                        mutations.Add(new LogDbMutation(key, val, false));
+                        mutations.Add(new LogDbPut(key, val));
                     }
                 }
             }
@@ -439,15 +584,16 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         await _writeLock.WaitAsync(cancellationToken);
         try
         {
-            var mutations = new List<LogDbMutation>();
+            List<LogDbMutation> mutations;
             _indexLock.EnterReadLock();
             try
             {
+                mutations = [with(capacity: _orderedKeys.Count)];
                 foreach (var key in _orderedKeys)
                 {
                     if (_items.TryGetValue(key, out var val))
                     {
-                        mutations.Add(new LogDbMutation(key, val, false));
+                        mutations.Add(new LogDbPut(key, val));
                     }
                 }
             }
@@ -479,13 +625,8 @@ public sealed partial class MeansLogDb : IAsyncDisposable
                     slice[j] = mutations[i + j];
                 }
 
-                var payload = EncodeMutations(slice);
-                var header = new byte[12];
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), BinaryMagic);
-                BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(4, 4), payload.Length);
-                BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8, 4), Crc32(payload));
-                await tempWal.WriteAsync(header, cancellationToken);
-                await tempWal.WriteAsync(payload, cancellationToken);
+                var frame = EncodeFrame(slice);
+                await tempWal.WriteAsync(frame, cancellationToken);
             }
 
             await tempWal.FlushAsync(cancellationToken);
@@ -507,87 +648,126 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         }
 
         var validLength = 0L;
+        var hasCorruptTail = false;
         await using var input = new FileStream(_walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        replayLoop:
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var header = new byte[12];
-            var read = await ReadExactOrPartialAsync(input, header, cancellationToken);
-            if (read == 0)
+            switch (await ReadWalFrameAsync(input, cancellationToken))
             {
-                break;
+                case WalFrameData data:
+                    Apply(data.Mutations);
+                    validLength = input.Position;
+                    break;
+                case WalEndOfFile:
+                    break replayLoop;
+                case WalCorruptTail:
+                case null:
+                    hasCorruptTail = true;
+                    break replayLoop;
             }
-
-            if (read != header.Length)
-            {
-                break;
-            }
-
-            var magic = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
-            if (magic != Magic && magic != BinaryMagic)
-            {
-                break;
-            }
-
-            var length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
-            var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8, 4));
-            if (length <= 0 || length > 32 * 1024 * 1024)
-            {
-                break;
-            }
-
-            var payload = new byte[length];
-            read = await ReadExactOrPartialAsync(input, payload, cancellationToken);
-            if (read != length || Crc32(payload) != expectedCrc)
-            {
-                break;
-            }
-
-            LogDbMutation[] mutations;
-            try
-            {
-                mutations = magic == BinaryMagic
-                    ? DecodeMutations(payload)
-                    : (JsonSerializer.Deserialize(payload, LogDbJsonTypeInfo<LogDbRecord[]>()) ?? [])
-                        .Select(record => new LogDbMutation(
-                            record.Key,
-                            record.Value is null ? null : Convert.FromBase64String(record.Value),
-                            record.Delete))
-                        .ToArray();
-            }
-            catch
-            {
-                break;
-            }
-
-            Apply(mutations);
-            validLength = input.Position;
         }
 
         input.Close();
-        using var truncate = new FileStream(_walPath, FileMode.Open, FileAccess.Write, FileShare.None);
-        truncate.SetLength(validLength);
+        if (hasCorruptTail)
+        {
+            using var truncate = new FileStream(_walPath, FileMode.Open, FileAccess.Write, FileShare.None);
+            truncate.SetLength(validLength);
+        }
+    }
+
+    private static async Task<WalFrameReadResult> ReadWalFrameAsync(Stream input, CancellationToken cancellationToken)
+    {
+        var header = new byte[12];
+        var read = await ReadExactOrPartialAsync(input, header, cancellationToken);
+        if (read == 0)
+        {
+            return new WalEndOfFile();
+        }
+
+        if (read != header.Length)
+        {
+            return new WalCorruptTail();
+        }
+
+        var magic = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4));
+        if (magic != Magic && magic != BinaryMagic)
+        {
+            return new WalCorruptTail();
+        }
+
+        var length = BinaryPrimitives.ReadInt32LittleEndian(header.AsSpan(4, 4));
+        var expectedCrc = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8, 4));
+        if (length <= 0 || length > 32 * 1024 * 1024)
+        {
+            return new WalCorruptTail();
+        }
+
+        var payload = new byte[length];
+        read = await ReadExactOrPartialAsync(input, payload, cancellationToken);
+        if (read != length || Crc32(payload) != expectedCrc)
+        {
+            return new WalCorruptTail();
+        }
+
+        try
+        {
+            var mutations = magic == BinaryMagic
+                ? DecodeMutations(payload)
+                : DecodeLegacyJsonMutations(payload);
+            return new WalFrameData(mutations);
+        }
+        catch
+        {
+            return new WalCorruptTail();
+        }
+    }
+
+    private static LogDbMutation[] DecodeLegacyJsonMutations(byte[] payload)
+    {
+        var records = JsonSerializer.Deserialize(payload, LogDbJsonTypeInfo<LogDbRecord[]>()) ?? [];
+        List<LogDbMutation> mutations = [with(capacity: records.Length)];
+        foreach (var record in records)
+        {
+            if (record.Delete)
+            {
+                mutations.Add(new LogDbDelete(record.Key));
+            }
+            else if (record.Value is not null)
+            {
+                mutations.Add(new LogDbPut(record.Key, Convert.FromBase64String(record.Value)));
+            }
+        }
+
+        return [.. mutations];
     }
 
     private void Apply(IReadOnlyList<LogDbMutation> mutations)
     {
         foreach (var mutation in mutations)
         {
-            if (mutation.Delete)
+            switch (mutation)
             {
-                if (_items.Remove(mutation.Key))
-                {
-                    RemoveOrderedKey(mutation.Key);
-                }
-            }
-            else if (mutation.Value is not null)
-            {
-                if (!_items.ContainsKey(mutation.Key))
-                {
-                    InsertOrderedKey(mutation.Key);
-                }
+                case LogDbDelete delete:
+                    if (_items.Remove(delete.Key))
+                    {
+                        RemoveOrderedKey(delete.Key);
+                    }
 
-                _items[mutation.Key] = mutation.Value.ToArray();
+                    _parsedCache.TryRemove(delete.Key, out _);
+                    break;
+                case LogDbPut put:
+                    if (!_items.ContainsKey(put.Key))
+                    {
+                        InsertOrderedKey(put.Key);
+                    }
+
+                    _items[put.Key] = put.Value.ToArray();
+                    _parsedCache.TryRemove(put.Key, out _);
+                    break;
+                case null:
+                    break;
             }
         }
     }
@@ -654,29 +834,6 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         return prefix + '\uffff';
     }
 
-    private static byte[] EncodeMutations(IReadOnlyList<LogDbMutation> mutations)
-    {
-        using var output = new MemoryStream();
-        WriteInt32(output, mutations.Count);
-        foreach (var mutation in mutations)
-        {
-            var keyBytes = Encoding.UTF8.GetBytes(mutation.Key);
-            WriteInt32(output, keyBytes.Length);
-            output.Write(keyBytes);
-            output.WriteByte(mutation.Delete ? (byte)1 : (byte)0);
-            if (mutation.Value is null)
-            {
-                WriteInt32(output, -1);
-                continue;
-            }
-
-            WriteInt32(output, mutation.Value.Length);
-            output.Write(mutation.Value);
-        }
-
-        return output.ToArray();
-    }
-
     private static LogDbMutation[] DecodeMutations(byte[] payload)
     {
         var offset = 0;
@@ -716,7 +873,18 @@ public sealed partial class MeansLogDb : IAsyncDisposable
                 offset += valueLength;
             }
 
-            mutations[i] = new LogDbMutation(key, value, delete);
+            if (delete)
+            {
+                mutations[i] = new LogDbDelete(key);
+            }
+            else if (value is not null)
+            {
+                mutations[i] = new LogDbPut(key, value);
+            }
+            else
+            {
+                throw new InvalidDataException("LogDb WAL put record is missing a value.");
+            }
         }
 
         if (offset != payload.Length)
@@ -725,13 +893,6 @@ public sealed partial class MeansLogDb : IAsyncDisposable
         }
 
         return mutations;
-    }
-
-    private static void WriteInt32(Stream output, int value)
-    {
-        Span<byte> buffer = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buffer, value);
-        output.Write(buffer);
     }
 
     private static int ReadInt32(byte[] payload, ref int offset)
@@ -757,8 +918,116 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     [JsonSerializable(typeof(List<LogDbRecord>))]
     [JsonSerializable(typeof(LogDbRecord[]))]
     private sealed partial class LogDbJsonContext : JsonSerializerContext;
+
+    private readonly record struct WalFrameData(LogDbMutation[] Mutations);
+
+    private readonly record struct WalEndOfFile;
+
+    private readonly record struct WalCorruptTail;
+
+    [Union]
+    private readonly struct WalFrameReadResult : IUnion
+    {
+        private readonly byte _tag;
+        private readonly LogDbMutation[]? _mutations;
+
+        public WalFrameReadResult(WalFrameData data)
+        {
+            _tag = 1;
+            _mutations = data.Mutations;
+        }
+
+        public WalFrameReadResult(WalEndOfFile eof)
+        {
+            _ = eof;
+            _tag = 2;
+            _mutations = null;
+        }
+
+        public WalFrameReadResult(WalCorruptTail corrupt)
+        {
+            _ = corrupt;
+            _tag = 3;
+            _mutations = null;
+        }
+
+        public object? Value => _tag switch
+        {
+            1 => new WalFrameData(_mutations!),
+            2 => new WalEndOfFile(),
+            3 => new WalCorruptTail(),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out WalFrameData value)
+        {
+            value = _tag == 1 ? new WalFrameData(_mutations!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out WalEndOfFile value)
+        {
+            value = default;
+            return _tag == 2;
+        }
+
+        public bool TryGetValue(out WalCorruptTail value)
+        {
+            value = default;
+            return _tag == 3;
+        }
+    }
 }
 
-public sealed record LogDbMutation(string Key, byte[]? Value, bool Delete);
+public readonly record struct LogDbPut(string Key, byte[] Value);
+
+public readonly record struct LogDbDelete(string Key);
+
+[Union]
+public readonly struct LogDbMutation : IUnion
+{
+    private readonly byte _tag;
+    private readonly string? _key;
+    private readonly byte[]? _value;
+
+    public LogDbMutation(LogDbPut put)
+    {
+        _tag = 1;
+        _key = put.Key;
+        _value = put.Value;
+    }
+
+    public LogDbMutation(LogDbDelete delete)
+    {
+        _tag = 2;
+        _key = delete.Key;
+        _value = null;
+    }
+
+    public string Key => _key ?? string.Empty;
+
+    public object? Value => _tag switch
+    {
+        1 => new LogDbPut(_key!, _value!),
+        2 => new LogDbDelete(_key!),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out LogDbPut value)
+    {
+        value = _tag == 1 ? new LogDbPut(_key!, _value!) : default;
+        return _tag == 1;
+    }
+
+    public bool TryGetValue(out LogDbDelete value)
+    {
+        value = _tag == 2 ? new LogDbDelete(_key!) : default;
+        return _tag == 2;
+    }
+}
 
 public sealed record LogDbStats(string SyncMode, int KeyCount, long WalBytes);

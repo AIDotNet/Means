@@ -5,6 +5,21 @@ using Microsoft.Extensions.Options;
 
 namespace Means.Services;
 
+internal closed record class ClusterTransportFileKind
+{
+    public static readonly ClusterTransportFileKind Shard = new ShardTransportKind();
+    public static readonly ClusterTransportFileKind Manifest = new ManifestTransportKind();
+
+    public string RouteSegment => this switch
+    {
+        ShardTransportKind => "shards",
+        ManifestTransportKind => "manifests"
+    };
+}
+
+internal sealed record ShardTransportKind : ClusterTransportFileKind;
+internal sealed record ManifestTransportKind : ClusterTransportFileKind;
+
 public sealed class HttpClusterShardTransport : IClusterShardTransport
 {
     private const string ClusterTokenHeader = "x-means-cluster-token";
@@ -25,93 +40,71 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
 
     public bool Enabled => !string.IsNullOrWhiteSpace(_options.Value.InternalAuthToken);
 
-    public async Task<ClusterShardWriteResult> WriteShardAsync(
+    public Task<ClusterShardWriteResult> WriteShardAsync(
         ClusterNodeInfo node,
         string diskId,
         string relativePath,
         Stream content,
         long expectedLength,
         string expectedChecksumSha256,
-        CancellationToken cancellationToken)
-    {
-        EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Put, ClusterFileUri(node, "shards", diskId, relativePath));
-        request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
-        request.Headers.TryAddWithoutValidation(ShardLengthHeader, expectedLength.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        request.Headers.TryAddWithoutValidation(ShardChecksumHeader, expectedChecksumSha256);
-        request.Content = new StreamContent(content);
-        request.Content.Headers.ContentLength = expectedLength;
-        using var response = await SendAsync(request, node, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw await ToTransportExceptionAsync(response, node, cancellationToken);
-        }
+        CancellationToken cancellationToken) =>
+        WriteClusterFileAsync(node, ClusterTransportFileKind.Shard, diskId, relativePath, content, expectedLength, expectedChecksumSha256, cancellationToken);
 
-        return new ClusterShardWriteResult(diskId, NormalizeRelativePath(relativePath), expectedLength, expectedChecksumSha256);
-    }
-
-    public async Task<ClusterShardReadResult> OpenShardAsync(
+    public Task<ClusterShardReadResult> OpenShardAsync(
         ClusterNodeInfo node,
         string diskId,
         string relativePath,
-        CancellationToken cancellationToken)
-    {
-        EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Get, ClusterFileUri(node, "shards", diskId, relativePath));
-        request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
-        var response = await SendAsync(request, node, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            using (response)
-            {
-                throw await ToTransportExceptionAsync(response, node, cancellationToken);
-            }
-        }
-
-        var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        return new ClusterShardReadResult(
-            diskId,
-            NormalizeRelativePath(relativePath),
-            response.Content.Headers.ContentLength ?? 0,
-            stream,
-            ContentPath: null,
-            Lease: response);
-    }
+        CancellationToken cancellationToken) =>
+        OpenClusterFileAsync(node, ClusterTransportFileKind.Shard, diskId, relativePath, cancellationToken);
 
     public Task<ClusterShardStatResult> StatShardAsync(
         ClusterNodeInfo node,
         string diskId,
         string relativePath,
-        CancellationToken cancellationToken)
-    {
-        return StatClusterFileAsync(node, "shards", diskId, relativePath, cancellationToken);
-    }
+        CancellationToken cancellationToken) =>
+        StatClusterFileAsync(node, ClusterTransportFileKind.Shard, diskId, relativePath, cancellationToken);
 
-    public async Task<bool> DeleteShardAsync(
+    public Task<bool> DeleteShardAsync(
         ClusterNodeInfo node,
         string diskId,
         string relativePath,
-        CancellationToken cancellationToken)
-    {
-        EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Delete, ClusterFileUri(node, "shards", diskId, relativePath));
-        request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
-        using var response = await SendAsync(request, node, cancellationToken);
-        if (response.StatusCode == HttpStatusCode.NotFound)
-        {
-            return false;
-        }
+        CancellationToken cancellationToken) =>
+        DeleteClusterFileAsync(node, ClusterTransportFileKind.Shard, diskId, relativePath, cancellationToken);
 
-        if (!response.IsSuccessStatusCode)
-        {
-            throw await ToTransportExceptionAsync(response, node, cancellationToken);
-        }
-
-        return true;
-    }
-
-    public async Task<ClusterShardWriteResult> WriteManifestAsync(
+    public Task<ClusterShardWriteResult> WriteManifestAsync(
         ClusterNodeInfo node,
+        string diskId,
+        string relativePath,
+        Stream content,
+        long expectedLength,
+        string expectedChecksumSha256,
+        CancellationToken cancellationToken) =>
+        WriteClusterFileAsync(node, ClusterTransportFileKind.Manifest, diskId, relativePath, content, expectedLength, expectedChecksumSha256, cancellationToken);
+
+    public Task<ClusterShardReadResult> OpenManifestAsync(
+        ClusterNodeInfo node,
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken) =>
+        OpenClusterFileAsync(node, ClusterTransportFileKind.Manifest, diskId, relativePath, cancellationToken);
+
+    public Task<ClusterShardStatResult> StatManifestAsync(
+        ClusterNodeInfo node,
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken) =>
+        StatClusterFileAsync(node, ClusterTransportFileKind.Manifest, diskId, relativePath, cancellationToken);
+
+    public Task<bool> DeleteManifestAsync(
+        ClusterNodeInfo node,
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken) =>
+        DeleteClusterFileAsync(node, ClusterTransportFileKind.Manifest, diskId, relativePath, cancellationToken);
+
+    private async Task<ClusterShardWriteResult> WriteClusterFileAsync(
+        ClusterNodeInfo node,
+        ClusterTransportFileKind kind,
         string diskId,
         string relativePath,
         Stream content,
@@ -120,7 +113,7 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
         CancellationToken cancellationToken)
     {
         EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Put, ClusterFileUri(node, "manifests", diskId, relativePath));
+        using var request = new HttpRequestMessage(HttpMethod.Put, ClusterFileUri(node, kind, diskId, relativePath));
         request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
         request.Headers.TryAddWithoutValidation(ShardLengthHeader, expectedLength.ToString(System.Globalization.CultureInfo.InvariantCulture));
         request.Headers.TryAddWithoutValidation(ShardChecksumHeader, expectedChecksumSha256);
@@ -135,14 +128,15 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
         return new ClusterShardWriteResult(diskId, NormalizeRelativePath(relativePath), expectedLength, expectedChecksumSha256);
     }
 
-    public async Task<ClusterShardReadResult> OpenManifestAsync(
+    private async Task<ClusterShardReadResult> OpenClusterFileAsync(
         ClusterNodeInfo node,
+        ClusterTransportFileKind kind,
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
     {
         EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Get, ClusterFileUri(node, "manifests", diskId, relativePath));
+        using var request = new HttpRequestMessage(HttpMethod.Get, ClusterFileUri(node, kind, diskId, relativePath));
         request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
         var response = await SendAsync(request, node, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -163,23 +157,15 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
             Lease: response);
     }
 
-    public Task<ClusterShardStatResult> StatManifestAsync(
+    private async Task<bool> DeleteClusterFileAsync(
         ClusterNodeInfo node,
-        string diskId,
-        string relativePath,
-        CancellationToken cancellationToken)
-    {
-        return StatClusterFileAsync(node, "manifests", diskId, relativePath, cancellationToken);
-    }
-
-    public async Task<bool> DeleteManifestAsync(
-        ClusterNodeInfo node,
+        ClusterTransportFileKind kind,
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
     {
         EnsureEnabled();
-        using var request = new HttpRequestMessage(HttpMethod.Delete, ClusterFileUri(node, "manifests", diskId, relativePath));
+        using var request = new HttpRequestMessage(HttpMethod.Delete, ClusterFileUri(node, kind, diskId, relativePath));
         request.Headers.TryAddWithoutValidation(ClusterTokenHeader, _options.Value.InternalAuthToken);
         using var response = await SendAsync(request, node, cancellationToken);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -197,7 +183,7 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
 
     private async Task<ClusterShardStatResult> StatClusterFileAsync(
         ClusterNodeInfo node,
-        string kind,
+        ClusterTransportFileKind kind,
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
@@ -269,7 +255,7 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
         };
     }
 
-    private static Uri ClusterFileUri(ClusterNodeInfo node, string kind, string diskId, string relativePath)
+    private static Uri ClusterFileUri(ClusterNodeInfo node, ClusterTransportFileKind kind, string diskId, string relativePath)
     {
         if (string.IsNullOrWhiteSpace(node.Endpoint))
         {
@@ -278,7 +264,7 @@ public sealed class HttpClusterShardTransport : IClusterShardTransport
 
         var baseUri = node.Endpoint.TrimEnd('/') + "/";
         var path = "api/internal/cluster/"
-            + Uri.EscapeDataString(kind)
+            + Uri.EscapeDataString(kind.RouteSegment)
             + "/"
             + Uri.EscapeDataString(diskId)
             + "/"

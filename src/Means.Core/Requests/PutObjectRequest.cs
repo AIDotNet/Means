@@ -20,4 +20,18 @@ public sealed record PutObjectRequest(
     ObjectLegalHold? LegalHold = null,
     string? TenantId = null,
     IReadOnlyDictionary<string, string>? Tags = null,
-    bool IsReplica = false);
+    bool IsReplica = false)
+    : ObjectWriteRequest(
+        Metadata,
+        ContentType,
+        CacheControl,
+        ContentDisposition,
+        ServerSideEncryption,
+        KmsKeyId,
+        StorageClass,
+        Retention,
+        LegalHold,
+        TenantId)
+{
+    public new string ContentType { get; init; } = ContentType;
+}

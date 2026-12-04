@@ -5,49 +5,52 @@ using Microsoft.Net.Http.Headers;
 
 namespace Means.Protocol.S3;
 
+internal readonly record struct NoUploadChecksum;
+
+internal readonly record struct HeaderUploadChecksum(S3ChecksumCalculator Calculator, string ExpectedValue);
+
+internal readonly record struct TrailerUploadChecksum(S3ChecksumCalculator Calculator, string TrailerName);
+
+internal union UploadChecksumPlan(NoUploadChecksum, HeaderUploadChecksum, TrailerUploadChecksum)
+{
+    public S3ChecksumCalculator? Calculator => this switch
+    {
+        NoUploadChecksum => null,
+        HeaderUploadChecksum header => header.Calculator,
+        TrailerUploadChecksum trailer => trailer.Calculator,
+        null => null
+    };
+}
+
 /// <summary>
 /// The payload stream for <c>PutObject</c> and <c>UploadPart</c>: it strips <c>aws-chunked</c>
 /// framing when present and verifies the integrity values the client attached to the upload.
 /// </summary>
-/// <remarks>
-/// Verification happens while the payload streams to storage, so a corrupted or truncated body
-/// fails the request instead of being committed as a valid object. AWS SDKs send the checksum in an
-/// <c>aws-chunked</c> trailer, which only arrives after the last payload byte; the computed value is
-/// therefore compared at end of stream and then echoed back on the response.
-/// </remarks>
 public sealed class S3UploadBodyStream : Stream
 {
     private readonly Stream _inner;
     private readonly AwsChunkedStream? _chunked;
-    private readonly S3ChecksumCalculator? _checksum;
-    private readonly string? _expectedChecksum;
-    private readonly string? _trailerChecksumName;
-    private readonly IncrementalHash? _md5;
-    private readonly byte[]? _expectedMd5;
+    private readonly UploadChecksumPlan _checksumPlan;
+    private readonly Md5Verifier? _md5Verifier;
     private bool _validated;
 
     private S3UploadBodyStream(
         Stream inner,
         AwsChunkedStream? chunked,
-        S3ChecksumCalculator? checksum,
-        string? expectedChecksum,
-        string? trailerChecksumName,
-        byte[]? expectedMd5)
+        UploadChecksumPlan checksumPlan,
+        Md5Verifier? md5Verifier)
     {
         _inner = inner;
         _chunked = chunked;
-        _checksum = checksum;
-        _expectedChecksum = expectedChecksum;
-        _trailerChecksumName = trailerChecksumName;
-        _expectedMd5 = expectedMd5;
-        _md5 = expectedMd5 is null ? null : IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        _checksumPlan = checksumPlan;
+        _md5Verifier = md5Verifier;
     }
 
     /// <summary>The checksum header to echo on the response, available once the body is consumed.</summary>
-    public string? ChecksumHeaderName => _checksum?.HeaderName;
+    public string? ChecksumHeaderName => _checksumPlan.Calculator?.HeaderName;
 
     /// <summary>The computed base64 checksum, available once the body is consumed.</summary>
-    public string? ChecksumValue => _validated ? _checksum?.ToBase64() : null;
+    public string? ChecksumValue => _validated ? _checksumPlan.Calculator?.ToBase64() : null;
 
     public override bool CanRead => true;
     public override bool CanSeek => false;
@@ -65,14 +68,14 @@ public sealed class S3UploadBodyStream : Stream
             ? new AwsChunkedStream(request.Body, AwsChunkedStream.GetDecodedContentLength(request))
             : null;
 
-        var (checksum, expectedChecksum, trailerName) = ResolveChecksum(request);
+        var checksumPlan = ResolveChecksum(request);
+        var expectedMd5 = ParseContentMd5(request);
+        var md5Verifier = expectedMd5 is null ? null : new Md5Verifier(expectedMd5);
         return new S3UploadBodyStream(
             chunked ?? request.Body,
             chunked,
-            checksum,
-            expectedChecksum,
-            trailerName,
-            ParseContentMd5(request));
+            checksumPlan,
+            md5Verifier);
     }
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
@@ -81,8 +84,8 @@ public sealed class S3UploadBodyStream : Stream
         if (read > 0)
         {
             var span = buffer.Span[..read];
-            _checksum?.Append(span);
-            _md5?.AppendData(span);
+            _checksumPlan.Calculator?.Append(span);
+            _md5Verifier?.Append(span);
             return read;
         }
 
@@ -121,8 +124,8 @@ public sealed class S3UploadBodyStream : Stream
     {
         if (disposing)
         {
-            _checksum?.Dispose();
-            _md5?.Dispose();
+            _checksumPlan.Calculator?.Dispose();
+            _md5Verifier?.Dispose();
             _chunked?.Dispose();
         }
 
@@ -138,7 +141,7 @@ public sealed class S3UploadBodyStream : Stream
 
         _validated = true;
 
-        if (_md5 is not null && !CryptographicOperations.FixedTimeEquals(_md5.GetCurrentHash(), _expectedMd5!))
+        if (_md5Verifier is not null && !_md5Verifier.Matches())
         {
             throw new MeansException(
                 MeansErrorCodes.BadDigest,
@@ -146,34 +149,28 @@ public sealed class S3UploadBodyStream : Stream
                 400);
         }
 
-        if (_checksum is null)
+        var verification = _checksumPlan switch
+        {
+            NoUploadChecksum => ((S3ChecksumCalculator Calculator, string Expected)?)null,
+            HeaderUploadChecksum header => (header.Calculator, header.ExpectedValue),
+            TrailerUploadChecksum trailer => _chunked?[trailer.TrailerName] is { } trailerValue
+                ? (trailer.Calculator, trailerValue)
+                : null,
+            null => null
+        };
+
+        if (verification is not { } target)
         {
             return;
         }
 
-        var expected = _expectedChecksum ?? ReadTrailerChecksum();
-        if (expected is null)
-        {
-            return;
-        }
-
-        if (!string.Equals(expected, _checksum.ToBase64(), StringComparison.Ordinal))
+        if (!string.Equals(target.Expected, target.Calculator.ToBase64(), StringComparison.Ordinal))
         {
             throw new MeansException(
                 MeansErrorCodes.XAmzContentChecksumMismatch,
-                $"The {S3Checksums.Name(_checksum.Algorithm)} checksum sent with the request does not match the uploaded payload.",
+                $"The {S3Checksums.Name(target.Calculator.Algorithm)} checksum sent with the request does not match the uploaded payload.",
                 400);
         }
-    }
-
-    private string? ReadTrailerChecksum()
-    {
-        return _trailerChecksumName is not null
-            && _chunked is not null
-            && _chunked.Trailers.TryGetValue(_trailerChecksumName, out var value)
-            && !string.IsNullOrWhiteSpace(value)
-                ? value
-                : null;
     }
 
     /// <summary>
@@ -181,7 +178,7 @@ public sealed class S3UploadBodyStream : Stream
     /// as a header. Algorithms Means does not recognise are ignored rather than rejected so that a
     /// newer client still uploads successfully, just without server-side verification.
     /// </summary>
-    private static (S3ChecksumCalculator? Calculator, string? Expected, string? TrailerName) ResolveChecksum(HttpRequest request)
+    private static UploadChecksumPlan ResolveChecksum(HttpRequest request)
     {
         foreach (var header in request.Headers)
         {
@@ -191,22 +188,22 @@ public sealed class S3UploadBodyStream : Stream
                 var value = header.Value.ToString();
                 if (!string.IsNullOrWhiteSpace(value))
                 {
-                    return (S3Checksums.CreateCalculator(headerAlgorithm), value.Trim(), null);
+                    return new HeaderUploadChecksum(S3Checksums.CreateCalculator(headerAlgorithm), value.Trim());
                 }
             }
         }
 
         if (S3Checksums.TryParseTrailerList(request.Headers[S3Checksums.TrailerHeader].ToString(), out var trailerName, out var trailerAlgorithm))
         {
-            return (S3Checksums.CreateCalculator(trailerAlgorithm), null, trailerName);
+            return new TrailerUploadChecksum(S3Checksums.CreateCalculator(trailerAlgorithm), trailerName);
         }
 
         if (S3Checksums.TryParse(request.Headers[S3Checksums.SdkAlgorithmHeader].ToString(), out var sdkAlgorithm))
         {
-            return (S3Checksums.CreateCalculator(sdkAlgorithm), null, S3Checksums.HeaderName(sdkAlgorithm));
+            return new TrailerUploadChecksum(S3Checksums.CreateCalculator(sdkAlgorithm), S3Checksums.HeaderName(sdkAlgorithm));
         }
 
-        return (null, null, null);
+        return new NoUploadChecksum();
     }
 
     private static byte[]? ParseContentMd5(HttpRequest request)
@@ -224,5 +221,16 @@ public sealed class S3UploadBodyStream : Stream
                 MeansErrorCodes.InvalidDigest,
                 "The Content-MD5 header is not a base64-encoded 128-bit digest.",
                 400);
+    }
+
+    private sealed class Md5Verifier(byte[] expected) : IDisposable
+    {
+        private readonly IncrementalHash _hash = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+
+        public void Append(ReadOnlySpan<byte> data) => _hash.AppendData(data);
+
+        public bool Matches() => CryptographicOperations.FixedTimeEquals(_hash.GetCurrentHash(), expected);
+
+        public void Dispose() => _hash.Dispose();
     }
 }

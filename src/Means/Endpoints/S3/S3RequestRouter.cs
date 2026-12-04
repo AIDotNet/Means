@@ -4,15 +4,16 @@ using Means.Protocol.S3;
 namespace Means.Endpoints.S3;
 
 /// <summary>
-/// Routes a resolved S3 address into service-level, bucket-level, or object-level handlers.
-/// Keeping this logic separate from endpoint execution makes later API expansion straightforward.
+/// Exhaustively dispatches a classified <see cref="S3Operation"/> into service-level,
+/// bucket-level, or object-level handlers using C# 15 closed-hierarchy pattern matching.
 /// </summary>
 internal static class S3RequestRouter
 {
-    public static async Task DispatchAsync(
+    public static Task DispatchAsync(
         HttpContext context,
-        S3Address address,
+        S3Operation operation,
         string region,
+        string requestId,
         IObjectStore store,
         IBucketEncryptionStore encryptionStore,
         IIamStore iamStore,
@@ -20,22 +21,20 @@ internal static class S3RequestRouter
         IQuotaStore quotaStore,
         IStorageClassPolicy storageClassPolicy,
         IReplicationStore replicationStore,
+        IBucketPolicyRepository policies,
         IConsoleStore consoleStore,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        if (address.BucketName is null)
+        return operation switch
         {
-            await DispatchServiceAsync(context, store, authorizer, cancellationToken);
-            return;
-        }
-
-        S3RequestParser.ValidateBucketName(address.BucketName);
-        if (address.ObjectKey is null)
-        {
-            await S3BucketEndpoint.HandleAsync(
+            ListBucketsOp => ListBucketsAsync(context, store, authorizer, cancellationToken),
+            UnsupportedServiceOp => throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported service-level operation.", 400),
+            S3CorsPreflightOp cors => S3Endpoint.HandleCorsPreflightAsync(context, store, cors.BucketName, cancellationToken),
+            S3BucketPolicyOp policy => S3PolicyEndpoint.HandleAsync(context, policy.BucketName, policies, authorizer, requestId, cancellationToken),
+            S3BucketOp bucketOp => DispatchBucketAsync(
                 context,
-                address.BucketName,
+                bucketOp,
                 region,
                 store,
                 encryptionStore,
@@ -44,15 +43,64 @@ internal static class S3RequestRouter
                 quotaStore,
                 replicationStore,
                 authorizer,
-                cancellationToken);
-            return;
-        }
+                cancellationToken),
+            S3ObjectOp objectOp => DispatchObjectAsync(
+                context,
+                objectOp,
+                store,
+                objectLockStore,
+                storageClassPolicy,
+                replicationStore,
+                consoleStore,
+                authorizer,
+                cancellationToken)
+        };
+    }
 
-        S3RequestParser.ValidateObjectKey(address.ObjectKey);
-        await S3ObjectEndpoint.HandleAsync(
+    private static Task DispatchBucketAsync(
+        HttpContext context,
+        S3BucketOp operation,
+        string region,
+        IObjectStore store,
+        IBucketEncryptionStore encryptionStore,
+        IIamStore iamStore,
+        IObjectLockStore objectLockStore,
+        IQuotaStore quotaStore,
+        IReplicationStore replicationStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        S3RequestParser.ValidateBucketName(operation.BucketName);
+        return S3BucketEndpoint.HandleAsync(
             context,
-            address.BucketName,
-            address.ObjectKey,
+            operation,
+            region,
+            store,
+            encryptionStore,
+            iamStore,
+            objectLockStore,
+            quotaStore,
+            replicationStore,
+            authorizer,
+            cancellationToken);
+    }
+
+    private static Task DispatchObjectAsync(
+        HttpContext context,
+        S3ObjectOp operation,
+        IObjectStore store,
+        IObjectLockStore objectLockStore,
+        IStorageClassPolicy storageClassPolicy,
+        IReplicationStore replicationStore,
+        IConsoleStore consoleStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        S3RequestParser.ValidateBucketName(operation.BucketName);
+        S3RequestParser.ValidateObjectKey(operation.Key);
+        return S3ObjectEndpoint.HandleAsync(
+            context,
+            operation,
             store,
             objectLockStore,
             storageClassPolicy,
@@ -62,17 +110,12 @@ internal static class S3RequestRouter
             cancellationToken);
     }
 
-    private static async Task DispatchServiceAsync(
+    private static async Task ListBucketsAsync(
         HttpContext context,
         IObjectStore store,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        if (!HttpMethods.IsGet(context.Request.Method))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported service-level operation.", 400);
-        }
-
         await authorizer.AuthorizeAsync(context, S3Actions.ListAllMyBuckets, null, null, requireAuthenticated: true, cancellationToken);
         var buckets = await store.ListBucketsAsync(cancellationToken);
         if (!string.IsNullOrWhiteSpace(authorizer.CurrentTenantId))

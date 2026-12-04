@@ -1,13 +1,82 @@
+using System.Runtime.CompilerServices;
+
 namespace Means.Protocol.S3;
 
 /// <summary>
-/// Result of inspecting SigV4 header or query authentication.
-/// Anonymous requests are represented explicitly so policy evaluation can still decide
-/// whether public read access is allowed.
+/// Request carried no SigV4 header or presigned query credentials.
 /// </summary>
-public sealed record SigV4AuthResult(bool IsSigned, bool IsAuthenticated, string? AccessKey, string? ErrorCode, string? ErrorMessage)
+public readonly record struct SigV4Anonymous;
+
+/// <summary>
+/// Request passed SigV4 signature and credential verification for <see cref="AccessKey"/>.
+/// </summary>
+public readonly record struct SigV4Authenticated(string AccessKey);
+
+/// <summary>
+/// Request attempted SigV4 authentication and failed with an S3-compatible error code and message.
+/// </summary>
+public readonly record struct SigV4AuthFailure(string ErrorCode, string ErrorMessage);
+
+/// <summary>
+/// Non-boxing C# 15 union representing the outcome of SigV4 header or presigned-URL verification.
+/// Eliminates mutually exclusive boolean/nullable fields and enforces exhaustive handling.
+/// </summary>
+[Union]
+public readonly struct SigV4AuthResult : IUnion
 {
-    public static SigV4AuthResult Anonymous { get; } = new(false, false, null, null, null);
+    private readonly byte _tag;
+    private readonly string? _first;
+    private readonly string? _second;
+
+    public SigV4AuthResult(SigV4Anonymous value)
+    {
+        _ = value;
+        _tag = 1;
+        _first = null;
+        _second = null;
+    }
+
+    public SigV4AuthResult(SigV4Authenticated value)
+    {
+        _tag = 2;
+        _first = value.AccessKey;
+        _second = null;
+    }
+
+    public SigV4AuthResult(SigV4AuthFailure value)
+    {
+        _tag = 3;
+        _first = value.ErrorCode;
+        _second = value.ErrorMessage;
+    }
+
+    public object? Value => _tag switch
+    {
+        1 => new SigV4Anonymous(),
+        2 => new SigV4Authenticated(_first!),
+        3 => new SigV4AuthFailure(_first!, _second!),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out SigV4Anonymous value)
+    {
+        value = default;
+        return _tag == 1;
+    }
+
+    public bool TryGetValue(out SigV4Authenticated value)
+    {
+        value = _tag == 2 ? new SigV4Authenticated(_first!) : default;
+        return _tag == 2;
+    }
+
+    public bool TryGetValue(out SigV4AuthFailure value)
+    {
+        value = _tag == 3 ? new SigV4AuthFailure(_first!, _second!) : default;
+        return _tag == 3;
+    }
 }
 
 /// <summary>

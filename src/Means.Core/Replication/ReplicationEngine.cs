@@ -6,8 +6,6 @@ namespace Means.Core;
 /// </summary>
 public sealed class ReplicationEngine
 {
-    private const double MaxRetryDelaySeconds = 3600.0;
-
     private readonly IObjectStore _objectStore;
     private readonly IReplicationStore _replicationStore;
     private readonly IObjectReplicationClient _replicationClient;
@@ -93,7 +91,7 @@ public sealed class ReplicationEngine
                 var error = TruncateError(ex.Message);
                 var nextAttemptAt = exhausted
                     ? (DateTimeOffset?)null
-                    : now.Add(ComputeRetryDelay(attemptCount, baseRetryDelaySeconds));
+                    : now.Add(IReplicationStore.ComputeRetryDelay(attemptCount, baseRetryDelaySeconds));
 
                 var updated = task with
                 {
@@ -127,14 +125,6 @@ public sealed class ReplicationEngine
         return new ReplicationWorkerResult(processed, replicated, failed, retried);
     }
 
-    public static TimeSpan ComputeRetryDelay(int attemptCount, int baseRetryDelaySeconds)
-    {
-        var baseSeconds = Math.Max(1, baseRetryDelaySeconds);
-        var exponent = Math.Clamp(attemptCount - 1, 0, 16);
-        var delaySeconds = Math.Min(MaxRetryDelaySeconds, baseSeconds * Math.Pow(2, exponent));
-        return TimeSpan.FromSeconds(delaySeconds);
-    }
-
     private async Task<ReplicationDestination> ResolveDestinationAsync(
         ReplicationTaskRecord task,
         CancellationToken cancellationToken)
@@ -148,8 +138,7 @@ public sealed class ReplicationEngine
         {
         }
 
-        var rule = config?.Rules.FirstOrDefault(r => string.Equals(r.Id, task.RuleId, StringComparison.Ordinal));
-        if (rule is not null)
+        if (config?[task.RuleId] is { } rule)
         {
             return rule.Destination;
         }
@@ -164,37 +153,25 @@ public sealed class ReplicationEngine
         ReplicationDestination destination,
         CancellationToken cancellationToken)
     {
-        var destBucket = destination.ResolveBucketName();
-        if (string.IsNullOrWhiteSpace(destBucket))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Replication destination bucket is empty.", 400);
-        }
-
-        var isRemote = !string.IsNullOrWhiteSpace(destination.Endpoint);
+        var target = destination.ToTarget();
         if (task.IsDeleteMarker)
         {
-            if (isRemote)
+            await (target switch
             {
-                await _replicationClient.ReplicateDeleteMarkerAsync(destination, task.Key, cancellationToken);
-                return;
-            }
-
-            if (await _objectStore.GetBucketAsync(destBucket, cancellationToken) is null)
-            {
-                throw new MeansException(MeansErrorCodes.NoSuchBucket, $"Destination bucket '{destBucket}' does not exist.", 404);
-            }
-
-            await _replicationStore.DeleteReplicaObjectAsync(destBucket, task.Key, versionId: null, cancellationToken);
+                RemoteReplicationTarget remote => _replicationClient.ReplicateDeleteMarkerAsync(remote.Destination, task.Key, cancellationToken),
+                LocalReplicationTarget local => DeleteLocalReplicaAsync(local.BucketName, task.Key, cancellationToken),
+                null => throw new MeansException(MeansErrorCodes.InvalidArgument, "Replication destination is missing.", 400)
+            });
             return;
         }
 
         await using var source = await _objectStore.GetObjectAsync(task.SourceBucket, task.Key, task.VersionId, cancellationToken);
         var tags = await _objectStore.GetObjectTaggingAsync(task.SourceBucket, task.Key, task.VersionId, cancellationToken);
 
-        if (isRemote)
+        await (target switch
         {
-            await _replicationClient.ReplicateObjectAsync(
-                destination,
+            RemoteReplicationTarget remote => _replicationClient.ReplicateObjectAsync(
+                remote.Destination,
                 new RemoteReplicationObject(
                     task.Key,
                     source.Info.ContentType,
@@ -204,22 +181,31 @@ public sealed class ReplicationEngine
                     tags.Tags,
                     source.Info.CacheControl,
                     source.Info.ContentDisposition),
-                cancellationToken);
-            return;
+                cancellationToken),
+            LocalReplicationTarget local => _objectStore.PutObjectAsync(
+                new PutObjectRequest(
+                    local.BucketName,
+                    task.Key,
+                    source.Content,
+                    source.Info.ContentType,
+                    source.Info.Metadata,
+                    source.Info.CacheControl,
+                    source.Info.ContentDisposition,
+                    Tags: tags.Tags,
+                    IsReplica: true),
+                cancellationToken),
+            null => throw new MeansException(MeansErrorCodes.InvalidArgument, "Replication destination is missing.", 400)
+        });
+    }
+
+    private async Task DeleteLocalReplicaAsync(string destBucket, string key, CancellationToken cancellationToken)
+    {
+        if (await _objectStore.GetBucketAsync(destBucket, cancellationToken) is null)
+        {
+            throw new MeansException(MeansErrorCodes.NoSuchBucket, $"Destination bucket '{destBucket}' does not exist.", 404);
         }
 
-        await _objectStore.PutObjectAsync(
-            new PutObjectRequest(
-                destBucket,
-                task.Key,
-                source.Content,
-                source.Info.ContentType,
-                source.Info.Metadata,
-                source.Info.CacheControl,
-                source.Info.ContentDisposition,
-                Tags: tags.Tags,
-                IsReplica: true),
-            cancellationToken);
+        await _replicationStore.DeleteReplicaObjectAsync(destBucket, key, versionId: null, cancellationToken);
     }
 
     private async Task UpdateAggregateObjectStatusAsync(

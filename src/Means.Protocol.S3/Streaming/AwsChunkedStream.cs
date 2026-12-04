@@ -17,7 +17,7 @@ public sealed class AwsChunkedStream : Stream
     private readonly Stream _inner;
     private readonly byte[] _buffer;
     private readonly long? _expectedDecodedLength;
-    private readonly Dictionary<string, string> _trailers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _trailers = [with(StringComparer.OrdinalIgnoreCase)];
     private int _bufferStart;
     private int _bufferEnd;
     private long _chunkRemaining;

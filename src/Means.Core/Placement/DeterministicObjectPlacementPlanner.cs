@@ -13,17 +13,17 @@ public sealed class DeterministicObjectPlacementPlanner(string placementSeed = "
 {
     public ObjectPlacementPlan PlanPlacement(ObjectPlacementRequest request, ClusterTopology topology)
     {
-        ValidateRequest(request);
+        IObjectPlacementPlanner.ValidateRequest(request);
 
         var allCandidates = topology.Nodes
             .Where(node => node.Status == ClusterNodeStatuses.Online)
             .SelectMany(node => node.Disks
                 .Where(disk => disk.Status == StorageDiskStatuses.Online)
-                .Where(disk => HasWriteCapacity(disk, request))
+                .Where(disk => IObjectPlacementPlanner.HasWriteCapacity(disk, request))
                 .Where(disk => request.PoolId is null || string.Equals(disk.PoolId, request.PoolId, StringComparison.Ordinal))
                 .Select(disk => new PlacementCandidate(
                     node.NodeId,
-                    NormalizeFaultDomain(node.FaultDomain, node.NodeId),
+                    IObjectPlacementPlanner.NormalizeFaultDomain(node.FaultDomain, node.NodeId),
                     disk.DiskId,
                     disk.PoolId,
                     disk.MountPath,
@@ -43,9 +43,9 @@ public sealed class DeterministicObjectPlacementPlanner(string placementSeed = "
                 503);
         }
 
-        var selected = new List<PlacementCandidate>(request.ReplicaCount);
-        var selectedNodes = new HashSet<string>(StringComparer.Ordinal);
-        var selectedFaultDomains = new HashSet<string>(StringComparer.Ordinal);
+        List<PlacementCandidate> selected = [with(capacity: request.ReplicaCount)];
+        HashSet<string> selectedNodes = [with(capacity: request.ReplicaCount, comparer: StringComparer.Ordinal)];
+        HashSet<string> selectedFaultDomains = [with(capacity: request.ReplicaCount, comparer: StringComparer.Ordinal)];
 
         SelectCandidates(candidate =>
             !selectedFaultDomains.Contains(candidate.FaultDomain)
@@ -122,60 +122,6 @@ public sealed class DeterministicObjectPlacementPlanner(string placementSeed = "
             .Select(group => group.ToArray())
             .ToArray();
         return eligiblePools.Length == 0 ? [] : eligiblePools[0];
-    }
-
-    private static void ValidateRequest(ObjectPlacementRequest request)
-    {
-        if (string.IsNullOrWhiteSpace(request.BucketName) || string.IsNullOrWhiteSpace(request.ObjectKey))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Bucket and object key are required.", 400);
-        }
-
-        if (request.ReplicaCount is < 1 or > 16)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Replica count must be between 1 and 16.", 400);
-        }
-
-        if (request.ContentLength < 0)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Content length cannot be negative.", 400);
-        }
-
-        if (request.MinimumAvailableBytesAfterWrite < 0)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Minimum available bytes after write cannot be negative.", 400);
-        }
-
-        if (request.MinimumAvailableRatioAfterWrite is < 0 or > 1)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Minimum available ratio after write must be between 0 and 1.", 400);
-        }
-
-        if (request.MinimumDistinctFaultDomains < 0 || request.MinimumDistinctFaultDomains > request.ReplicaCount)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Minimum distinct fault domains must be between 0 and replica count.", 400);
-        }
-    }
-
-    private static bool HasWriteCapacity(StorageDiskInfo disk, ObjectPlacementRequest request)
-    {
-        var remainingBytes = disk.AvailableBytes - request.ContentLength;
-        if (remainingBytes < 0)
-        {
-            return false;
-        }
-
-        var minimumBytes = Math.Max(
-            request.MinimumAvailableBytesAfterWrite,
-            (long)Math.Ceiling(Math.Max(0, disk.TotalBytes) * request.MinimumAvailableRatioAfterWrite));
-        return remainingBytes >= minimumBytes;
-    }
-
-    private static string NormalizeFaultDomain(string? faultDomain, string nodeId)
-    {
-        return string.IsNullOrWhiteSpace(faultDomain)
-            ? nodeId
-            : faultDomain.Trim();
     }
 
     private ulong Score(ObjectPlacementRequest request, PlacementCandidate candidate)

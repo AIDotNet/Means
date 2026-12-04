@@ -1,4 +1,5 @@
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -18,7 +19,7 @@ public sealed class LoginAttemptTracker
     private const int MaxBackoffExponent = 16;
 
     private readonly object _sync = new();
-    private readonly Dictionary<string, AttemptState> _states = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, AttemptState> _states = [with(StringComparer.Ordinal)];
     private DateTimeOffset _lastCleanup = DateTimeOffset.MinValue;
 
     /// <summary>
@@ -116,13 +117,13 @@ public sealed class LoginAttemptTracker
 
         if (retryAfter > TimeSpan.Zero)
         {
-            return new LoginAttemptStatus(false, retryAfter, 0);
+            return new LoginAttemptLockedOut(retryAfter);
         }
 
         var remaining = Math.Min(
             RemainingAttempts(ipState, options.MaxFailedAttemptsPerIp),
             RemainingAttempts(userState, options.MaxFailedAttemptsPerUser));
-        return new LoginAttemptStatus(true, TimeSpan.Zero, remaining);
+        return new LoginAttemptAllowed(remaining);
     }
 
     private static int RemainingAttempts(AttemptState? state, int threshold)
@@ -274,5 +275,55 @@ public sealed class LoginAttemptTracker
     }
 }
 
-/// <summary>Result of a login attempt check or failure registration.</summary>
-public readonly record struct LoginAttemptStatus(bool IsAllowed, TimeSpan RetryAfter, int RemainingAttempts);
+/// <summary>Login attempt is permitted with the specified number of remaining failures before lockout.</summary>
+public readonly record struct LoginAttemptAllowed(int RemainingAttempts);
+
+/// <summary>Login attempt is currently locked out for <see cref="RetryAfter"/>.</summary>
+public readonly record struct LoginAttemptLockedOut(TimeSpan RetryAfter);
+
+/// <summary>
+/// Non-boxing C# 15 union representing the result of a login attempt check or failure registration.
+/// Eliminates the impossible state where both <c>RetryAfter</c> and <c>RemainingAttempts</c> coexist.
+/// </summary>
+[Union]
+public readonly struct LoginAttemptStatus : IUnion
+{
+    private readonly byte _tag;
+    private readonly TimeSpan _retryAfter;
+    private readonly int _remainingAttempts;
+
+    public LoginAttemptStatus(LoginAttemptAllowed value)
+    {
+        _tag = 1;
+        _remainingAttempts = value.RemainingAttempts;
+        _retryAfter = TimeSpan.Zero;
+    }
+
+    public LoginAttemptStatus(LoginAttemptLockedOut value)
+    {
+        _tag = 2;
+        _retryAfter = value.RetryAfter;
+        _remainingAttempts = 0;
+    }
+
+    public object? Value => _tag switch
+    {
+        1 => new LoginAttemptAllowed(_remainingAttempts),
+        2 => new LoginAttemptLockedOut(_retryAfter),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out LoginAttemptAllowed value)
+    {
+        value = _tag == 1 ? new LoginAttemptAllowed(_remainingAttempts) : default;
+        return _tag == 1;
+    }
+
+    public bool TryGetValue(out LoginAttemptLockedOut value)
+    {
+        value = _tag == 2 ? new LoginAttemptLockedOut(_retryAfter) : default;
+        return _tag == 2;
+    }
+}

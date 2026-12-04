@@ -63,7 +63,7 @@ public static class MeansDataPlaneServiceCollectionExtensions
         });
 
         // XlFs is the storage backend; metadata is handled by the in-process MeansLogDb.
-        services.AddSingleton<IStorageClassPolicy>(DefaultStorageClassPolicy.Instance);
+        services.AddSingleton<IStorageClassPolicy>(IStorageClassPolicy.Default);
         services.AddSingleton<XlFsStore>();
         services.AddSingleton<IObjectStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IObjectLockStore>(services => services.GetRequiredService<XlFsStore>());

@@ -61,16 +61,16 @@ public sealed partial class XlFsStore
 
         var normalized = NormalizeMetadata(tags.Tags);
         var updated = record with { Tags = normalized };
-        var mutations = new List<LogDbMutation>();
+        List<LogDbMutation> mutations = [];
         if (!string.IsNullOrWhiteSpace(record.VersionId))
         {
-            mutations.Add(new(Keys.Version(bucketName, key, record.VersionId), Serialize(updated), false));
+            mutations.Add(new LogDbPut(Keys.Version(bucketName, key, record.VersionId), Serialize(updated)));
         }
 
         var current = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
         if (current is not null && string.Equals(current.ObjectId, record.ObjectId, StringComparison.Ordinal))
         {
-            mutations.Add(new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(updated), false));
+            mutations.Add(new LogDbPut(Keys.CurrentObject(bucketName, key), Serialize(updated)));
         }
 
         await Db.PutBatchAsync(mutations, cancellationToken);
@@ -92,11 +92,12 @@ public sealed partial class XlFsStore
         string? versionId,
         CancellationToken cancellationToken)
     {
+        Dictionary<string, string> emptyTags = [with(comparer: StringComparer.OrdinalIgnoreCase)];
         return PutObjectTaggingAsync(
             bucketName,
             key,
             versionId,
-            new ObjectTagSet(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)),
+            new ObjectTagSet(emptyTags),
             cancellationToken);
     }
 
@@ -120,7 +121,7 @@ public sealed partial class XlFsStore
     public async Task DeleteBucketLifecycleAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Lifecycle(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.Lifecycle(bucketName))], cancellationToken);
     }
 
     public async Task<int> ApplyLifecycleRulesAsync(
@@ -194,9 +195,9 @@ public sealed partial class XlFsStore
                             }
 
                             await Db.PutBatchAsync([
-                                new LogDbMutation(Keys.Version(record.BucketName, record.Key, record.VersionId), null, true),
-                                new LogDbMutation(Keys.ObjectRetention(record.BucketName, record.Key, record.VersionId), null, true),
-                                new LogDbMutation(Keys.ObjectLegalHold(record.BucketName, record.Key, record.VersionId), null, true)
+                                new LogDbDelete(Keys.Version(record.BucketName, record.Key, record.VersionId)),
+                                new LogDbDelete(Keys.ObjectRetention(record.BucketName, record.Key, record.VersionId)),
+                                new LogDbDelete(Keys.ObjectLegalHold(record.BucketName, record.Key, record.VersionId))
                             ], cancellationToken);
                             if (!record.IsDeleteMarker)
                             {
@@ -251,7 +252,7 @@ public sealed partial class XlFsStore
     public async Task DeleteBucketCorsAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Cors(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.Cors(bucketName))], cancellationToken);
     }
 
     public async Task<BucketNotificationConfiguration?> GetBucketNotificationAsync(
@@ -274,7 +275,7 @@ public sealed partial class XlFsStore
     public async Task DeleteBucketNotificationAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Notification(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.Notification(bucketName))], cancellationToken);
     }
 
     private async Task UpdateManifestTagsAsync(
@@ -282,6 +283,7 @@ public sealed partial class XlFsStore
         IReadOnlyDictionary<string, string> tags,
         CancellationToken cancellationToken)
     {
+        _manifestCache.TryRemove(record.ObjectId, out _);
         foreach (var disk in _disks)
         {
             var path = Path.Combine(disk.RootPath, ObjectManifestRelativePath(record.BucketName, record.ObjectId));

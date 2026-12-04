@@ -71,12 +71,12 @@ public sealed class ListObjectsResult
 
     public string? NextContinuationToken { get; set; }
 
-    public List<ObjectSummary> Objects { get; set; } = new();
+    public List<ObjectSummary> Objects { get; set; } = [];
 
-    public List<string> CommonPrefixes { get; set; } = new();
+    public List<string> CommonPrefixes { get; set; } = [];
 }
 
-public sealed class BucketVersioningResult
+public sealed class BucketVersioningResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -104,7 +104,7 @@ public sealed class ObjectVersionSummary
     public DateTimeOffset? LastModified { get; set; }
 }
 
-public sealed class ListObjectVersionsResult
+public sealed class ListObjectVersionsResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -118,9 +118,9 @@ public sealed class ListObjectVersionsResult
 
     public string? NextVersionIdMarker { get; set; }
 
-    public List<ObjectVersionSummary> Versions { get; set; } = new();
+    public List<ObjectVersionSummary> Versions { get; set; } = [];
 
-    public List<string> CommonPrefixes { get; set; } = new();
+    public List<string> CommonPrefixes { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -129,7 +129,7 @@ public sealed class ListObjectVersionsResult
 
 public sealed class BucketLifecycleConfiguration
 {
-    public List<LifecycleRule> Rules { get; set; } = new();
+    public List<LifecycleRule> Rules { get; set; } = [];
 }
 
 public sealed class LifecycleRule
@@ -147,7 +147,7 @@ public sealed class LifecycleRule
     public int? AbortIncompleteMultipartUploadDays { get; set; }
 }
 
-public sealed class BucketLifecycleResult
+public sealed class BucketLifecycleResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -158,7 +158,7 @@ public sealed class BucketLifecycleResult
     public string? RequestId { get; set; }
 }
 
-public sealed class BucketXmlConfigurationResult
+public sealed class BucketXmlConfigurationResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -169,7 +169,7 @@ public sealed class BucketXmlConfigurationResult
     public string? RequestId { get; set; }
 }
 
-public sealed class ObjectTaggingResult
+public sealed class ObjectTaggingResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -177,7 +177,7 @@ public sealed class ObjectTaggingResult
 
     public string? VersionId { get; set; }
 
-    public Dictionary<string, string> Tags { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> Tags { get; set; } = [with(StringComparer.Ordinal)];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -187,7 +187,7 @@ public sealed class ObjectTaggingResult
 /// <summary>
 /// Metadata returned by HEAD object and GET object.
 /// </summary>
-public class ObjectHeadResult
+public sealed class ObjectHeadResult : IMeansResponse, IMeansResponseMetadata
 {
     public string? BucketName { get; set; }
 
@@ -221,7 +221,7 @@ public class ObjectHeadResult
 
     public string? RequestId { get; set; }
 
-    public Dictionary<string, string> Metadata { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> Metadata { get; set; } = [with(StringComparer.OrdinalIgnoreCase)];
 }
 
 /// <summary>
@@ -269,7 +269,7 @@ public sealed class GetObjectResult : IDisposable, IAsyncDisposable
 /// <summary>
 /// Result returned after PUT object.
 /// </summary>
-public sealed class PutObjectResult
+public sealed class PutObjectResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -286,7 +286,7 @@ public sealed class PutObjectResult
     public string? RequestId { get; set; }
 }
 
-public sealed class DeleteObjectResult
+public sealed class DeleteObjectResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -304,7 +304,7 @@ public sealed class DeleteObjectResult
 /// <summary>
 /// Result returned after server-side object copy.
 /// </summary>
-public sealed class CopyObjectResult
+public sealed class CopyObjectResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -353,7 +353,7 @@ public sealed class CopyObjectOptions
 /// <summary>
 /// Multipart upload session returned after CreateMultipartUpload.
 /// </summary>
-public sealed class MultipartUploadResult
+public sealed class MultipartUploadResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -369,7 +369,7 @@ public sealed class MultipartUploadResult
 /// <summary>
 /// Result returned after uploading one multipart part.
 /// </summary>
-public sealed class UploadPartResult
+public sealed class UploadPartResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -411,7 +411,7 @@ public sealed class UploadPartCopyOptions
 /// <summary>
 /// Result returned after server-side UploadPartCopy.
 /// </summary>
-public sealed class CopyPartResult
+public sealed class CopyPartResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -459,7 +459,7 @@ public sealed class CompletedMultipartPart
 /// <summary>
 /// Result returned after completing a multipart upload.
 /// </summary>
-public sealed class CompleteMultipartUploadResult
+public sealed class CompleteMultipartUploadResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -491,7 +491,7 @@ public sealed class MultipartPartSummary
 /// <summary>
 /// Paged ListParts result.
 /// </summary>
-public sealed class ListPartsResult
+public sealed class ListPartsResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -509,7 +509,7 @@ public sealed class ListPartsResult
 
     public bool IsTruncated { get; set; }
 
-    public List<MultipartPartSummary> Parts { get; set; } = new();
+    public List<MultipartPartSummary> Parts { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -531,7 +531,7 @@ public sealed class MultipartUploadSummary
 /// <summary>
 /// Paged ListMultipartUploads result.
 /// </summary>
-public sealed class ListMultipartUploadsResult
+public sealed class ListMultipartUploadsResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -551,9 +551,9 @@ public sealed class ListMultipartUploadsResult
 
     public string? NextUploadIdMarker { get; set; }
 
-    public List<MultipartUploadSummary> Uploads { get; set; } = new();
+    public List<MultipartUploadSummary> Uploads { get; set; } = [];
 
-    public List<string> CommonPrefixes { get; set; } = new();
+    public List<string> CommonPrefixes { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -640,7 +640,7 @@ public sealed class PresignedRequest
 
     public DateTimeOffset ExpiresAt { get; set; }
 
-    public Dictionary<string, string> Headers { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> Headers { get; set; } = [with(StringComparer.OrdinalIgnoreCase)];
 
     public override string ToString()
     {
@@ -714,7 +714,7 @@ public sealed class ObjectLockConfiguration
     public ObjectLockRule? Rule { get; set; }
 }
 
-public sealed class ObjectLockConfigurationResult
+public sealed class ObjectLockConfigurationResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -735,7 +735,7 @@ public sealed class ObjectRetention
     public DateTimeOffset RetainUntilDate { get; set; }
 }
 
-public sealed class ObjectRetentionResult
+public sealed class ObjectRetentionResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -752,7 +752,7 @@ public sealed class ObjectRetentionResult
     public string? RequestId { get; set; }
 }
 
-public sealed class ObjectLegalHoldResult
+public sealed class ObjectLegalHoldResult : IMeansResponse, IMeansResponseMetadata
 {
     public string BucketName { get; set; } = "";
 
@@ -804,7 +804,7 @@ public sealed class AssumeRoleOptions
     public string? Policy { get; set; }
 }
 
-public sealed class AssumeRoleResult
+public sealed class AssumeRoleResult : IMeansResponse, IMeansResponseMetadata
 {
     public StsCredentials Credentials { get; set; } = new();
 
@@ -820,7 +820,7 @@ public sealed class GetSessionTokenOptions
     public int? DurationSeconds { get; set; }
 }
 
-public sealed class GetSessionTokenResult
+public sealed class GetSessionTokenResult : IMeansResponse, IMeansResponseMetadata
 {
     public StsCredentials Credentials { get; set; } = new();
 
@@ -839,9 +839,9 @@ public sealed class IamUser
 
     public bool Enabled { get; set; } = true;
 
-    public List<string> Policies { get; set; } = new();
+    public List<string> Policies { get; set; } = [];
 
-    public List<string> Groups { get; set; } = new();
+    public List<string> Groups { get; set; } = [];
 
     public DateTimeOffset? CreatedAt { get; set; }
 
@@ -861,7 +861,7 @@ public sealed class CreateIamUserOptions
     public IReadOnlyList<string>? Groups { get; set; }
 }
 
-public sealed class IamUserResult
+public sealed class IamUserResult : IMeansResponse, IMeansResponseMetadata
 {
     public IamUser User { get; set; } = new();
 
@@ -870,9 +870,9 @@ public sealed class IamUserResult
     public string? RequestId { get; set; }
 }
 
-public sealed class ListIamUsersResult
+public sealed class ListIamUsersResult : IMeansResponse, IMeansResponseMetadata
 {
-    public List<IamUser> Users { get; set; } = new();
+    public List<IamUser> Users { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -889,7 +889,7 @@ public sealed class IamRole
 
     public string? AssumeRolePolicyDocument { get; set; }
 
-    public List<string> Policies { get; set; } = new();
+    public List<string> Policies { get; set; } = [];
 
     public int? MaxSessionDurationSeconds { get; set; }
 
@@ -915,7 +915,7 @@ public sealed class CreateIamRoleOptions
     public string? Description { get; set; }
 }
 
-public sealed class IamRoleResult
+public sealed class IamRoleResult : IMeansResponse, IMeansResponseMetadata
 {
     public IamRole Role { get; set; } = new();
 
@@ -924,9 +924,9 @@ public sealed class IamRoleResult
     public string? RequestId { get; set; }
 }
 
-public sealed class ListIamRolesResult
+public sealed class ListIamRolesResult : IMeansResponse, IMeansResponseMetadata
 {
-    public List<IamRole> Roles { get; set; } = new();
+    public List<IamRole> Roles { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -961,7 +961,7 @@ public sealed class PutIamPolicyOptions
     public string? TenantId { get; set; }
 }
 
-public sealed class IamPolicyResult
+public sealed class IamPolicyResult : IMeansResponse, IMeansResponseMetadata
 {
     public IamPolicy Policy { get; set; } = new();
 
@@ -970,9 +970,9 @@ public sealed class IamPolicyResult
     public string? RequestId { get; set; }
 }
 
-public sealed class ListIamPoliciesResult
+public sealed class ListIamPoliciesResult : IMeansResponse, IMeansResponseMetadata
 {
-    public List<IamPolicy> Policies { get; set; } = new();
+    public List<IamPolicy> Policies { get; set; } = [];
 
     public HttpStatusCode StatusCode { get; set; }
 
@@ -988,7 +988,7 @@ public sealed class RotateAccessKeyOptions
     public string? Description { get; set; }
 }
 
-public sealed class RotateAccessKeyResult
+public sealed class RotateAccessKeyResult : IMeansResponse, IMeansResponseMetadata
 {
     public string AccessKey { get; set; } = "";
 

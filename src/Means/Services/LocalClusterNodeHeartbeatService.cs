@@ -116,7 +116,7 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
         var roots = configuredRoots.Length == 0
             ? [ResolvePath(storage.ObjectsPath)]
             : configuredRoots;
-        var disks = new List<StorageDiskRegistration>(roots.Length);
+        List<StorageDiskRegistration> disks = [with(capacity: roots.Length)];
         for (var index = 0; index < roots.Length; index++)
         {
             var path = roots[index];

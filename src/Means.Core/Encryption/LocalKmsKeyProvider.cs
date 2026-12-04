@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -10,12 +11,10 @@ namespace Means.Core;
 /// </summary>
 public sealed class LocalKmsKeyProvider : IKmsKeyProvider
 {
-    public const string DefaultMasterKeyId = "alias/means/s3";
     private const byte WrapFormatVersion = 1;
-    private const int KeySizeBytes = 32;
     private const int NonceSizeBytes = 12;
     private const int TagSizeBytes = 16;
-    private const int WrappedKeyLength = 1 + NonceSizeBytes + KeySizeBytes + TagSizeBytes;
+    private const int WrappedKeyLength = 1 + NonceSizeBytes + IKmsKeyProvider.DataKeySizeBytes + TagSizeBytes;
 
     private static readonly byte[] HkdfSalt = "means-local-kms-kek-v1"u8.ToArray();
 
@@ -31,9 +30,7 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
         string? defaultKeyId = null,
         string? fallbackKeyFilePath = null)
     {
-        _defaultKeyId = string.IsNullOrWhiteSpace(defaultKeyId)
-            ? DefaultMasterKeyId
-            : defaultKeyId.Trim();
+        _defaultKeyId = IKmsKeyProvider.ResolveKeyId(defaultKeyId);
         _fallbackKeyFilePath = string.IsNullOrWhiteSpace(fallbackKeyFilePath)
             ? null
             : fallbackKeyFilePath;
@@ -43,7 +40,7 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
             _masterKey = DecodeKey(masterKeyBase64, "Means:Encryption:MasterKeyBase64");
         }
 
-        var named = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        Dictionary<string, byte[]> named = [with(StringComparer.Ordinal)];
         if (kmsKeys is not null)
         {
             foreach (var entry in kmsKeys)
@@ -65,32 +62,32 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var effectiveKeyId = ResolveKeyId(keyId);
-        var kek = ResolveKek(effectiveKeyId);
+        var effectiveKeyId = IKmsKeyProvider.ResolveKeyId(keyId, _defaultKeyId);
+        var resolvedKek = ResolveKek(effectiveKeyId);
         try
         {
-            var plaintextKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
+            var plaintextKey = RandomNumberGenerator.GetBytes(IKmsKeyProvider.DataKeySizeBytes);
             var nonce = RandomNumberGenerator.GetBytes(NonceSizeBytes);
-            var ciphertext = new byte[KeySizeBytes];
+            var ciphertext = new byte[IKmsKeyProvider.DataKeySizeBytes];
             var tag = new byte[TagSizeBytes];
             var aad = BuildWrapAad(effectiveKeyId);
 
-            using var aes = new AesGcm(kek, TagSizeBytes);
+            using var aes = new AesGcm(resolvedKek.Bytes, TagSizeBytes);
             aes.Encrypt(nonce, plaintextKey, ciphertext, tag, aad);
 
             var wrapped = new byte[WrappedKeyLength];
             wrapped[0] = WrapFormatVersion;
             Buffer.BlockCopy(nonce, 0, wrapped, 1, NonceSizeBytes);
-            Buffer.BlockCopy(ciphertext, 0, wrapped, 1 + NonceSizeBytes, KeySizeBytes);
-            Buffer.BlockCopy(tag, 0, wrapped, 1 + NonceSizeBytes + KeySizeBytes, TagSizeBytes);
+            Buffer.BlockCopy(ciphertext, 0, wrapped, 1 + NonceSizeBytes, IKmsKeyProvider.DataKeySizeBytes);
+            Buffer.BlockCopy(tag, 0, wrapped, 1 + NonceSizeBytes + IKmsKeyProvider.DataKeySizeBytes, TagSizeBytes);
 
             return Task.FromResult((effectiveKeyId, plaintextKey, wrapped));
         }
         finally
         {
-            if (!_namedKeys.ContainsKey(effectiveKeyId))
+            if (resolvedKek is DerivedKek derived)
             {
-                CryptographicOperations.ZeroMemory(kek);
+                CryptographicOperations.ZeroMemory(derived.KeyBytes);
             }
         }
     }
@@ -106,49 +103,44 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
             throw new CryptographicException("Encrypted data key is malformed or has an unsupported version.");
         }
 
-        var effectiveKeyId = ResolveKeyId(keyId);
-        var kek = ResolveKek(effectiveKeyId);
+        var effectiveKeyId = IKmsKeyProvider.ResolveKeyId(keyId, _defaultKeyId);
+        var resolvedKek = ResolveKek(effectiveKeyId);
         try
         {
             var nonce = encryptedDataKey.AsSpan(1, NonceSizeBytes);
-            var ciphertext = encryptedDataKey.AsSpan(1 + NonceSizeBytes, KeySizeBytes);
-            var tag = encryptedDataKey.AsSpan(1 + NonceSizeBytes + KeySizeBytes, TagSizeBytes);
-            var plaintextKey = new byte[KeySizeBytes];
+            var ciphertext = encryptedDataKey.AsSpan(1 + NonceSizeBytes, IKmsKeyProvider.DataKeySizeBytes);
+            var tag = encryptedDataKey.AsSpan(1 + NonceSizeBytes + IKmsKeyProvider.DataKeySizeBytes, TagSizeBytes);
+            var plaintextKey = new byte[IKmsKeyProvider.DataKeySizeBytes];
             var aad = BuildWrapAad(effectiveKeyId);
 
-            using var aes = new AesGcm(kek, TagSizeBytes);
+            using var aes = new AesGcm(resolvedKek.Bytes, TagSizeBytes);
             aes.Decrypt(nonce, ciphertext, tag, plaintextKey, aad);
 
             return Task.FromResult(plaintextKey);
         }
         finally
         {
-            if (!_namedKeys.ContainsKey(effectiveKeyId))
+            if (resolvedKek is DerivedKek derived)
             {
-                CryptographicOperations.ZeroMemory(kek);
+                CryptographicOperations.ZeroMemory(derived.KeyBytes);
             }
         }
     }
 
-    private string ResolveKeyId(string? keyId)
-    {
-        return string.IsNullOrWhiteSpace(keyId) ? _defaultKeyId : keyId.Trim();
-    }
-
-    private byte[] ResolveKek(string effectiveKeyId)
+    private ResolvedKek ResolveKek(string effectiveKeyId)
     {
         if (_namedKeys.TryGetValue(effectiveKeyId, out var namedKek))
         {
-            return namedKek;
+            return new BorrowedKek(namedKek);
         }
 
         var masterKey = EnsureMasterKey();
-        return HKDF.DeriveKey(
+        return new DerivedKek(HKDF.DeriveKey(
             HashAlgorithmName.SHA256,
             masterKey,
-            KeySizeBytes,
+            IKmsKeyProvider.DataKeySizeBytes,
             HkdfSalt,
-            Encoding.UTF8.GetBytes(effectiveKeyId));
+            Encoding.UTF8.GetBytes(effectiveKeyId)));
     }
 
     private byte[] EnsureMasterKey()
@@ -171,7 +163,7 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
                 return _masterKey;
             }
 
-            _masterKey = RandomNumberGenerator.GetBytes(KeySizeBytes);
+            _masterKey = RandomNumberGenerator.GetBytes(IKmsKeyProvider.DataKeySizeBytes);
             return _masterKey;
         }
     }
@@ -190,7 +182,7 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
             Directory.CreateDirectory(directory);
         }
 
-        var generated = RandomNumberGenerator.GetBytes(KeySizeBytes);
+        var generated = RandomNumberGenerator.GetBytes(IKmsKeyProvider.DataKeySizeBytes);
         var encoded = Convert.ToBase64String(generated);
         var tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -252,10 +244,10 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
             throw new InvalidOperationException($"Encryption key '{sourceName}' is not valid Base64.", ex);
         }
 
-        if (decoded.Length != KeySizeBytes)
+        if (decoded.Length != IKmsKeyProvider.DataKeySizeBytes)
         {
             throw new InvalidOperationException(
-                $"Encryption key '{sourceName}' must be exactly {KeySizeBytes} bytes (256 bits), but was {decoded.Length} bytes.");
+                $"Encryption key '{sourceName}' must be exactly {IKmsKeyProvider.DataKeySizeBytes} bytes (256 bits), but was {decoded.Length} bytes.");
         }
 
         return decoded;
@@ -264,5 +256,51 @@ public sealed class LocalKmsKeyProvider : IKmsKeyProvider
     private static byte[] BuildWrapAad(string keyId)
     {
         return Encoding.UTF8.GetBytes("means-dek-wrap-v1:" + keyId);
+    }
+
+    private readonly record struct BorrowedKek(byte[] KeyBytes);
+
+    private readonly record struct DerivedKek(byte[] KeyBytes);
+
+    [Union]
+    private readonly struct ResolvedKek : IUnion
+    {
+        private readonly byte _tag;
+        private readonly byte[] _bytes;
+
+        public ResolvedKek(BorrowedKek borrowed)
+        {
+            _tag = 1;
+            _bytes = borrowed.KeyBytes;
+        }
+
+        public ResolvedKek(DerivedKek derived)
+        {
+            _tag = 2;
+            _bytes = derived.KeyBytes;
+        }
+
+        public byte[] Bytes => _bytes;
+
+        public object? Value => _tag switch
+        {
+            1 => new BorrowedKek(_bytes),
+            2 => new DerivedKek(_bytes),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out BorrowedKek value)
+        {
+            value = new BorrowedKek(_bytes);
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out DerivedKek value)
+        {
+            value = new DerivedKek(_bytes);
+            return _tag == 2;
+        }
     }
 }

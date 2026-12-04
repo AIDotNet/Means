@@ -9,6 +9,12 @@ using Means.Security;
 
 namespace Means.Endpoints.Sts;
 
+internal closed record class StsAction;
+internal sealed record AssumeRoleStsAction : StsAction;
+internal sealed record GetSessionTokenStsAction : StsAction;
+internal sealed record MissingStsAction : StsAction;
+internal sealed record UnsupportedStsAction(string ActionName) : StsAction;
+
 /// <summary>
 /// AWS STS Query API endpoint supporting AssumeRole and GetSessionToken.
 /// Mounted at <c>POST /sts</c> and also intercepts <c>POST /</c> when <c>Action=AssumeRole</c>
@@ -41,15 +47,15 @@ public static class StsEndpointRouteBuilderExtensions
         }
 
         var parameters = await ReadParametersAsync(context, cancellationToken);
-        if (!parameters.TryGetValue("Action", out var action)
-            || (!string.Equals(action, "AssumeRole", StringComparison.Ordinal)
-                && !string.Equals(action, "GetSessionToken", StringComparison.Ordinal)))
+        var parsedAction = ParseAction(parameters);
+        if (parsedAction is not (AssumeRoleStsAction or GetSessionTokenStsAction))
         {
             return false;
         }
 
         await ExecuteStsAsync(
             context,
+            parsedAction,
             parameters,
             accessKeys,
             iamStore,
@@ -72,6 +78,7 @@ public static class StsEndpointRouteBuilderExtensions
         var parameters = await ReadParametersAsync(context, cancellationToken);
         await ExecuteStsAsync(
             context,
+            ParseAction(parameters),
             parameters,
             accessKeys,
             iamStore,
@@ -81,8 +88,24 @@ public static class StsEndpointRouteBuilderExtensions
             cancellationToken);
     }
 
+    private static StsAction ParseAction(Dictionary<string, string> parameters)
+    {
+        if (!parameters.TryGetValue("Action", out var action) || string.IsNullOrWhiteSpace(action))
+        {
+            return new MissingStsAction();
+        }
+
+        return action switch
+        {
+            "AssumeRole" => new AssumeRoleStsAction(),
+            "GetSessionToken" => new GetSessionTokenStsAction(),
+            _ => new UnsupportedStsAction(action)
+        };
+    }
+
     private static async Task ExecuteStsAsync(
         HttpContext context,
+        StsAction action,
         Dictionary<string, string> parameters,
         IAccessKeyStore accessKeys,
         IIamStore iamStore,
@@ -94,51 +117,42 @@ public static class StsEndpointRouteBuilderExtensions
         var requestId = S3RequestIds.New();
         try
         {
-            if (!parameters.TryGetValue("Action", out var action) || string.IsNullOrWhiteSpace(action))
+            if (action is MissingStsAction)
             {
                 await WriteStsErrorAsync(context, StatusCodes.Status400BadRequest, "MissingAction", "STS Action parameter is required.", requestId, cancellationToken);
                 return;
             }
 
             var auth = await verifier.VerifyAsync(context.Request, accessKeys.GetCredentialAsync, AllowedStsServices, cancellationToken);
-            if (!auth.IsAuthenticated || string.IsNullOrEmpty(auth.AccessKey))
+            string authenticatedAccessKey;
+            switch (auth)
             {
-                await WriteStsErrorAsync(
-                    context,
-                    StatusCodes.Status403Forbidden,
-                    auth.ErrorCode ?? MeansErrorCodes.AccessDenied,
-                    auth.ErrorMessage ?? "Authentication is required.",
-                    requestId,
-                    cancellationToken);
-                return;
+                case SigV4Authenticated authenticated:
+                    authenticatedAccessKey = authenticated.AccessKey;
+                    break;
+                case SigV4AuthFailure failure:
+                    await WriteStsErrorAsync(context, StatusCodes.Status403Forbidden, failure.ErrorCode, failure.ErrorMessage, requestId, cancellationToken);
+                    return;
+                case SigV4Anonymous:
+                default:
+                    await WriteStsErrorAsync(context, StatusCodes.Status403Forbidden, MeansErrorCodes.AccessDenied, "Authentication is required.", requestId, cancellationToken);
+                    return;
             }
 
-            var caller = await accessKeys.GetCredentialAsync(auth.AccessKey, cancellationToken);
+            var caller = await accessKeys.GetCredentialAsync(authenticatedAccessKey, cancellationToken);
             if (caller is null || !caller.Enabled)
             {
                 await WriteStsErrorAsync(context, StatusCodes.Status403Forbidden, MeansErrorCodes.AccessDenied, "Unknown or disabled access key.", requestId, cancellationToken);
                 return;
             }
 
-            if (string.Equals(action, "AssumeRole", StringComparison.Ordinal))
+            await (action switch
             {
-                await HandleAssumeRoleAsync(context, parameters, caller, iamStore, consoleStore, policyEvaluator, requestId, cancellationToken);
-                return;
-            }
-
-            if (string.Equals(action, "GetSessionToken", StringComparison.Ordinal))
-            {
-                await HandleGetSessionTokenAsync(context, parameters, caller, iamStore, consoleStore, requestId, cancellationToken);
-                return;
-            }
-
-            await WriteStsErrorAsync(
-                context,
-                StatusCodes.Status400BadRequest,
-                "InvalidAction",
-                $"Unsupported STS action '{action}'.",
-                requestId,
-                cancellationToken);
+                AssumeRoleStsAction => HandleAssumeRoleAsync(context, parameters, caller, iamStore, consoleStore, policyEvaluator, requestId, cancellationToken),
+                GetSessionTokenStsAction => HandleGetSessionTokenAsync(context, parameters, caller, iamStore, consoleStore, requestId, cancellationToken),
+                MissingStsAction => WriteStsErrorAsync(context, StatusCodes.Status400BadRequest, "MissingAction", "STS Action parameter is required.", requestId, cancellationToken),
+                UnsupportedStsAction unsupported => WriteStsErrorAsync(context, StatusCodes.Status400BadRequest, "InvalidAction", $"Unsupported STS action '{unsupported.ActionName}'.", requestId, cancellationToken)
+            });
         }
         catch (MeansException ex)
         {
@@ -410,7 +424,7 @@ public static class StsEndpointRouteBuilderExtensions
 
     private static async Task<Dictionary<string, string>> ReadParametersAsync(HttpContext context, CancellationToken cancellationToken)
     {
-        var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, string> parameters = [with(StringComparer.OrdinalIgnoreCase)];
         foreach (var pair in context.Request.Query)
         {
             var value = pair.Value.FirstOrDefault();

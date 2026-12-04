@@ -1,9 +1,63 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Means.Core;
 using Means.Protocol.S3;
 
 namespace Means.Endpoints.S3;
+
+internal readonly record struct ByteRangeValid(long Start, long End);
+
+internal readonly record struct ByteRangeInvalid;
+
+/// <summary>
+/// Non-boxing C# 15 union for parsed HTTP byte ranges.
+/// </summary>
+[Union]
+internal readonly struct ByteRangeResult : IUnion
+{
+    private readonly byte _tag;
+    private readonly long _start;
+    private readonly long _end;
+
+    public ByteRangeResult(ByteRangeValid value)
+    {
+        _tag = 1;
+        _start = value.Start;
+        _end = value.End;
+    }
+
+    public ByteRangeResult(ByteRangeInvalid value)
+    {
+        _ = value;
+        _tag = 2;
+        _start = 0;
+        _end = 0;
+    }
+
+    public object? Value => _tag switch
+    {
+        1 => new ByteRangeValid(_start, _end),
+        2 => new ByteRangeInvalid(),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out ByteRangeValid value)
+    {
+        value = _tag == 1 ? new ByteRangeValid(_start, _end) : default;
+        return _tag == 1;
+    }
+
+    public bool TryGetValue(out ByteRangeInvalid value)
+    {
+        value = default;
+        return _tag == 2;
+    }
+}
+
+internal readonly record struct CopySource(string Bucket, string Key, string? VersionId);
 
 /// <summary>
 /// Small parsing helpers for S3-specific HTTP values.
@@ -11,12 +65,6 @@ namespace Means.Endpoints.S3;
 /// </summary>
 internal static class S3RequestParser
 {
-    /// <summary>
-    /// Returns the object payload stream for an upload request.
-    /// AWS SDKs default to SigV4 streaming uploads, which frame the payload with
-    /// <c>aws-chunked</c> chunk headers and trailers; those frames must be stripped before storage,
-    /// and the declared length and checksums must be verified against what actually arrives.
-    /// </summary>
     public static S3UploadBodyStream OpenUploadBody(HttpContext context)
     {
         return S3UploadBodyStream.Create(context.Request);
@@ -40,7 +88,7 @@ internal static class S3RequestParser
             return null;
         }
 
-        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> tags = [with(StringComparer.Ordinal)];
         foreach (var pair in raw.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var parts = pair.Split('=', 2);
@@ -57,7 +105,7 @@ internal static class S3RequestParser
         return tags.Count == 0 ? null : tags;
     }
 
-    public static (string Bucket, string Key, string? VersionId) ParseCopySource(string value)
+    public static CopySource ParseCopySource(string value)
     {
         var source = Uri.UnescapeDataString(value.Trim().TrimStart('/'));
         var queryIndex = source.IndexOf('?', StringComparison.Ordinal);
@@ -70,7 +118,7 @@ internal static class S3RequestParser
         }
 
         var versionId = ParseQueryValue(query, "versionId");
-        return (path[..slash], path[(slash + 1)..], versionId);
+        return new CopySource(path[..slash], path[(slash + 1)..], versionId);
     }
 
     public static string ParseMetadataDirective(HttpContext context)
@@ -94,43 +142,46 @@ internal static class S3RequestParser
         throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid x-amz-metadata-directive header.", 400);
     }
 
-    public static (long Start, long End)? ParseCopySourceRange(string? value, long length)
+    public static ByteRangeValid? ParseCopySourceRange(string? value, long length)
     {
         if (string.IsNullOrWhiteSpace(value))
         {
             return null;
         }
 
-        return ParseRange(value, length)
-            ?? throw new MeansException(MeansErrorCodes.InvalidRange, "Invalid copy source range.", 400);
+        return ParseRange(value, length) switch
+        {
+            ByteRangeValid valid => valid,
+            ByteRangeInvalid => throw new MeansException(MeansErrorCodes.InvalidRange, "Invalid copy source range.", 400)
+        };
     }
 
-    public static (long Start, long End)? ParseRange(string value, long length)
+    public static ByteRangeResult ParseRange(string value, long length)
     {
         if (!value.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return new ByteRangeInvalid();
         }
 
         var parts = value["bytes=".Length..].Split('-', 2);
         if (parts.Length != 2)
         {
-            return null;
+            return new ByteRangeInvalid();
         }
 
         if (parts[0].Length == 0)
         {
             if (!long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var suffix) || suffix <= 0)
             {
-                return null;
+                return new ByteRangeInvalid();
             }
 
-            return (Math.Max(0, length - suffix), length - 1);
+            return new ByteRangeValid(Math.Max(0, length - suffix), length - 1);
         }
 
         if (!long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var start))
         {
-            return null;
+            return new ByteRangeInvalid();
         }
 
         var end = parts[1].Length == 0
@@ -138,7 +189,9 @@ internal static class S3RequestParser
             : long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var parsedEnd)
                 ? parsedEnd
                 : -1;
-        return start < 0 || end < start || start >= length ? null : (start, Math.Min(end, length - 1));
+        return start < 0 || end < start || start >= length
+            ? new ByteRangeInvalid()
+            : new ByteRangeValid(start, Math.Min(end, length - 1));
     }
 
     public static string? GetHeader(HttpContext context, string headerName)
@@ -147,7 +200,7 @@ internal static class S3RequestParser
         return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
-    public static (string? Algorithm, string? KmsKeyId) ParseServerSideEncryption(HttpContext context)
+    public static ServerSideEncryptionSpec? ParseServerSideEncryption(HttpContext context)
     {
         var rawAlgorithm = GetHeader(context, "x-amz-server-side-encryption")?.Trim();
         var rawKmsKeyId = GetHeader(context, "x-amz-server-side-encryption-aws-kms-key-id")?.Trim();
@@ -162,12 +215,10 @@ internal static class S3RequestParser
                     400);
             }
 
-            return (null, null);
+            return null;
         }
 
-        var normalizedAlgorithm = ServerSideEncryptionAlgorithms.Normalize(rawAlgorithm);
-        ServerSideEncryptionAlgorithms.Validate(normalizedAlgorithm, rawKmsKeyId);
-        return (normalizedAlgorithm, rawKmsKeyId);
+        return IServerSideEncryptionProvider.ParseSpec(rawAlgorithm, rawKmsKeyId);
     }
 
     public static async Task<BucketEncryptionConfiguration> ParseBucketEncryptionAsync(
@@ -313,9 +364,6 @@ internal static class S3RequestParser
             : 1000;
     }
 
-    /// <summary>
-    /// Validates the <c>encoding-type</c> listing parameter. Only <c>url</c> exists in S3.
-    /// </summary>
     public static string? ParseEncodingType(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -328,11 +376,6 @@ internal static class S3RequestParser
             : throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid encoding-type. Only 'url' is supported.", 400);
     }
 
-    /// <summary>
-    /// Rejects canned ACLs that would grant access Means cannot represent.
-    /// Means has no ACL store, so grants beyond the bucket owner must fail loudly instead of being
-    /// silently dropped; anonymous access is configured through bucket policy instead.
-    /// </summary>
     public static void EnsureSupportedCannedAcl(HttpContext context)
     {
         var requested = GetHeader(context, "x-amz-acl");
@@ -347,10 +390,6 @@ internal static class S3RequestParser
         }
     }
 
-    /// <summary>
-    /// Reads the canned ACL of a PUT ?acl request from either the <c>x-amz-acl</c> header or an
-    /// <c>AccessControlPolicy</c> body, and reports whether it only grants the owner.
-    /// </summary>
     public static async Task<bool> ParseAclRequestIsOwnerOnlyAsync(HttpContext context, CancellationToken cancellationToken)
     {
         var requested = GetHeader(context, "x-amz-acl");
@@ -367,9 +406,9 @@ internal static class S3RequestParser
         }
 
         var root = ReadRootContent(xml, "AccessControlPolicy", "Malformed AccessControlPolicy XML.");
-        return !Elements(root, "URI").Any(uri =>
-            DecodeXml(uri).Contains("AllUsers", StringComparison.OrdinalIgnoreCase)
-            || DecodeXml(uri).Contains("AuthenticatedUsers", StringComparison.OrdinalIgnoreCase));
+        return !S3Xml.Elements(root, "URI").Any(uri =>
+            S3Xml.DecodeXml(uri).Contains("AllUsers", StringComparison.OrdinalIgnoreCase)
+            || S3Xml.DecodeXml(uri).Contains("AuthenticatedUsers", StringComparison.OrdinalIgnoreCase));
     }
 
     public static async Task<(IReadOnlyList<BatchDeleteObjectIdentifier> Objects, bool Quiet)> ParseDeleteObjectsAsync(
@@ -378,15 +417,15 @@ internal static class S3RequestParser
     {
         var root = ReadRootContent(await ReadXmlBodyAsync(body, cancellationToken), "Delete", "Malformed Delete XML.");
         var objects = new List<BatchDeleteObjectIdentifier>();
-        foreach (var element in Elements(root, "Object"))
+        foreach (var element in S3Xml.Elements(root, "Object"))
         {
-            var key = FirstElementValue(element, "Key");
+            var key = S3Xml.FirstElementValue(element, "Key");
             if (string.IsNullOrEmpty(key))
             {
                 throw new MeansException(MeansErrorCodes.MalformedXML, "Delete entries require a Key.", 400);
             }
 
-            objects.Add(new BatchDeleteObjectIdentifier(key, FirstElementValue(element, "VersionId")));
+            objects.Add(new BatchDeleteObjectIdentifier(key, S3Xml.FirstElementValue(element, "VersionId")));
         }
 
         if (objects.Count == 0)
@@ -399,13 +438,12 @@ internal static class S3RequestParser
             throw new MeansException(MeansErrorCodes.MalformedXML, "Delete accepts at most 1000 Object entries.", 400);
         }
 
-        var quiet = string.Equals(FirstElementValue(root, "Quiet"), "true", StringComparison.OrdinalIgnoreCase);
+        var quiet = string.Equals(S3Xml.FirstElementValue(root, "Quiet"), "true", StringComparison.OrdinalIgnoreCase);
         return (objects, quiet);
     }
 
     private static bool IsOwnerOnlyCannedAcl(string cannedAcl)
     {
-        // bucket-owner-* grants collapse to "owner only" in a single-tenant deployment.
         return cannedAcl is S3CannedAcls.Private or "bucket-owner-read" or "bucket-owner-full-control";
     }
 
@@ -463,17 +501,17 @@ internal static class S3RequestParser
         }
 
         var root = ReadRootContent(await ReadXmlBodyAsync(body, cancellationToken), "VersioningConfiguration", "Malformed VersioningConfiguration XML.");
-        return FirstElementValue(root, "Status") ?? BucketVersioningStatuses.Off;
+        return S3Xml.FirstElementValue(root, "Status") ?? BucketVersioningStatuses.Off;
     }
 
     public static async Task<ObjectTagSet> ParseTaggingAsync(Stream body, CancellationToken cancellationToken)
     {
         var root = ReadRootContent(await ReadXmlBodyAsync(body, cancellationToken), "Tagging", "Malformed Tagging XML.");
-        var tags = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var tag in Elements(root, "Tag"))
+        Dictionary<string, string> tags = [with(StringComparer.Ordinal)];
+        foreach (var tag in S3Xml.Elements(root, "Tag"))
         {
-            var key = FirstElementValue(tag, "Key");
-            var value = FirstElementValue(tag, "Value") ?? "";
+            var key = S3Xml.FirstElementValue(tag, "Key");
+            var value = S3Xml.FirstElementValue(tag, "Value") ?? "";
             if (string.IsNullOrWhiteSpace(key))
             {
                 throw new MeansException(MeansErrorCodes.InvalidTag, "Tag key is required.", 400);
@@ -489,14 +527,14 @@ internal static class S3RequestParser
     {
         var root = ReadRootContent(await ReadXmlBodyAsync(body, cancellationToken), "LifecycleConfiguration", "Malformed LifecycleConfiguration XML.");
         var rules = new List<LifecycleRule>();
-        foreach (var rule in Elements(root, "Rule"))
+        foreach (var rule in S3Xml.Elements(root, "Rule"))
         {
-            var id = FirstElementValue(rule, "ID") ?? Guid.NewGuid().ToString("N");
-            var status = FirstElementValue(rule, "Status") ?? "Disabled";
-            var prefix = FirstElementValue(rule, "Prefix") ?? "";
-            var expirationDays = ParseOptionalPositiveInt(FirstElementValue(FirstElementContent(rule, "Expiration"), "Days"));
-            var noncurrentDays = ParseOptionalPositiveInt(FirstElementValue(FirstElementContent(rule, "NoncurrentVersionExpiration"), "NoncurrentDays"));
-            var abortDays = ParseOptionalPositiveInt(FirstElementValue(FirstElementContent(rule, "AbortIncompleteMultipartUpload"), "DaysAfterInitiation"));
+            var id = S3Xml.FirstElementValue(rule, "ID") ?? Guid.NewGuid().ToString("N");
+            var status = S3Xml.FirstElementValue(rule, "Status") ?? "Disabled";
+            var prefix = S3Xml.FirstElementValue(rule, "Prefix") ?? "";
+            var expirationDays = ParseOptionalPositiveInt(S3Xml.FirstElementValue(S3Xml.FirstElementContent(rule, "Expiration"), "Days"));
+            var noncurrentDays = ParseOptionalPositiveInt(S3Xml.FirstElementValue(S3Xml.FirstElementContent(rule, "NoncurrentVersionExpiration"), "NoncurrentDays"));
+            var abortDays = ParseOptionalPositiveInt(S3Xml.FirstElementValue(S3Xml.FirstElementContent(rule, "AbortIncompleteMultipartUpload"), "DaysAfterInitiation"));
             rules.Add(new LifecycleRule(id, status, prefix, expirationDays, noncurrentDays, abortDays));
         }
 
@@ -522,10 +560,10 @@ internal static class S3RequestParser
         {
             var root = ReadRootContent(await ReadXmlBodyAsync(body, cancellationToken), "CompleteMultipartUpload", "Malformed CompleteMultipartUpload XML.");
             var parts = new List<CompletedMultipartPart>();
-            foreach (var part in Elements(root, "Part"))
+            foreach (var part in S3Xml.Elements(root, "Part"))
             {
-                var partNumberText = FirstElementValue(part, "PartNumber");
-                var etag = FirstElementValue(part, "ETag");
+                var partNumberText = S3Xml.FirstElementValue(part, "PartNumber");
+                var etag = S3Xml.FirstElementValue(part, "ETag");
                 if (!int.TryParse(partNumberText, NumberStyles.None, CultureInfo.InvariantCulture, out var partNumber)
                     || string.IsNullOrWhiteSpace(etag))
                 {
@@ -565,192 +603,10 @@ internal static class S3RequestParser
 
     private static string ReadRootContent(string xml, string rootName, string message)
     {
-        return TryReadNextElement(xml, 0, out var localName, out var content, out _)
-            && string.Equals(localName, rootName, StringComparison.Ordinal)
-            ? content
+        return S3Xml.ReadNextElement(xml, 0) is XmlElementMatched matched
+            && string.Equals(matched.LocalName, rootName, StringComparison.Ordinal)
+            ? matched.Content
             : throw new MeansException(MeansErrorCodes.MalformedXML, message, 400);
-    }
-
-    private static string? FirstElementContent(string xml, string localName)
-    {
-        return Elements(xml, localName).FirstOrDefault();
-    }
-
-    private static string? FirstElementValue(string? xml, string localName)
-    {
-        if (string.IsNullOrEmpty(xml))
-        {
-            return null;
-        }
-
-        var content = Elements(xml, localName).FirstOrDefault();
-        return content is null ? null : DecodeXml(content);
-    }
-
-    private static IEnumerable<string> Elements(string xml, string localName)
-    {
-        var position = 0;
-        while (TryReadNextElement(xml, position, out var name, out var content, out var next))
-        {
-            if (string.Equals(name, localName, StringComparison.Ordinal))
-            {
-                yield return content;
-            }
-
-            foreach (var child in Elements(content, localName))
-            {
-                yield return child;
-            }
-
-            position = next;
-        }
-    }
-
-    private static bool TryReadNextElement(
-        string xml,
-        int start,
-        out string localName,
-        out string content,
-        out int next)
-    {
-        localName = "";
-        content = "";
-        next = start;
-        var position = start;
-        while (position < xml.Length)
-        {
-            var openStart = xml.IndexOf('<', position);
-            if (openStart < 0 || openStart + 1 >= xml.Length)
-            {
-                return false;
-            }
-
-            var marker = xml[openStart + 1];
-            if (marker == '/')
-            {
-                position = openStart + 2;
-                continue;
-            }
-
-            if (marker == '?')
-            {
-                position = SkipUntil(xml, openStart + 2, "?>");
-                continue;
-            }
-
-            if (marker == '!')
-            {
-                position = xml.AsSpan(openStart).StartsWith("<!--", StringComparison.Ordinal)
-                    ? SkipUntil(xml, openStart + 4, "-->")
-                    : SkipUntil(xml, openStart + 2, ">");
-                continue;
-            }
-
-            var nameStart = openStart + 1;
-            var nameEnd = nameStart;
-            while (nameEnd < xml.Length && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '/' && xml[nameEnd] != '>')
-            {
-                nameEnd++;
-            }
-
-            if (nameEnd == nameStart)
-            {
-                return false;
-            }
-
-            localName = LocalName(xml[nameStart..nameEnd]);
-            var openEnd = xml.IndexOf('>', nameEnd);
-            if (openEnd < 0)
-            {
-                return false;
-            }
-
-            if (IsSelfClosing(xml, openEnd))
-            {
-                next = openEnd + 1;
-                return true;
-            }
-
-            var closeStart = FindCloseTag(xml, localName, openEnd + 1);
-            if (closeStart < 0)
-            {
-                return false;
-            }
-
-            var closeEnd = xml.IndexOf('>', closeStart);
-            if (closeEnd < 0)
-            {
-                return false;
-            }
-
-            content = xml[(openEnd + 1)..closeStart];
-            next = closeEnd + 1;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static int FindCloseTag(string xml, string localName, int start)
-    {
-        var position = start;
-        while (position < xml.Length)
-        {
-            var closeStart = xml.IndexOf("</", position, StringComparison.Ordinal);
-            if (closeStart < 0)
-            {
-                return -1;
-            }
-
-            var nameStart = closeStart + 2;
-            var nameEnd = nameStart;
-            while (nameEnd < xml.Length && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '>')
-            {
-                nameEnd++;
-            }
-
-            if (string.Equals(LocalName(xml[nameStart..nameEnd]), localName, StringComparison.Ordinal))
-            {
-                return closeStart;
-            }
-
-            position = nameEnd;
-        }
-
-        return -1;
-    }
-
-    private static int SkipUntil(string xml, int start, string marker)
-    {
-        var end = xml.IndexOf(marker, start, StringComparison.Ordinal);
-        return end < 0 ? xml.Length : end + marker.Length;
-    }
-
-    private static bool IsSelfClosing(string xml, int openEnd)
-    {
-        var index = openEnd - 1;
-        while (index >= 0 && char.IsWhiteSpace(xml[index]))
-        {
-            index--;
-        }
-
-        return index >= 0 && xml[index] == '/';
-    }
-
-    private static string LocalName(string name)
-    {
-        var separator = name.IndexOf(':', StringComparison.Ordinal);
-        return separator < 0 ? name : name[(separator + 1)..];
-    }
-
-    private static string DecodeXml(string value)
-    {
-        return value
-            .Replace("&lt;", "<", StringComparison.Ordinal)
-            .Replace("&gt;", ">", StringComparison.Ordinal)
-            .Replace("&quot;", "\"", StringComparison.Ordinal)
-            .Replace("&apos;", "'", StringComparison.Ordinal)
-            .Replace("&amp;", "&", StringComparison.Ordinal);
     }
 
     private static int? ParseOptionalPositiveInt(string? value)

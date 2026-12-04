@@ -1,4 +1,5 @@
-﻿using System.Security.Cryptography;
+﻿using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Means.Core;
@@ -25,6 +26,12 @@ public sealed partial class XlFsStore : IObjectStore,
     private const int FormatVersion = 1;
     private const long MinimumMultipartPartSize = 5L * 1024 * 1024;
     private static readonly string AuditGenesisHash = new('0', 64);
+    private static readonly ConcurrentDictionary<string, string> BucketHashCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, CachedManifestEntry> _manifestCache = new(StringComparer.Ordinal);
+    private static readonly IReadOnlyDictionary<string, string> EmptyCaseInsensitiveMetadata =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    private readonly record struct CachedManifestEntry(string Path, long Length, long LastWriteTicksUtc, XlObjectManifest Manifest);
     private readonly XlFsOptions _options;
     private readonly IObjectPlacementPlanner _placementPlanner;
     private readonly IClusterShardTransport _shardTransport;
@@ -40,7 +47,7 @@ public sealed partial class XlFsStore : IObjectStore,
     private string _lastAuditHash = AuditGenesisHash;
 
     public XlFsStore(IOptions<XlFsOptions> options)
-        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null, storageClassPolicy: DefaultStorageClassPolicy.Instance)
+        : this(options, new DeterministicObjectPlacementPlanner(), NoopClusterShardTransport.Instance, encryptionProvider: null, storageClassPolicy: IStorageClassPolicy.Default)
     {
     }
 
@@ -56,7 +63,7 @@ public sealed partial class XlFsStore : IObjectStore,
         _placementPlanner = placementPlanner;
         _shardTransport = shardTransport;
         _encryptionProvider = encryptionProvider;
-        _storageClassPolicy = storageClassPolicy ?? DefaultStorageClassPolicy.Instance;
+        _storageClassPolicy = storageClassPolicy ?? IStorageClassPolicy.Default;
     }
 
     public async ValueTask DisposeAsync()
@@ -96,7 +103,7 @@ public sealed partial class XlFsStore : IObjectStore,
                 .ToArray();
             var roots = configuredRoots.Length == 0 ? [_options.ObjectsPath] : configuredRoots;
             var deploymentId = string.IsNullOrWhiteSpace(_options.DeploymentId) ? "local-xlfs" : _options.DeploymentId.Trim();
-            var disks = new List<XlDisk>();
+            List<XlDisk> disks = [with(capacity: roots.Length)];
             for (var index = 0; index < roots.Length; index++)
             {
                 var root = roots[index];
@@ -205,7 +212,8 @@ public sealed partial class XlFsStore : IObjectStore,
     private async Task<bool> BucketExistsAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        return await Db.GetAsync(Keys.Bucket(bucketName), cancellationToken) is not null;
+        cancellationToken.ThrowIfCancellationRequested();
+        return Db.ContainsKey(Keys.Bucket(bucketName));
     }
 
     private async Task EnsureBucketAsync(string bucketName, CancellationToken cancellationToken)
@@ -234,25 +242,48 @@ public sealed partial class XlFsStore : IObjectStore,
 
     private async Task<XlObjectManifest> ReadManifestAsync(ObjectInfo info, CancellationToken cancellationToken)
     {
+        if (!_options.VerifyChecksumOnRead
+            && _manifestCache.TryGetValue(info.ObjectId, out var cached))
+        {
+            var cachedFile = new FileInfo(cached.Path);
+            if (cachedFile.Exists
+                && cachedFile.Length == cached.Length
+                && cachedFile.LastWriteTimeUtc.Ticks == cached.LastWriteTicksUtc)
+            {
+                return cached.Manifest;
+            }
+
+            _manifestCache.TryRemove(info.ObjectId, out _);
+        }
+
         var sawCorruptManifest = false;
+        var relativePath = ObjectManifestRelativePath(info.BucketName, info.ObjectId);
         foreach (var disk in _disks)
         {
-            var path = Path.Combine(disk.RootPath, ObjectManifestRelativePath(info.BucketName, info.ObjectId));
-            if (!File.Exists(path))
+            var path = Path.Combine(disk.RootPath, relativePath);
+            var fileInfo = new FileInfo(path);
+            if (!fileInfo.Exists)
             {
                 continue;
             }
 
             try
             {
-                var manifest = JsonSerializer.Deserialize(
-                    await File.ReadAllTextAsync(path, cancellationToken),
-                    XlJsonContext.Default.XlObjectManifest);
+                var rawBytes = await File.ReadAllBytesAsync(path, cancellationToken);
+                var manifest = JsonSerializer.Deserialize(rawBytes, XlJsonContext.Default.XlObjectManifest);
                 if (manifest is not null)
                 {
                     if (sawCorruptManifest)
                     {
                         await TryQueueHealAsync(info, "ManifestCorrupt", cancellationToken);
+                    }
+                    else if (!_options.VerifyChecksumOnRead && _manifestCache.Count < 8192)
+                    {
+                        _manifestCache[info.ObjectId] = new CachedManifestEntry(
+                            path,
+                            fileInfo.Length,
+                            fileInfo.LastWriteTimeUtc.Ticks,
+                            manifest);
                     }
 
                     return manifest;
@@ -435,64 +466,35 @@ public sealed partial class XlFsStore : IObjectStore,
             : HealStatuses.Pending;
     }
 
-    private static string? GetJsonString(JsonElement element, params string[] names)
+    private static string? GetJsonString(JsonElement element, params ReadOnlySpan<string> names)
     {
-        foreach (var name in names)
-        {
-            if (element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String)
-            {
-                return value.GetString();
-            }
-        }
-
-        return null;
+        return element[names] is { ValueKind: JsonValueKind.String } value ? value.GetString() : null;
     }
 
-    private static int? GetJsonInt(JsonElement element, params string[] names)
+    private static int? GetJsonInt(JsonElement element, params ReadOnlySpan<string> names)
     {
-        foreach (var name in names)
+        return element[names] switch
         {
-            if (!element.TryGetProperty(name, out var value))
-            {
-                continue;
-            }
-
-            if (value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number))
-            {
-                return number;
-            }
-
-            if (value.ValueKind == JsonValueKind.String
-                && int.TryParse(value.GetString(), out number))
-            {
-                return number;
-            }
-        }
-
-        return null;
+            { ValueKind: JsonValueKind.Number } value when value.TryGetInt32(out var number) => number,
+            { ValueKind: JsonValueKind.String } value when int.TryParse(value.GetString(), out var number) => number,
+            _ => null
+        };
     }
 
     private static DateTimeOffset GetJsonDateTime(
         JsonElement element,
         DateTimeOffset fallback,
-        params string[] names)
+        params ReadOnlySpan<string> names)
     {
         return GetJsonNullableDateTime(element, names) ?? fallback;
     }
 
-    private static DateTimeOffset? GetJsonNullableDateTime(JsonElement element, params string[] names)
+    private static DateTimeOffset? GetJsonNullableDateTime(JsonElement element, params ReadOnlySpan<string> names)
     {
-        foreach (var name in names)
-        {
-            if (element.TryGetProperty(name, out var value)
-                && value.ValueKind == JsonValueKind.String
-                && DateTimeOffset.TryParse(value.GetString(), out var parsed))
-            {
-                return parsed.ToUniversalTime();
-            }
-        }
-
-        return null;
+        return element[names] is { ValueKind: JsonValueKind.String } value
+            && DateTimeOffset.TryParse(value.GetString(), out var parsed)
+            ? parsed.ToUniversalTime()
+            : null;
     }
 
     private static string? TruncateHealError(string? error)
@@ -592,12 +594,49 @@ public sealed partial class XlFsStore : IObjectStore,
 
     private static string BucketHash(string bucketName)
     {
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bucketName))).ToLowerInvariant()[..8];
+        if (BucketHashCache.TryGetValue(bucketName, out var cached))
+        {
+            return cached;
+        }
+
+        Span<byte> hash = stackalloc byte[32];
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(bucketName.Length);
+        if (maxBytes <= 256)
+        {
+            Span<byte> utf8 = stackalloc byte[maxBytes];
+            var written = Encoding.UTF8.GetBytes(bucketName, utf8);
+            SHA256.HashData(utf8[..written], hash);
+        }
+        else
+        {
+            SHA256.HashData(Encoding.UTF8.GetBytes(bucketName), hash);
+        }
+
+        var computed = Convert.ToHexStringLower(hash[..4]);
+        if (BucketHashCache.Count < 4096)
+        {
+            BucketHashCache.TryAdd(bucketName, computed);
+        }
+
+        return computed;
     }
 
     private static string Escape(string value)
     {
-        return Convert.ToHexString(Encoding.UTF8.GetBytes(value)).ToLowerInvariant();
+        if (value.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        var maxBytes = Encoding.UTF8.GetMaxByteCount(value.Length);
+        if (maxBytes <= 256)
+        {
+            Span<byte> utf8 = stackalloc byte[maxBytes];
+            var written = Encoding.UTF8.GetBytes(value, utf8);
+            return Convert.ToHexStringLower(utf8[..written]);
+        }
+
+        return Convert.ToHexStringLower(Encoding.UTF8.GetBytes(value));
     }
 
     private static string Unescape(string value)
@@ -646,15 +685,6 @@ public sealed partial class XlFsStore : IObjectStore,
         {
         }
     }
-
-    private sealed record XlDisk(
-        string DiskId,
-        string RootPath,
-        int SetIndex,
-        bool Online,
-        long TotalBytes,
-        long AvailableBytes,
-        string CapacityGroupId);
 
     private sealed class NoopClusterShardTransport : IClusterShardTransport
     {

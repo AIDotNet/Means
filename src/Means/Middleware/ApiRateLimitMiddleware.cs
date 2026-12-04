@@ -35,18 +35,20 @@ public static class ApiRateLimitMiddleware
             var store = context.RequestServices.GetRequiredService<ApiRateLimitStore>();
             var now = DateTimeOffset.UtcNow;
             var partitionKey = profile.Value.Name + ":" + ClientPartitionKey(context);
-            if (store.TryAcquire(
-                    partitionKey,
-                    profile.Value.PermitLimit,
-                    TimeSpan.FromSeconds(profile.Value.WindowSeconds),
-                    now,
-                    out var retryAfter))
+            var decision = store.Acquire(
+                partitionKey,
+                profile.Value.PermitLimit,
+                TimeSpan.FromSeconds(profile.Value.WindowSeconds),
+                now);
+            switch (decision)
             {
-                await next();
-                return;
+                case RateLimitAllowed:
+                    await next();
+                    return;
+                case RateLimitRejected rejected:
+                    await WriteRejectedAsync(context, addressing, rejected.RetryAfter, context.RequestAborted);
+                    return;
             }
-
-            await WriteRejectedAsync(context, addressing, retryAfter, context.RequestAborted);
         });
     }
 

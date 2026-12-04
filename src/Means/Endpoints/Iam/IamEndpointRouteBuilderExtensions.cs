@@ -366,15 +366,14 @@ public static class IamEndpointRouteBuilderExtensions
         CancellationToken cancellationToken)
     {
         var auth = await verifier.VerifyAsync(context.Request, accessKeys.GetCredentialAsync, AllowedIamServices, cancellationToken);
-        if (!auth.IsAuthenticated || string.IsNullOrEmpty(auth.AccessKey))
+        var authenticatedAccessKey = auth switch
         {
-            throw new MeansException(
-                auth.ErrorCode ?? MeansErrorCodes.AccessDenied,
-                auth.ErrorMessage ?? "SigV4 authentication is required.",
-                StatusCodes.Status403Forbidden);
-        }
+            SigV4Authenticated authenticated => authenticated.AccessKey,
+            SigV4AuthFailure failure => throw new MeansException(failure.ErrorCode, failure.ErrorMessage, StatusCodes.Status403Forbidden),
+            SigV4Anonymous => throw new MeansException(MeansErrorCodes.AccessDenied, "SigV4 authentication is required.", StatusCodes.Status403Forbidden)
+        };
 
-        var credential = await accessKeys.GetCredentialAsync(auth.AccessKey, cancellationToken)
+        var credential = await accessKeys.GetCredentialAsync(authenticatedAccessKey, cancellationToken)
             ?? throw new MeansException(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.", StatusCodes.Status403Forbidden);
 
         var ip = ClientIpResolver.Resolve(context);

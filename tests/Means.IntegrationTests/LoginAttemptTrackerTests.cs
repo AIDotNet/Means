@@ -14,26 +14,21 @@ public sealed class LoginAttemptTrackerTests
         var tracker = new LoginAttemptTracker();
         var options = Options(maxPerIp: 3, maxPerUser: 100);
 
-        var status = tracker.RecordFailure("203.0.113.10", "admin", Origin, options);
-        Assert.True(status.IsAllowed);
-        Assert.Equal(2, status.RemainingAttempts);
+        var first = Assert.IsType<LoginAttemptAllowed>(tracker.RecordFailure("203.0.113.10", "admin", Origin, options).Value);
+        Assert.Equal(2, first.RemainingAttempts);
 
-        status = tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(1), options);
-        Assert.True(status.IsAllowed);
-        Assert.Equal(1, status.RemainingAttempts);
+        var second = Assert.IsType<LoginAttemptAllowed>(tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(1), options).Value);
+        Assert.Equal(1, second.RemainingAttempts);
 
-        status = tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(2), options);
-        Assert.False(status.IsAllowed);
-        Assert.InRange(status.RetryAfter.TotalSeconds, 29, 31);
+        var third = Assert.IsType<LoginAttemptLockedOut>(tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(2), options).Value);
+        Assert.InRange(third.RetryAfter.TotalSeconds, 29, 31);
 
-        var blocked = tracker.Check("203.0.113.10", "admin", Origin.AddSeconds(10), options);
-        Assert.False(blocked.IsAllowed);
+        var blocked = Assert.IsType<LoginAttemptLockedOut>(tracker.Check("203.0.113.10", "admin", Origin.AddSeconds(10), options).Value);
         Assert.InRange(blocked.RetryAfter.TotalSeconds, 21, 23);
 
         // After the first lockout expires, the next failure doubles the duration.
-        status = tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(32), options);
-        Assert.False(status.IsAllowed);
-        Assert.InRange(status.RetryAfter.TotalSeconds, 59, 61);
+        var fourth = Assert.IsType<LoginAttemptLockedOut>(tracker.RecordFailure("203.0.113.10", "admin", Origin.AddSeconds(32), options).Value);
+        Assert.InRange(fourth.RetryAfter.TotalSeconds, 59, 61);
     }
 
     [Fact]
@@ -46,9 +41,9 @@ public sealed class LoginAttemptTrackerTests
         tracker.RecordFailure("203.0.113.2", "admin", Origin, options);
         var status = tracker.RecordFailure("203.0.113.3", "admin", Origin, options);
 
-        Assert.False(status.IsAllowed);
-        Assert.False(tracker.Check("203.0.113.4", "admin", Origin, options).IsAllowed);
-        Assert.True(tracker.Check("203.0.113.4", "other", Origin, options).IsAllowed);
+        Assert.True(status is LoginAttemptLockedOut);
+        Assert.True(tracker.Check("203.0.113.4", "admin", Origin, options) is LoginAttemptLockedOut);
+        Assert.True(tracker.Check("203.0.113.4", "other", Origin, options) is LoginAttemptAllowed);
     }
 
     [Fact]
@@ -63,7 +58,7 @@ public sealed class LoginAttemptTrackerTests
             status = tracker.RecordFailure("203.0.113.1", "admin", Origin.AddSeconds(index), options);
         }
 
-        Assert.False(status.IsAllowed);
+        Assert.True(status is LoginAttemptLockedOut);
     }
 
     [Fact]
@@ -75,8 +70,7 @@ public sealed class LoginAttemptTrackerTests
         tracker.RecordFailure("203.0.113.1", "admin", Origin, options);
         tracker.RecordSuccess("203.0.113.1", "admin");
 
-        var status = tracker.Check("203.0.113.1", "admin", Origin, options);
-        Assert.True(status.IsAllowed);
+        var status = Assert.IsType<LoginAttemptAllowed>(tracker.Check("203.0.113.1", "admin", Origin, options).Value);
         Assert.Equal(2, status.RemainingAttempts);
     }
 
@@ -89,8 +83,7 @@ public sealed class LoginAttemptTrackerTests
         tracker.RecordFailure("203.0.113.1", "admin", Origin, options);
         tracker.RecordFailure("203.0.113.1", "admin", Origin.AddMinutes(1), options);
 
-        var status = tracker.Check("203.0.113.1", "admin", Origin.AddMinutes(17), options);
-        Assert.True(status.IsAllowed);
+        var status = Assert.IsType<LoginAttemptAllowed>(tracker.Check("203.0.113.1", "admin", Origin.AddMinutes(17), options).Value);
         Assert.Equal(3, status.RemainingAttempts);
     }
 
@@ -103,7 +96,7 @@ public sealed class LoginAttemptTrackerTests
         tracker.RecordFailure("203.0.113.1", "Admin", Origin, options);
         var status = tracker.RecordFailure("203.0.113.1", "ADMIN", Origin, options);
 
-        Assert.False(status.IsAllowed);
+        Assert.True(status is LoginAttemptLockedOut);
     }
 
     [Fact]

@@ -7,8 +7,9 @@ namespace Means.Protocol.S3;
 /// </summary>
 public static class S3Compression
 {
-    private static readonly HashSet<string> CompressibleTypes = new(StringComparer.OrdinalIgnoreCase)
-    {
+    private static readonly HashSet<string> CompressibleTypes =
+    [
+        with(StringComparer.OrdinalIgnoreCase),
         "application/javascript",
         "application/json",
         "application/xml",
@@ -18,7 +19,7 @@ public static class S3Compression
         "text/javascript",
         "text/plain",
         "text/xml"
-    };
+    ];
 
     public static string? Negotiate(string? acceptEncoding, string contentType, long contentLength, bool hasRangeHeader)
     {

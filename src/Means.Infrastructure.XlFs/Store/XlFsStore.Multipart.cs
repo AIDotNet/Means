@@ -15,6 +15,12 @@ public sealed partial class XlFsStore
             request.ServerSideEncryption,
             request.KmsKeyId,
             cancellationToken);
+        var (sseAlgorithm, kmsKeyId) = encryptionTarget switch
+        {
+            ConfiguredEncryption configured => (configured.Spec.Algorithm, configured.Spec.KmsKeyId),
+            NoEncryption => ((string?)null, (string?)null),
+            null => ((string?)null, (string?)null)
+        };
         var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
         await ValidateExplicitObjectLockAsync(request.BucketName, request.Retention, request.LegalHold, cancellationToken);
 
@@ -27,8 +33,8 @@ public sealed partial class XlFsStore
             NormalizeMetadata(request.Metadata),
             request.CacheControl,
             request.ContentDisposition,
-            encryptionTarget?.Algorithm,
-            encryptionTarget?.KmsKeyId,
+            sseAlgorithm,
+            kmsKeyId,
             storageClass,
             request.Retention,
             request.LegalHold);
@@ -59,11 +65,11 @@ public sealed partial class XlFsStore
 
             if (!string.IsNullOrWhiteSpace(upload.ServerSideEncryption))
             {
+                var spec = IServerSideEncryptionProvider.ParseSpec(upload.ServerSideEncryption, upload.KmsKeyId);
                 var encrypted = await WriteEncryptedTempObjectAsync(
                     request.Content,
                     tempPath,
-                    upload.ServerSideEncryption,
-                    upload.KmsKeyId,
+                    spec,
                     cancellationToken);
                 etag = encrypted.PlaintextETag;
                 checksum = encrypted.CiphertextSha256;
@@ -149,7 +155,7 @@ public sealed partial class XlFsStore
         var storedParts = (await ReadMultipartPartsAsync(upload.BucketName, upload.Key, upload.UploadId, 0, int.MaxValue, cancellationToken))
             .ToDictionary(part => part.PartNumber);
 
-        var ordered = new List<XlMultipartPartRecord>(request.Parts.Count);
+        List<XlMultipartPartRecord> ordered = [with(capacity: request.Parts.Count)];
         for (var index = 0; index < request.Parts.Count; index++)
         {
             var requested = request.Parts[index];
@@ -171,7 +177,7 @@ public sealed partial class XlFsStore
         using var multipartMd5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
         long totalLength = 0;
         long totalStoredLength = 0;
-        var manifestParts = new List<XlPartManifest>(ordered.Count);
+        List<XlPartManifest> manifestParts = [with(capacity: ordered.Count)];
         ObjectEncryptionMetadata? firstPartEncryption = null;
         foreach (var part in ordered)
         {
@@ -262,27 +268,27 @@ public sealed partial class XlFsStore
 
         var existingIsProtectedVersion = existing is not null
             && await IsProtectedVersionRecordAsync(existing, cancellationToken);
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.CurrentObject(upload.BucketName, upload.Key), Serialize(record), false),
-            new(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId), null, true)
-        };
+        List<LogDbMutation> mutations =
+        [
+            new LogDbPut(Keys.CurrentObject(upload.BucketName, upload.Key), Serialize(record)),
+            new LogDbDelete(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId))
+        ];
         if (isVersioned)
         {
-            mutations.Add(new(Keys.Version(upload.BucketName, upload.Key, versionId), Serialize(record), false));
+            mutations.Add(new LogDbPut(Keys.Version(upload.BucketName, upload.Key, versionId), Serialize(record)));
             if (resolvedRetention is not null)
             {
-                mutations.Add(new(Keys.ObjectRetention(upload.BucketName, upload.Key, versionId), Serialize(resolvedRetention), false));
+                mutations.Add(new LogDbPut(Keys.ObjectRetention(upload.BucketName, upload.Key, versionId), Serialize(resolvedRetention)));
             }
 
             if (resolvedLegalHold is not null)
             {
-                mutations.Add(new(Keys.ObjectLegalHold(upload.BucketName, upload.Key, versionId), Serialize(resolvedLegalHold), false));
+                mutations.Add(new LogDbPut(Keys.ObjectLegalHold(upload.BucketName, upload.Key, versionId), Serialize(resolvedLegalHold)));
             }
         }
 
         mutations.AddRange(storedParts.Values.Select(part =>
-            new LogDbMutation(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber), null, true)));
+            (LogDbMutation)new LogDbDelete(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber))));
         await Db.PutBatchAsync(mutations, cancellationToken);
 
         if (existing is not null && !existing.IsDeleteMarker && !existingIsProtectedVersion)
@@ -327,12 +333,12 @@ public sealed partial class XlFsStore
         var upload = await ReadMultipartUploadAsync(bucketName, key, uploadId, cancellationToken)
             ?? throw NoSuchUpload();
         var parts = await ReadMultipartPartsAsync(bucketName, key, uploadId, 0, int.MaxValue, cancellationToken);
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId), null, true)
-        };
+        List<LogDbMutation> mutations =
+        [
+            new LogDbDelete(Keys.MultipartUpload(upload.BucketName, upload.Key, upload.UploadId))
+        ];
         mutations.AddRange(parts.Select(part =>
-            new LogDbMutation(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber), null, true)));
+            (LogDbMutation)new LogDbDelete(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber))));
         await Db.PutBatchAsync(mutations, cancellationToken);
 
         foreach (var part in parts)
@@ -379,21 +385,20 @@ public sealed partial class XlFsStore
         var prefix = options.Prefix ?? string.Empty;
         var delimiter = options.Delimiter ?? string.Empty;
         var dbPrefix = Keys.MultipartUploadPrefix(bucketName) + Escape(prefix);
-        var uploads = new List<MultipartUploadSummary>();
-        var commonPrefixes = new SortedSet<string>(StringComparer.Ordinal);
+        List<MultipartUploadSummary> uploads = [];
+        SortedSet<string> commonPrefixes = [with(comparer: StringComparer.Ordinal)];
         string? lastReturnedKey = null;
         string? lastReturnedUploadId = null;
         var returned = 0;
         var scanAfter = MultipartUploadScanAfterKey(bucketName, options.KeyMarker, options.UploadIdMarker);
-        var exhausted = false;
         var isTruncated = false;
-        while (!isTruncated && !exhausted)
+        scanLoop:
+        while (true)
         {
             var batchSize = Math.Min(Math.Max(maxUploads * 4, 128), 4096);
             var rows = await Db.ScanPrefixAsync(dbPrefix, batchSize, scanAfter, cancellationToken);
             if (rows.Count == 0)
             {
-                exhausted = true;
                 break;
             }
 
@@ -413,7 +418,7 @@ public sealed partial class XlFsStore
                             if (returned >= maxUploads)
                             {
                                 isTruncated = true;
-                                break;
+                                break scanLoop;
                             }
 
                             lastReturnedKey = upload.Key;
@@ -428,7 +433,7 @@ public sealed partial class XlFsStore
                 if (returned >= maxUploads)
                 {
                     isTruncated = true;
-                    break;
+                    break scanLoop;
                 }
 
                 uploads.Add(new MultipartUploadSummary(upload.Key, upload.UploadId, upload.InitiatedAt, NormalizeStorageClass(upload.StorageClass)));
@@ -437,7 +442,10 @@ public sealed partial class XlFsStore
                 returned++;
             }
 
-            exhausted = rows.Count < batchSize;
+            if (rows.Count < batchSize)
+            {
+                break;
+            }
         }
 
         return new ListMultipartUploadsResult(
@@ -477,9 +485,9 @@ public sealed partial class XlFsStore
                 }
 
                 var parts = await ReadMultipartPartsAsync(upload.BucketName, upload.Key, upload.UploadId, 0, int.MaxValue, cancellationToken);
-                var mutations = new List<LogDbMutation> { new(row.Key, null, true) };
+                List<LogDbMutation> mutations = [new LogDbDelete(row.Key)];
                 mutations.AddRange(parts.Select(part =>
-                    new LogDbMutation(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber), null, true)));
+                    (LogDbMutation)new LogDbDelete(Keys.MultipartPart(upload.BucketName, upload.Key, upload.UploadId, part.PartNumber))));
                 await Db.PutBatchAsync(mutations, cancellationToken);
                 foreach (var part in parts)
                 {
@@ -535,8 +543,7 @@ public sealed partial class XlFsStore
     {
         foreach (var shard in part.Shards.OrderBy(shard => shard.SetIndex))
         {
-            var opened = await TryOpenReadableShardAsync(shard, cancellationToken);
-            if (opened.Stream is not null)
+            if (await TryOpenReadableShardAsync(shard, cancellationToken) is OpenedShard opened)
             {
                 return opened.Stream;
             }
@@ -551,7 +558,7 @@ public sealed partial class XlFsStore
     {
         foreach (var shard in part.Shards)
         {
-            var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+            var disk = _disks[shard.DiskId];
             if (disk is not null)
             {
                 DeleteFileQuietly(Path.Combine(disk.RootPath, shard.RelativePath));
@@ -613,10 +620,11 @@ public sealed partial class XlFsStore
     private XlErasureInfo ResolveMultipartErasureInfo(IReadOnlyList<XlMultipartPartRecord> parts)
     {
         var erasure = parts[0].Erasure ?? FullCopyErasureInfo();
+        var layout = XlStorageLayout.From(erasure);
         foreach (var part in parts.Skip(1))
         {
-            var partErasure = part.Erasure ?? FullCopyErasureInfo();
-            if (!SameErasureProfile(erasure, partErasure))
+            var partLayout = XlStorageLayout.From(part.Erasure ?? FullCopyErasureInfo());
+            if (!SameStorageLayout(layout, partLayout))
             {
                 throw new MeansException(
                     MeansErrorCodes.InvalidPart,
@@ -631,7 +639,7 @@ public sealed partial class XlFsStore
     private XlErasureInfo FullCopyErasureInfo()
     {
         return new XlErasureInfo(
-            FullCopyAlgorithm,
+            XlStorageLayout.FullCopyAlgorithm,
             Math.Max(1, _options.ErasureDataShards),
             Math.Max(0, _options.ErasureParityShards),
             128 * 1024,
@@ -639,21 +647,12 @@ public sealed partial class XlFsStore
             ReadQuorum);
     }
 
-    private static bool SameErasureProfile(XlErasureInfo left, XlErasureInfo right)
+    private static bool SameStorageLayout(XlStorageLayout left, XlStorageLayout right) => (left, right) switch
     {
-        if (string.Equals(left.Algorithm, FullCopyAlgorithm, StringComparison.Ordinal)
-            || string.Equals(right.Algorithm, FullCopyAlgorithm, StringComparison.Ordinal))
-        {
-            return string.Equals(left.Algorithm, right.Algorithm, StringComparison.Ordinal);
-        }
-
-        return string.Equals(left.Algorithm, right.Algorithm, StringComparison.Ordinal)
-            && left.DataShards == right.DataShards
-            && left.ParityShards == right.ParityShards
-            && left.BlockSizeBytes == right.BlockSizeBytes
-            && left.WriteQuorum == right.WriteQuorum
-            && left.ReadQuorum == right.ReadQuorum;
-    }
+        (FullCopyLayout, FullCopyLayout) => true,
+        (ReedSolomonLayout l, ReedSolomonLayout r) => l == r,
+        _ => false
+    };
 
     private static string MultipartPartRelativePath(string bucketName, string uploadId, string partId, int setIndex)
     {

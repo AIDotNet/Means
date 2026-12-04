@@ -34,23 +34,26 @@ public static class S3AddressResolver
 
         if (IsVirtualHostedHost(host, options, out var bucketFromHost))
         {
-            return new S3Address(bucketFromHost, NormalizeObjectKey(trimmedPath), true);
+            return NormalizeObjectKey(trimmedPath) is { } virtualKey
+                ? new S3ObjectAddress(bucketFromHost, virtualKey, IsVirtualHostedStyle: true)
+                : new S3BucketAddress(bucketFromHost, IsVirtualHostedStyle: true);
         }
 
         if (string.IsNullOrEmpty(trimmedPath))
         {
-            return new S3Address(null, null, false);
+            return new S3ServiceAddress();
         }
 
         var slash = trimmedPath.IndexOf('/');
         if (slash < 0)
         {
-            return new S3Address(Uri.UnescapeDataString(trimmedPath), null, false);
+            return new S3BucketAddress(Uri.UnescapeDataString(trimmedPath), IsVirtualHostedStyle: false);
         }
 
         var bucket = Uri.UnescapeDataString(trimmedPath[..slash]);
-        var key = NormalizeObjectKey(trimmedPath[(slash + 1)..]);
-        return new S3Address(bucket, key, false);
+        return NormalizeObjectKey(trimmedPath[(slash + 1)..]) is { } key
+            ? new S3ObjectAddress(bucket, key, IsVirtualHostedStyle: false)
+            : new S3BucketAddress(bucket, IsVirtualHostedStyle: false);
     }
 
     /// <summary>

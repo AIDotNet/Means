@@ -1,14 +1,44 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Means.Core;
 
 namespace Means.Services;
+
+internal readonly record struct TaskRunSucceeded(string? Result);
+internal readonly record struct TaskRunCancelled;
+internal readonly record struct TaskRunFailed(string Error);
+
+[Union]
+internal readonly struct BackgroundTaskRunOutcome : IUnion
+{
+    private readonly byte _tag;
+    private readonly string? _text;
+
+    public BackgroundTaskRunOutcome(TaskRunSucceeded value) { _tag = 1; _text = value.Result; }
+    public BackgroundTaskRunOutcome(TaskRunCancelled value) { _ = value; _tag = 2; _text = null; }
+    public BackgroundTaskRunOutcome(TaskRunFailed value) { _tag = 3; _text = value.Error; }
+
+    public object? Value => _tag switch
+    {
+        1 => new TaskRunSucceeded(_text),
+        2 => new TaskRunCancelled(),
+        3 => new TaskRunFailed(_text!),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out TaskRunSucceeded value) { value = _tag == 1 ? new TaskRunSucceeded(_text) : default; return _tag == 1; }
+    public bool TryGetValue(out TaskRunCancelled value) { value = default; return _tag == 2; }
+    public bool TryGetValue(out TaskRunFailed value) { value = _tag == 3 ? new TaskRunFailed(_text!) : default; return _tag == 3; }
+}
 
 public sealed class BackgroundTaskRegistry : IBackgroundTaskRegistry
 {
     private const int MaxHistoryItems = 200;
 
     private readonly object _sync = new();
-    private readonly Dictionary<string, BackgroundTaskState> _tasks = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, BackgroundTaskState> _tasks = [with(StringComparer.Ordinal)];
     private readonly List<BackgroundTaskRunRecord> _history = [];
 
     public void Register(BackgroundTaskDescriptor descriptor)
@@ -59,20 +89,20 @@ public sealed class BackgroundTaskRegistry : IBackgroundTaskRegistry
             }
 
             var result = await operation(cancellationToken);
-            Complete(descriptor.TaskId, startedAt, BackgroundTaskStatuses.Succeeded, result, null);
+            Complete(descriptor.TaskId, startedAt, new TaskRunSucceeded(result));
             activity?.SetTag("means.task.status", BackgroundTaskStatuses.Succeeded);
             activity?.SetStatus(ActivityStatusCode.Ok);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            Complete(descriptor.TaskId, startedAt, BackgroundTaskStatuses.Cancelled, null, null);
+            Complete(descriptor.TaskId, startedAt, new TaskRunCancelled());
             activity?.SetTag("means.task.status", BackgroundTaskStatuses.Cancelled);
             activity?.SetStatus(ActivityStatusCode.Error, "Background task cancelled.");
             throw;
         }
         catch (Exception ex)
         {
-            Complete(descriptor.TaskId, startedAt, BackgroundTaskStatuses.Failed, null, ex.Message);
+            Complete(descriptor.TaskId, startedAt, new TaskRunFailed(ex.Message));
             activity?.SetTag("means.task.status", BackgroundTaskStatuses.Failed);
             activity?.AddException(ex);
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
@@ -119,28 +149,27 @@ public sealed class BackgroundTaskRegistry : IBackgroundTaskRegistry
         }
     }
 
-    private void Complete(string taskId, DateTimeOffset startedAt, string status, string? result, string? error)
+    private void Complete(string taskId, DateTimeOffset startedAt, BackgroundTaskRunOutcome outcome)
     {
         var completedAt = DateTimeOffset.UtcNow;
+        var (status, trimmedResult, trimmedError, successDelta, failureDelta) = outcome switch
+        {
+            TaskRunSucceeded succeeded => (BackgroundTaskStatuses.Succeeded, Trim(succeeded.Result, 512), (string?)null, 1L, 0L),
+            TaskRunCancelled => (BackgroundTaskStatuses.Cancelled, (string?)null, (string?)null, 0L, 0L),
+            TaskRunFailed failed => (BackgroundTaskStatuses.Failed, (string?)null, Trim(failed.Error, 1024), 0L, 1L)
+        };
+
         lock (_sync)
         {
             var state = _tasks[taskId];
             var duration = Math.Max(0, (long)(completedAt - startedAt).TotalMilliseconds);
-            var trimmedResult = Trim(result, 512);
-            var trimmedError = Trim(error, 1024);
             state.Status = status;
             state.LastCompletedAt = completedAt;
             state.LastDurationMilliseconds = duration;
             state.LastResult = trimmedResult;
             state.LastError = trimmedError;
-            if (status == BackgroundTaskStatuses.Succeeded)
-            {
-                state.SuccessCount++;
-            }
-            else if (status == BackgroundTaskStatuses.Failed)
-            {
-                state.FailureCount++;
-            }
+            state.SuccessCount += successDelta;
+            state.FailureCount += failureDelta;
 
             _history.Insert(0, new BackgroundTaskRunRecord(
                 state.Descriptor.TaskId,

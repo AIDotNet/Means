@@ -26,6 +26,16 @@ public sealed record AuthenticatedConsoleUser(
     string? TenantId = null);
 
 /// <summary>
+/// Rejected console authentication attempt.
+/// </summary>
+public readonly record struct InvalidConsoleCredentials;
+
+/// <summary>
+/// C# 15 union representing the outcome of console credential verification.
+/// </summary>
+public union ConsoleAuthOutcome(AuthenticatedConsoleUser, InvalidConsoleCredentials);
+
+/// <summary>
 /// Credential verification helpers for the built-in console.
 /// Both user name and password are compared through fixed-length SHA-256 digests so the comparison is
 /// constant time with respect to the secret and does not leak password length.
@@ -47,23 +57,19 @@ public static class ConsoleCredentials
 
     public static string TenantClaim => TenantClaimType;
 
-    public static bool Verify(ConsoleOptions options, string? userName, string? password)
-    {
-        return TryAuthenticate(options, userName, password, out _);
-    }
+    public static bool Verify(ConsoleOptions options, string? userName, string? password) =>
+        Authenticate(options, userName, password) is AuthenticatedConsoleUser;
 
-    public static bool TryAuthenticate(
+    public static ConsoleAuthOutcome Authenticate(
         ConsoleOptions options,
         string? userName,
-        string? password,
-        out AuthenticatedConsoleUser? authenticated)
+        string? password)
     {
-        authenticated = null;
         if (userName is null || password is null
             || userName.Length > MaxUserNameLength
             || password.Length > MaxPasswordLength)
         {
-            return false;
+            return new InvalidConsoleCredentials();
         }
 
         var userNameHash = Hash(userName);
@@ -74,13 +80,12 @@ public static class ConsoleCredentials
         if (CryptographicOperations.FixedTimeEquals(userNameHash, expectedAdminUserHash)
             & CryptographicOperations.FixedTimeEquals(passwordHash, expectedAdminPasswordHash))
         {
-            authenticated = new AuthenticatedConsoleUser(
+            return new AuthenticatedConsoleUser(
                 options.AdminUser ?? string.Empty,
                 ConsoleUserRole.Admin,
                 ComputeSecurityStamp(options),
                 ConfigAuthSource,
                 TenantId: null);
-            return true;
         }
 
         if (options.Users is { Count: > 0 })
@@ -110,12 +115,11 @@ public static class ConsoleCredentials
 
             if (matched is not null)
             {
-                authenticated = matched;
-                return true;
+                return matched;
             }
         }
 
-        return false;
+        return new InvalidConsoleCredentials();
     }
 
     /// <summary>

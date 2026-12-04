@@ -36,8 +36,8 @@ public static class RequestBodyLimitMiddleware
             }
 
             var limiter = context.RequestServices.GetRequiredService<UploadConcurrencyLimiter>();
-            await using var lease = await limiter.TryAcquireAsync(context.RequestAborted);
-            if (lease is null)
+            var acquisition = await limiter.AcquireAsync(context.RequestAborted);
+            if (acquisition is not UploadConcurrencyLease lease)
             {
                 var requestId = S3RequestIds.New();
                 await S3ResponseWriter.WriteErrorAsync(
@@ -51,16 +51,19 @@ public static class RequestBodyLimitMiddleware
                 return;
             }
 
-            var feature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
-            if (feature is { IsReadOnly: false })
+            await using (lease)
             {
-                var settings = await context.RequestServices
-                    .GetRequiredService<SystemSettingsService>()
-                    .GetAsync(context.RequestAborted);
-                feature.MaxRequestBodySize = settings.MaxUploadSizeBytes;
-            }
+                var feature = context.Features.Get<IHttpMaxRequestBodySizeFeature>();
+                if (feature is { IsReadOnly: false })
+                {
+                    var settings = await context.RequestServices
+                        .GetRequiredService<SystemSettingsService>()
+                        .GetAsync(context.RequestAborted);
+                    feature.MaxRequestBodySize = settings.MaxUploadSizeBytes;
+                }
 
-            await next();
+                await next();
+            }
         });
     }
 

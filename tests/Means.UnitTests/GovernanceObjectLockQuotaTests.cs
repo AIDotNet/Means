@@ -359,7 +359,7 @@ public sealed class GovernanceObjectLockQuotaTests
     [Fact]
     public async Task StorageClassPolicyValidatesPersistsAndReadsLegacyRecords()
     {
-        var policy = DefaultStorageClassPolicy.Instance;
+        var policy = IStorageClassPolicy.Default;
         var profiles = policy.ListProfiles();
         Assert.Equal(7, profiles.Count);
         Assert.Equal(StorageClasses.Standard, policy.ValidateOrDefault(null));
@@ -461,7 +461,7 @@ public sealed class GovernanceObjectLockQuotaTests
                 """;
             await using var db = await MeansLogDb.OpenAsync(root, CancellationToken.None);
             await db.PutBatchAsync(
-                [new LogDbMutation("legacy-obj", Encoding.UTF8.GetBytes(legacyObjectJson), false)],
+                [new LogDbPut("legacy-obj", Encoding.UTF8.GetBytes(legacyObjectJson))],
                 CancellationToken.None);
 
             var deserialized = await db.GetJsonAsync<XlObjectRecord>("legacy-obj", CancellationToken.None);

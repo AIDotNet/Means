@@ -209,26 +209,26 @@ public sealed class IamPolicyConditionAuditTests
         // 1. Valid STS header request passes.
         var okRequest = BuildSignedHttpRequest("https://api.means.local/bucket/file.txt", new SigV4SigningCredentials(validSession.AccessKey, validSession.SecretKey, validSession.SessionToken));
         var okResult = await verifier.VerifyAsync(okRequest, Resolver, CancellationToken.None);
-        Assert.True(okResult.IsAuthenticated);
-        Assert.Equal(validSession.AccessKey, okResult.AccessKey);
+        var okAuth = Assert.IsType<SigV4Authenticated>(okResult.Value);
+        Assert.Equal(validSession.AccessKey, okAuth.AccessKey);
 
         // 2. Mismatched security token is rejected with InvalidToken.
         var badTokenRequest = BuildSignedHttpRequest("https://api.means.local/bucket/file.txt", new SigV4SigningCredentials(validSession.AccessKey, validSession.SecretKey, "wrong-token"));
         var badTokenResult = await verifier.VerifyAsync(badTokenRequest, Resolver, CancellationToken.None);
-        Assert.False(badTokenResult.IsAuthenticated);
-        Assert.Equal(MeansErrorCodes.InvalidToken, badTokenResult.ErrorCode);
+        var badTokenFail = Assert.IsType<SigV4AuthFailure>(badTokenResult.Value);
+        Assert.Equal(MeansErrorCodes.InvalidToken, badTokenFail.ErrorCode);
 
         // 3. Missing security token on temporary key is rejected with InvalidToken.
         var missingTokenRequest = BuildSignedHttpRequest("https://api.means.local/bucket/file.txt", new SigV4SigningCredentials(validSession.AccessKey, validSession.SecretKey));
         var missingTokenResult = await verifier.VerifyAsync(missingTokenRequest, Resolver, CancellationToken.None);
-        Assert.False(missingTokenResult.IsAuthenticated);
-        Assert.Equal(MeansErrorCodes.InvalidToken, missingTokenResult.ErrorCode);
+        var missingTokenFail = Assert.IsType<SigV4AuthFailure>(missingTokenResult.Value);
+        Assert.Equal(MeansErrorCodes.InvalidToken, missingTokenFail.ErrorCode);
 
         // 4. Expired STS session is rejected with ExpiredToken.
         var expiredRequest = BuildSignedHttpRequest("https://api.means.local/bucket/file.txt", new SigV4SigningCredentials(expiredSession.AccessKey, expiredSession.SecretKey, expiredSession.SessionToken));
         var expiredResult = await verifier.VerifyAsync(expiredRequest, Resolver, CancellationToken.None);
-        Assert.False(expiredResult.IsAuthenticated);
-        Assert.Equal(MeansErrorCodes.ExpiredToken, expiredResult.ErrorCode);
+        var expiredFail = Assert.IsType<SigV4AuthFailure>(expiredResult.Value);
+        Assert.Equal(MeansErrorCodes.ExpiredToken, expiredFail.ErrorCode);
 
         // 5. Presigned URL with STS X-Amz-Security-Token works and rejects tampered token.
         var presignedUri = SigV4RequestSigner.Presign(
@@ -237,18 +237,18 @@ public sealed class IamPolicyConditionAuditTests
             new SigV4SigningCredentials(validSession.AccessKey, validSession.SecretKey, validSession.SessionToken),
             TimeSpan.FromMinutes(5));
         var presignedResult = await verifier.VerifyAsync(BuildPresignedHttpRequest(presignedUri), Resolver, CancellationToken.None);
-        Assert.True(presignedResult.IsAuthenticated);
+        Assert.True(presignedResult is SigV4Authenticated);
 
         var tamperedPresignedUri = new Uri(presignedUri.AbsoluteUri.Replace("token-valid-12345", "token-tampered", StringComparison.Ordinal));
         var tamperedPresignedResult = await verifier.VerifyAsync(BuildPresignedHttpRequest(tamperedPresignedUri), Resolver, CancellationToken.None);
-        Assert.False(tamperedPresignedResult.IsAuthenticated);
-        Assert.Equal(MeansErrorCodes.InvalidToken, tamperedPresignedResult.ErrorCode);
+        var tamperedFail = Assert.IsType<SigV4AuthFailure>(tamperedPresignedResult.Value);
+        Assert.Equal(MeansErrorCodes.InvalidToken, tamperedFail.ErrorCode);
 
         // 6. Permanent credential rejects unexpected security token.
         var permanentWithToken = BuildSignedHttpRequest("https://api.means.local/bucket/file.txt", new SigV4SigningCredentials(permanentKey.AccessKey, permanentKey.SecretKey, "unexpected-token"));
         var permanentWithTokenResult = await verifier.VerifyAsync(permanentWithToken, Resolver, CancellationToken.None);
-        Assert.False(permanentWithTokenResult.IsAuthenticated);
-        Assert.Equal(MeansErrorCodes.InvalidToken, permanentWithTokenResult.ErrorCode);
+        var permanentFail = Assert.IsType<SigV4AuthFailure>(permanentWithTokenResult.Value);
+        Assert.Equal(MeansErrorCodes.InvalidToken, permanentFail.ErrorCode);
     }
 
     [Fact]

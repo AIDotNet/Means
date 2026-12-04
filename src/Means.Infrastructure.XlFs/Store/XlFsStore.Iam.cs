@@ -60,7 +60,7 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.NoSuchEntity, $"Tenant '{id}' does not exist.", 404);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.IamTenant(id), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.IamTenant(id))], cancellationToken);
     }
 
     public async Task<IReadOnlyList<IamUser>> ListUsersAsync(string? tenantId, CancellationToken cancellationToken)
@@ -157,13 +157,10 @@ public sealed partial class XlFsStore
         var existing = await Db.GetJsonAsync<IamUser>(Keys.IamUser(name), cancellationToken)
             ?? throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM user '{name}' does not exist.", 404);
 
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.IamUser(name), null, true)
-        };
+        List<LogDbMutation> mutations = [new LogDbDelete(Keys.IamUser(name))];
         foreach (var accessKey in existing.AccessKeys ?? [])
         {
-            mutations.Add(new LogDbMutation(Keys.AccessKey(accessKey), null, true));
+            mutations.Add(new LogDbDelete(Keys.AccessKey(accessKey)));
         }
 
         await Db.PutBatchAsync(mutations, cancellationToken);
@@ -211,14 +208,11 @@ public sealed partial class XlFsStore
         var createdAt = DateTimeOffset.UtcNow;
         var record = new XlAccessKeyRecord(key, secret, true, createdAt, normalizedPolicy, normalizedTenant, user?.UserName);
 
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.AccessKey(key), Serialize(record), false)
-        };
+        List<LogDbMutation> mutations = [new LogDbPut(Keys.AccessKey(key), Serialize(record))];
         if (user is not null)
         {
             var keys = (user.AccessKeys ?? []).Append(key).Distinct(StringComparer.Ordinal).ToArray();
-            mutations.Add(new LogDbMutation(Keys.IamUser(user.UserName), Serialize(user with { AccessKeys = keys }), false));
+            mutations.Add(new LogDbPut(Keys.IamUser(user.UserName), Serialize(user with { AccessKeys = keys })));
         }
 
         await Db.PutBatchAsync(mutations, cancellationToken);
@@ -327,7 +321,7 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM role '{name}' does not exist.", 404);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.IamRole(name), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.IamRole(name))], cancellationToken);
     }
 
     public async Task<IReadOnlyList<IamPolicy>> ListPoliciesAsync(string? tenantId, CancellationToken cancellationToken)
@@ -385,7 +379,7 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.NoSuchEntity, $"IAM policy '{name}' does not exist.", 404);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.IamPolicy(name), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.IamPolicy(name))], cancellationToken);
     }
 
     public async Task<StsSessionCredential> CreateStsSessionAsync(
@@ -427,14 +421,11 @@ public sealed partial class XlFsStore
             TenantId: existing.TenantId,
             UserName: existing.UserName);
 
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.AccessKey(newKeyId), Serialize(replacement), false)
-        };
+        List<LogDbMutation> mutations = [new LogDbPut(Keys.AccessKey(newKeyId), Serialize(replacement))];
 
         if (disableOldKey && existing.Enabled)
         {
-            mutations.Add(new LogDbMutation(Keys.AccessKey(oldKey), Serialize(existing with { Enabled = false }), false));
+            mutations.Add(new LogDbPut(Keys.AccessKey(oldKey), Serialize(existing with { Enabled = false })));
         }
 
         if (!string.IsNullOrWhiteSpace(existing.UserName))
@@ -443,7 +434,7 @@ public sealed partial class XlFsStore
             if (user is not null)
             {
                 var updatedKeys = (user.AccessKeys ?? []).Append(newKeyId).Distinct(StringComparer.Ordinal).ToArray();
-                mutations.Add(new LogDbMutation(Keys.IamUser(user.UserName), Serialize(user with { AccessKeys = updatedKeys }), false));
+                mutations.Add(new LogDbPut(Keys.IamUser(user.UserName), Serialize(user with { AccessKeys = updatedKeys })));
             }
         }
 
@@ -477,7 +468,7 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        var policies = new List<string>();
+        List<string> policies = [];
 
         if (!string.IsNullOrWhiteSpace(credential.PolicyJson))
         {
@@ -562,18 +553,14 @@ public sealed partial class XlFsStore
         var bucket = await Db.GetJsonAsync<XlBucketRecord>(Keys.Bucket(bucketName), cancellationToken)
             ?? throw new MeansException(MeansErrorCodes.NoSuchBucket, "Bucket does not exist.", 404);
         var normalizedTenant = string.IsNullOrWhiteSpace(tenantId) ? null : tenantId.Trim();
-        var mutations = new List<LogDbMutation>
-        {
-            new(Keys.Bucket(bucketName), Serialize(bucket with { TenantId = normalizedTenant }), false)
-        };
+        List<LogDbMutation> mutations = [new LogDbPut(Keys.Bucket(bucketName), Serialize(bucket with { TenantId = normalizedTenant }))];
 
         var settings = await Db.GetJsonAsync<BucketSettings>(Keys.BucketSettings(bucketName), cancellationToken);
         if (settings is not null)
         {
-            mutations.Add(new LogDbMutation(
+            mutations.Add(new LogDbPut(
                 Keys.BucketSettings(bucketName),
-                Serialize(settings with { TenantId = normalizedTenant, UpdatedAt = DateTimeOffset.UtcNow }),
-                false));
+                Serialize(settings with { TenantId = normalizedTenant, UpdatedAt = DateTimeOffset.UtcNow })));
         }
 
         await Db.PutBatchAsync(mutations, cancellationToken);
@@ -639,7 +626,7 @@ public sealed partial class XlFsStore
             return [];
         }
 
-        var normalized = new List<string>(policyNames.Count);
+        List<string> normalized = [with(capacity: policyNames.Count)];
         foreach (var rawName in policyNames)
         {
             if (string.IsNullOrWhiteSpace(rawName))

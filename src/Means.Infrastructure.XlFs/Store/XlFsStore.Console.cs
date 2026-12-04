@@ -65,7 +65,7 @@ public sealed partial class XlFsStore
     public async Task DeletePolicyAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.Policy(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.Policy(bucketName))], cancellationToken);
     }
 
     public async Task<ConsoleStorageMetrics> GetStorageMetricsAsync(CancellationToken cancellationToken)
@@ -176,12 +176,12 @@ public sealed partial class XlFsStore
             foreach (var part in manifest.Parts)
             {
                 var partExisting = 0;
-                var availableSetIndexes = new List<int>(part.Shards.Count);
+                List<int> availableSetIndexes = [with(capacity: part.Shards.Count)];
                 foreach (var shard in part.Shards)
                 {
                     replicaRecords++;
                     var probe = await ProbeShardAsync(shard, verifyChecksum: false, cancellationToken);
-                    if (probe.Status == ShardProbeStatus.Available)
+                    if (probe is ShardAvailable)
                     {
                         existingReplicaFiles++;
                         partExisting++;
@@ -196,9 +196,11 @@ public sealed partial class XlFsStore
 
                 var readQuorum = Math.Max(1, manifest.Erasure.ReadQuorum);
                 var writeQuorum = Math.Max(1, manifest.Erasure.WriteQuorum);
-                var partRecoverable = IsReedSolomonErasure(manifest)
-                    ? CanRecoverErasureData(manifest.Erasure.DataShards, availableSetIndexes)
-                    : partExisting >= readQuorum;
+                var partRecoverable = XlStorageLayout.From(manifest) switch
+                {
+                    ReedSolomonLayout rs => CanRecoverErasureData(rs.DataShards, availableSetIndexes),
+                    FullCopyLayout => partExisting >= readQuorum
+                };
 
                 if (!partRecoverable)
                 {
@@ -249,7 +251,7 @@ public sealed partial class XlFsStore
 
         var healRows = await Db.ScanPrefixAsync(Keys.HealPrefix, 100_000, null, cancellationToken);
         var generatedAt = DateTimeOffset.UtcNow;
-        var healRecords = new List<XlHealRecord>(healRows.Count);
+        List<XlHealRecord> healRecords = [with(capacity: healRows.Count)];
         foreach (var row in healRows)
         {
             try
@@ -433,12 +435,13 @@ public sealed partial class XlFsStore
     public async Task<BucketSettings> GetBucketSettingsAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        return await Db.GetJsonAsync<BucketSettings>(Keys.BucketSettings(bucketName), cancellationToken)
-            ?? new BucketSettings(
-                bucketName,
-                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
-                null);
+        var existing = await Db.GetJsonAsync<BucketSettings>(Keys.BucketSettings(bucketName), cancellationToken);
+        if (existing is not null)
+        {
+            return existing;
+        }
+
+        return new BucketSettings(bucketName, EmptyCaseInsensitiveMetadata, EmptyCaseInsensitiveMetadata, null);
     }
 
     public async Task SaveBucketSettingsAsync(BucketSettings settings, CancellationToken cancellationToken)
@@ -491,7 +494,7 @@ public sealed partial class XlFsStore
         await _metricFlushLock.WaitAsync(cancellationToken);
         try
         {
-            var drained = new List<((DateTimeOffset HourUtc, string BucketName) Key, PendingMetricSnapshot Snapshot)>();
+            List<((DateTimeOffset HourUtc, string BucketName) Key, PendingMetricSnapshot Snapshot)> drained = [];
             foreach (var key in _pendingMetrics.Keys.ToArray())
             {
                 if (_pendingMetrics.TryRemove(key, out var delta))
@@ -509,7 +512,7 @@ public sealed partial class XlFsStore
                 return;
             }
 
-            var mutations = new List<LogDbMutation>(drained.Count);
+            List<LogDbMutation> mutations = [with(capacity: drained.Count)];
             foreach (var (key, snap) in drained)
             {
                 var dbKey = Keys.Metric(key.HourUtc, key.BucketName);
@@ -527,7 +530,7 @@ public sealed partial class XlFsStore
                     (existing?.HeadCount ?? 0) + snap.HeadCount,
                     (existing?.ListCount ?? 0) + snap.ListCount,
                     existing is null || snap.LastActivityAt > existing.LastActivityAt ? snap.LastActivityAt : existing.LastActivityAt);
-                mutations.Add(new LogDbMutation(dbKey, Serialize(updated), false));
+                mutations.Add(new LogDbPut(dbKey, Serialize(updated)));
             }
 
             await Db.PutBatchAsync(mutations, cancellationToken);
@@ -712,7 +715,7 @@ public sealed partial class XlFsStore
             ?? throw new MeansException(MeansErrorCodes.InvalidArgument, "Access key does not exist.", 404);
 
         await EnsureNotLastEnabledAccessKeyAsync(key, existing.Enabled, intendedEnabled: false, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.AccessKey(key), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.AccessKey(key))], cancellationToken);
     }
 
     public async Task SetAccessKeyEnabledAsync(string accessKey, bool enabled, CancellationToken cancellationToken)

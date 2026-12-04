@@ -5,6 +5,12 @@ namespace Means.Core;
 /// </summary>
 public interface IKmsKeyProvider
 {
+    public const string DefaultMasterKeyId = "alias/means/s3";
+    public const int DataKeySizeBytes = 32;
+
+    public static string ResolveKeyId(string? keyId, string fallbackKeyId = DefaultMasterKeyId) =>
+        string.IsNullOrWhiteSpace(keyId) ? fallbackKeyId : keyId.Trim();
+
     /// <summary>
     /// Generates a fresh 256-bit plaintext DEK and its KEK-wrapped ciphertext representation.
     /// </summary>

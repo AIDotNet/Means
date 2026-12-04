@@ -17,8 +17,8 @@ public sealed partial class XlFsStore
         await EnsureBucketAsync(bucketName, cancellationToken);
         var config = new ObjectLockConfiguration(ObjectLockEnabledValues.Enabled);
         await Db.PutBatchAsync([
-            new LogDbMutation(Keys.BucketVersioning(bucketName), Serialize(BucketVersioningStatuses.Enabled), false),
-            new LogDbMutation(Keys.BucketObjectLock(bucketName), Serialize(config), false)
+            new LogDbPut(Keys.BucketVersioning(bucketName), Serialize(BucketVersioningStatuses.Enabled)),
+            new LogDbPut(Keys.BucketObjectLock(bucketName), Serialize(config))
         ], cancellationToken);
     }
 

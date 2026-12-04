@@ -5,6 +5,21 @@ using System.Text.Json;
 namespace Means.Core;
 
 /// <summary>
+/// S3 bucket or object resource target for policy evaluation.
+/// </summary>
+public readonly record struct S3BucketObjectTarget(string? BucketName, string? Key);
+
+/// <summary>
+/// Explicit ARN resource target for IAM/STS trust and management actions.
+/// </summary>
+public readonly record struct ExplicitArnTarget(string? ResourceArn);
+
+/// <summary>
+/// C# 15 union unifying S3 bucket/object targets and explicit ARN targets in a single policy pipeline.
+/// </summary>
+public union PolicyResourceTarget(S3BucketObjectTarget, ExplicitArnTarget);
+
+/// <summary>
 /// Evaluates AWS-style policy documents for bucket policies, access-key policies,
 /// IAM user/role policies, STS trust policies, and Condition blocks.
 /// </summary>
@@ -12,7 +27,7 @@ public sealed class BucketPolicyEvaluator
 {
     public PolicyDecision Evaluate(string? policyJson, string action, string bucketName, string? key, string? principal)
     {
-        return Evaluate(policyJson, action, bucketName, key, principal, PolicyPrincipalMode.Bucket, context: null);
+        return Evaluate(policyJson, action, new S3BucketObjectTarget(bucketName, key), principal, PolicyPrincipalMode.Bucket, context: null);
     }
 
     public PolicyDecision Evaluate(
@@ -23,7 +38,7 @@ public sealed class BucketPolicyEvaluator
         string? principal,
         PolicyEvaluationContext? context)
     {
-        return Evaluate(policyJson, action, bucketName, key, principal, PolicyPrincipalMode.Bucket, context);
+        return Evaluate(policyJson, action, new S3BucketObjectTarget(bucketName, key), principal, PolicyPrincipalMode.Bucket, context);
     }
 
     public PolicyDecision Evaluate(
@@ -34,7 +49,7 @@ public sealed class BucketPolicyEvaluator
         string? principal,
         PolicyPrincipalMode principalMode)
     {
-        return Evaluate(policyJson, action, bucketName, key, principal, principalMode, context: null);
+        return Evaluate(policyJson, action, new S3BucketObjectTarget(bucketName, key), principal, principalMode, context: null);
     }
 
     public PolicyDecision Evaluate(
@@ -46,50 +61,7 @@ public sealed class BucketPolicyEvaluator
         PolicyPrincipalMode principalMode,
         PolicyEvaluationContext? context)
     {
-        if (string.IsNullOrWhiteSpace(policyJson))
-        {
-            return PolicyDecision.Neutral;
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(policyJson);
-            if (!document.RootElement.TryGetProperty("Statement", out var statements))
-            {
-                return PolicyDecision.Neutral;
-            }
-
-            if (statements.ValueKind == JsonValueKind.Object)
-            {
-                return EvaluateStatement(statements, action, bucketName, key, principal, principalMode, context);
-            }
-
-            var decision = PolicyDecision.Neutral;
-            if (statements.ValueKind != JsonValueKind.Array)
-            {
-                return decision;
-            }
-
-            foreach (var statement in statements.EnumerateArray())
-            {
-                var statementDecision = EvaluateStatement(statement, action, bucketName, key, principal, principalMode, context);
-                if (statementDecision == PolicyDecision.Deny)
-                {
-                    return PolicyDecision.Deny;
-                }
-
-                if (statementDecision == PolicyDecision.Allow)
-                {
-                    decision = PolicyDecision.Allow;
-                }
-            }
-
-            return decision;
-        }
-        catch (JsonException)
-        {
-            return PolicyDecision.Deny;
-        }
+        return Evaluate(policyJson, action, new S3BucketObjectTarget(bucketName, key), principal, principalMode, context);
     }
 
     /// <summary>
@@ -99,6 +71,17 @@ public sealed class BucketPolicyEvaluator
         string? policyJson,
         string action,
         string? resourceArn,
+        string? principal,
+        PolicyPrincipalMode principalMode,
+        PolicyEvaluationContext? context = null)
+    {
+        return Evaluate(policyJson, action, new ExplicitArnTarget(resourceArn), principal, principalMode, context);
+    }
+
+    public PolicyDecision Evaluate(
+        string? policyJson,
+        string action,
+        PolicyResourceTarget target,
         string? principal,
         PolicyPrincipalMode principalMode,
         PolicyEvaluationContext? context = null)
@@ -118,7 +101,7 @@ public sealed class BucketPolicyEvaluator
 
             if (statements.ValueKind == JsonValueKind.Object)
             {
-                return EvaluateStatementForArn(statements, action, resourceArn, principal, principalMode, context);
+                return EvaluateStatement(statements, action, target, principal, principalMode, context);
             }
 
             var decision = PolicyDecision.Neutral;
@@ -129,7 +112,7 @@ public sealed class BucketPolicyEvaluator
 
             foreach (var statement in statements.EnumerateArray())
             {
-                var statementDecision = EvaluateStatementForArn(statement, action, resourceArn, principal, principalMode, context);
+                var statementDecision = EvaluateStatement(statement, action, target, principal, principalMode, context);
                 if (statementDecision == PolicyDecision.Deny)
                 {
                     return PolicyDecision.Deny;
@@ -152,8 +135,7 @@ public sealed class BucketPolicyEvaluator
     private static PolicyDecision EvaluateStatement(
         JsonElement statement,
         string action,
-        string? bucketName,
-        string? key,
+        PolicyResourceTarget target,
         string? principal,
         PolicyPrincipalMode principalMode,
         PolicyEvaluationContext? context)
@@ -161,29 +143,7 @@ public sealed class BucketPolicyEvaluator
         if (!MatchesEffect(statement, out var effect)
             || !MatchesAction(statement, action)
             || !MatchesPrincipal(statement, principal, principalMode, context)
-            || !MatchesResource(statement, bucketName, key)
-            || !MatchesCondition(statement, context))
-        {
-            return PolicyDecision.Neutral;
-        }
-
-        return effect.Equals("Deny", StringComparison.OrdinalIgnoreCase)
-            ? PolicyDecision.Deny
-            : PolicyDecision.Allow;
-    }
-
-    private static PolicyDecision EvaluateStatementForArn(
-        JsonElement statement,
-        string action,
-        string? resourceArn,
-        string? principal,
-        PolicyPrincipalMode principalMode,
-        PolicyEvaluationContext? context)
-    {
-        if (!MatchesEffect(statement, out var effect)
-            || !MatchesAction(statement, action)
-            || !MatchesPrincipal(statement, principal, principalMode, context)
-            || !MatchesArnResource(statement, resourceArn)
+            || !MatchesResource(statement, target)
             || !MatchesCondition(statement, context))
         {
             return PolicyDecision.Neutral;
@@ -270,7 +230,14 @@ public sealed class BucketPolicyEvaluator
         return false;
     }
 
-    private static bool MatchesResource(JsonElement statement, string? bucketName, string? key)
+    private static bool MatchesResource(JsonElement statement, PolicyResourceTarget target) => target switch
+    {
+        S3BucketObjectTarget s3 => MatchesS3Resource(statement, s3.BucketName, s3.Key),
+        ExplicitArnTarget arn => MatchesArnResource(statement, arn.ResourceArn),
+        null => false
+    };
+
+    private static bool MatchesS3Resource(JsonElement statement, string? bucketName, string? key)
     {
         if (!statement.TryGetProperty("Resource", out var resources))
         {
@@ -358,6 +325,8 @@ public sealed class BucketPolicyEvaluator
             operatorName = operatorName[..^"IfExists".Length];
         }
 
+        var conditionOperator = ParseConditionOperator(operatorName);
+
         foreach (var keyProperty in keyMap.EnumerateObject())
         {
             var expectedValues = EnumerateConditionValues(keyProperty.Value).ToArray();
@@ -366,7 +335,7 @@ public sealed class BucketPolicyEvaluator
                 return false;
             }
 
-            if (context is null || !context.TryGetValue(keyProperty.Name, out var actualValue))
+            if (context?[keyProperty.Name] is not { } actualValue)
             {
                 if (ifExists)
                 {
@@ -376,7 +345,7 @@ public sealed class BucketPolicyEvaluator
                 return false;
             }
 
-            if (!EvaluateConditionValues(operatorName, actualValue, expectedValues))
+            if (conditionOperator is null || !EvaluateConditionValues(conditionOperator, actualValue, expectedValues))
             {
                 return false;
             }
@@ -385,122 +354,80 @@ public sealed class BucketPolicyEvaluator
         return true;
     }
 
-    private static bool EvaluateConditionValues(string operatorName, string actualValue, string[] expectedValues)
+    private static ConditionOperator? ParseConditionOperator(string operatorName) => operatorName.ToLowerInvariant() switch
     {
-        if (IsNegatedOperator(operatorName))
+        "stringequals" => new StringConditionOperator(Wildcard: false, IgnoreCase: false, IsNegated: false),
+        "stringnotequals" => new StringConditionOperator(Wildcard: false, IgnoreCase: false, IsNegated: true),
+        "stringequalsignorecase" => new StringConditionOperator(Wildcard: false, IgnoreCase: true, IsNegated: false),
+        "stringlike" => new StringConditionOperator(Wildcard: true, IgnoreCase: false, IsNegated: false),
+        "stringnotlike" => new StringConditionOperator(Wildcard: true, IgnoreCase: false, IsNegated: true),
+        "ipaddress" => new IpConditionOperator(IsNegated: false),
+        "notipaddress" => new IpConditionOperator(IsNegated: true),
+        "bool" => new BoolConditionOperator(),
+        "numericequals" => new NumericConditionOperator(ComparisonKind.Equal, IsNegated: false),
+        "numericnotequals" => new NumericConditionOperator(ComparisonKind.NotEqual, IsNegated: true),
+        "numericlessthan" => new NumericConditionOperator(ComparisonKind.LessThan, IsNegated: false),
+        "numericlessthanequals" => new NumericConditionOperator(ComparisonKind.LessThanOrEqual, IsNegated: false),
+        "numericgreaterthan" => new NumericConditionOperator(ComparisonKind.GreaterThan, IsNegated: false),
+        "numericgreaterthanequals" => new NumericConditionOperator(ComparisonKind.GreaterThanOrEqual, IsNegated: false),
+        "dateequals" => new DateConditionOperator(ComparisonKind.Equal),
+        "datelessthan" => new DateConditionOperator(ComparisonKind.LessThan),
+        "datelessthanequals" => new DateConditionOperator(ComparisonKind.LessThanOrEqual),
+        "dategreaterthan" => new DateConditionOperator(ComparisonKind.GreaterThan),
+        "dategreaterthanequals" => new DateConditionOperator(ComparisonKind.GreaterThanOrEqual),
+        "arnequals" => new ArnConditionOperator(Wildcard: false),
+        "arnlike" => new ArnConditionOperator(Wildcard: true),
+        _ => null
+    };
+
+    private static bool EvaluateConditionValues(ConditionOperator conditionOperator, string actualValue, string[] expectedValues)
+    {
+        if (conditionOperator.IsNegated)
         {
             // Negated operators require the actual value to satisfy the condition against ALL expected values.
-            return expectedValues.All(expected => EvaluateSingleCondition(operatorName, actualValue, expected));
+            return expectedValues.All(expected => EvaluateSingleCondition(conditionOperator, actualValue, expected));
         }
 
         // Positive operators succeed when ANY expected value matches.
-        return expectedValues.Any(expected => EvaluateSingleCondition(operatorName, actualValue, expected));
+        return expectedValues.Any(expected => EvaluateSingleCondition(conditionOperator, actualValue, expected));
     }
 
-    private static bool IsNegatedOperator(string operatorName)
+    private static bool EvaluateSingleCondition(ConditionOperator conditionOperator, string actual, string expected) => conditionOperator switch
     {
-        return operatorName.Equals("StringNotEquals", StringComparison.OrdinalIgnoreCase)
-            || operatorName.Equals("StringNotLike", StringComparison.OrdinalIgnoreCase)
-            || operatorName.Equals("NotIpAddress", StringComparison.OrdinalIgnoreCase)
-            || operatorName.Equals("NumericNotEquals", StringComparison.OrdinalIgnoreCase);
-    }
+        StringConditionOperator op => EvaluateStringCondition(op, actual, expected),
+        IpConditionOperator op => op.IsNegated
+            ? TryParseNormalizedIp(actual, out _) && !MatchesIpAddress(actual, expected)
+            : MatchesIpAddress(actual, expected),
+        BoolConditionOperator => bool.TryParse(actual, out var actualBool)
+            && bool.TryParse(expected, out var expectedBool)
+            && actualBool == expectedBool,
+        NumericConditionOperator op => TryParseDecimal(actual, out var a)
+            && TryParseDecimal(expected, out var e)
+            && Compare(a.CompareTo(e), op.Kind),
+        DateConditionOperator op => TryParseDate(actual, out var a)
+            && TryParseDate(expected, out var e)
+            && Compare(a.CompareTo(e), op.Kind),
+        ArnConditionOperator op => MatchesArn(actual, expected, op.Wildcard)
+    };
 
-    private static bool EvaluateSingleCondition(string operatorName, string actual, string expected)
+    private static bool EvaluateStringCondition(StringConditionOperator op, string actual, string expected)
     {
-        switch (operatorName.ToLowerInvariant())
-        {
-            case "stringequals":
-                return string.Equals(actual, expected, StringComparison.Ordinal);
-
-            case "stringnotequals":
-                return !string.Equals(actual, expected, StringComparison.Ordinal);
-
-            case "stringequalsignorecase":
-                return string.Equals(actual, expected, StringComparison.OrdinalIgnoreCase);
-
-            case "stringlike":
-                return WildcardMatches(expected, actual, ignoreCase: false, supportQuestionMark: true);
-
-            case "stringnotlike":
-                return !WildcardMatches(expected, actual, ignoreCase: false, supportQuestionMark: true);
-
-            case "ipaddress":
-                return MatchesIpAddress(actual, expected);
-
-            case "notipaddress":
-                return TryParseNormalizedIp(actual, out _) && !MatchesIpAddress(actual, expected);
-
-            case "bool":
-                return bool.TryParse(actual, out var actualBool)
-                    && bool.TryParse(expected, out var expectedBool)
-                    && actualBool == expectedBool;
-
-            case "numericequals":
-                return TryParseDecimal(actual, out var numEqA)
-                    && TryParseDecimal(expected, out var numEqE)
-                    && numEqA == numEqE;
-
-            case "numericnotequals":
-                return TryParseDecimal(actual, out var numNeA)
-                    && TryParseDecimal(expected, out var numNeE)
-                    && numNeA != numNeE;
-
-            case "numericlessthan":
-                return TryParseDecimal(actual, out var numLtA)
-                    && TryParseDecimal(expected, out var numLtE)
-                    && numLtA < numLtE;
-
-            case "numericlessthanequals":
-                return TryParseDecimal(actual, out var numLteA)
-                    && TryParseDecimal(expected, out var numLteE)
-                    && numLteA <= numLteE;
-
-            case "numericgreaterthan":
-                return TryParseDecimal(actual, out var numGtA)
-                    && TryParseDecimal(expected, out var numGtE)
-                    && numGtA > numGtE;
-
-            case "numericgreaterthanequals":
-                return TryParseDecimal(actual, out var numGteA)
-                    && TryParseDecimal(expected, out var numGteE)
-                    && numGteA >= numGteE;
-
-            case "dateequals":
-                return TryParseDate(actual, out var dateEqA)
-                    && TryParseDate(expected, out var dateEqE)
-                    && dateEqA == dateEqE;
-
-            case "datelessthan":
-                return TryParseDate(actual, out var dateLtA)
-                    && TryParseDate(expected, out var dateLtE)
-                    && dateLtA < dateLtE;
-
-            case "datelessthanequals":
-                return TryParseDate(actual, out var dateLteA)
-                    && TryParseDate(expected, out var dateLteE)
-                    && dateLteA <= dateLteE;
-
-            case "dategreaterthan":
-                return TryParseDate(actual, out var dateGtA)
-                    && TryParseDate(expected, out var dateGtE)
-                    && dateGtA > dateGtE;
-
-            case "dategreaterthanequals":
-                return TryParseDate(actual, out var dateGteA)
-                    && TryParseDate(expected, out var dateGteE)
-                    && dateGteA >= dateGteE;
-
-            case "arnequals":
-                return MatchesArn(actual, expected, wildcard: false);
-
-            case "arnlike":
-                return MatchesArn(actual, expected, wildcard: true);
-
-            default:
-                // Fail closed on unknown operators.
-                return false;
-        }
+        var matched = op.Wildcard
+            ? WildcardMatches(expected, actual, op.IgnoreCase, supportQuestionMark: true)
+            : string.Equals(actual, expected, op.IgnoreCase ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+        return op.IsNegated ? !matched : matched;
     }
+
+    private static bool Compare(int cmp, ComparisonKind kind) => kind switch
+    {
+        ComparisonKind.Equal => cmp == 0,
+        ComparisonKind.NotEqual => cmp != 0,
+        ComparisonKind.LessThan => cmp < 0,
+        ComparisonKind.LessThanOrEqual => cmp <= 0,
+        ComparisonKind.GreaterThan => cmp > 0,
+        ComparisonKind.GreaterThanOrEqual => cmp >= 0,
+        _ => false
+    };
 
     private static bool MatchesIpAddress(string actualIpText, string cidrOrIp)
     {
@@ -725,4 +652,34 @@ public sealed class BucketPolicyEvaluator
             ? char.ToUpperInvariant(a) == char.ToUpperInvariant(b)
             : a == b;
     }
+
+    private enum ComparisonKind
+    {
+        Equal,
+        NotEqual,
+        LessThan,
+        LessThanOrEqual,
+        GreaterThan,
+        GreaterThanOrEqual
+    }
+
+    private closed record class ConditionOperator(bool IsNegated);
+
+    private sealed record StringConditionOperator(bool Wildcard, bool IgnoreCase, bool IsNegated)
+        : ConditionOperator(IsNegated);
+
+    private sealed record IpConditionOperator(bool IsNegated)
+        : ConditionOperator(IsNegated);
+
+    private sealed record BoolConditionOperator()
+        : ConditionOperator(IsNegated: false);
+
+    private sealed record NumericConditionOperator(ComparisonKind Kind, bool IsNegated)
+        : ConditionOperator(IsNegated);
+
+    private sealed record DateConditionOperator(ComparisonKind Kind)
+        : ConditionOperator(IsNegated: false);
+
+    private sealed record ArnConditionOperator(bool Wildcard)
+        : ConditionOperator(IsNegated: false);
 }

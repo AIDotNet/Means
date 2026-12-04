@@ -48,11 +48,15 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
     {
         return ListTasks()
             .GroupBy(task => task.Category, StringComparer.Ordinal)
-            .Select(group => new BackgroundTaskGroup(
-                group.Key,
-                CategoryName(group.Key),
-                group.OrderBy(task => task.TaskId, StringComparer.Ordinal).ToArray()))
-            .OrderBy(group => CategorySort(group.Category))
+            .Select(group =>
+            {
+                var category = BackgroundTaskCategory.TryParse(group.Key);
+                return new BackgroundTaskGroup(
+                    group.Key,
+                    category?.DisplayName ?? group.Key,
+                    group.OrderBy(task => task.TaskId, StringComparer.Ordinal).ToArray());
+            })
+            .OrderBy(group => BackgroundTaskCategory.TryParse(group.Category)?.SortOrder ?? 100)
             .ThenBy(group => group.Category, StringComparer.Ordinal)
             .ToArray();
     }
@@ -76,7 +80,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         }
 
         await _registry.RunAsync(task.Descriptor, task.Operation, cancellationToken);
-        return _registry.GetTask(normalizedTaskId)
+        return _registry[normalizedTaskId]
             ?? throw new MeansException(MeansErrorCodes.InvalidRequest, "Background task state was not recorded.", 500);
     }
 
@@ -253,7 +257,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         var roots = configuredRoots.Length == 0
             ? [ResolvePath(storage.ObjectsPath)]
             : configuredRoots;
-        var disks = new List<StorageDiskRegistration>(roots.Length);
+        List<StorageDiskRegistration> disks = [with(capacity: roots.Length)];
         for (var index = 0; index < roots.Length; index++)
         {
             var path = roots[index];
@@ -309,32 +313,6 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         {
             return fallback;
         }
-    }
-
-    private static string CategoryName(string category)
-    {
-        return category switch
-        {
-            "cluster" => "Cluster",
-            "repair" => "Repair",
-            "rebalance" => "Rebalance",
-            "lifecycle" => "Lifecycle",
-            "replication" => "Replication",
-            _ => category
-        };
-    }
-
-    private static int CategorySort(string category)
-    {
-        return category switch
-        {
-            "cluster" => 0,
-            "repair" => 1,
-            "rebalance" => 2,
-            "lifecycle" => 3,
-            "replication" => 4,
-            _ => 100
-        };
     }
 
     private static string ResolvePath(string path)

@@ -39,8 +39,8 @@ public sealed class XlFsStoreTests
             {
                 await db.PutJsonAsync("b:alpha", "one", CancellationToken.None);
                 await db.PutBatchAsync([
-                    new LogDbMutation("b:beta", Encoding.UTF8.GetBytes("two"), false),
-                    new LogDbMutation("b:deleted", null, true)
+                    new LogDbPut("b:beta", Encoding.UTF8.GetBytes("two")),
+                    new LogDbDelete("b:deleted")
                 ], CancellationToken.None);
             }
 
@@ -89,7 +89,7 @@ public sealed class XlFsStoreTests
                 """;
             await using var db = await MeansLogDb.OpenAsync(root, CancellationToken.None);
             await db.PutBatchAsync(
-                [new LogDbMutation("legacy-node", Encoding.UTF8.GetBytes(legacyNode), false)],
+                [new LogDbPut("legacy-node", Encoding.UTF8.GetBytes(legacyNode))],
                 CancellationToken.None);
 
             var node = await db.GetJsonAsync<ClusterNodeInfo>("legacy-node", CancellationToken.None);
@@ -190,11 +190,11 @@ public sealed class XlFsStoreTests
         {
             await using var db = await MeansLogDb.OpenAsync(root, CancellationToken.None);
             await db.PutBatchAsync([
-                new LogDbMutation("a:outside", Encoding.UTF8.GetBytes("0"), false),
-                new LogDbMutation("b:001", Encoding.UTF8.GetBytes("1"), false),
-                new LogDbMutation("b:002", Encoding.UTF8.GetBytes("2"), false),
-                new LogDbMutation("b:003", Encoding.UTF8.GetBytes("3"), false),
-                new LogDbMutation("c:outside", Encoding.UTF8.GetBytes("4"), false)
+                new LogDbPut("a:outside", Encoding.UTF8.GetBytes("0")),
+                new LogDbPut("b:001", Encoding.UTF8.GetBytes("1")),
+                new LogDbPut("b:002", Encoding.UTF8.GetBytes("2")),
+                new LogDbPut("b:003", Encoding.UTF8.GetBytes("3")),
+                new LogDbPut("c:outside", Encoding.UTF8.GetBytes("4"))
             ], CancellationToken.None);
 
             var firstPage = await db.ScanPrefixAsync("b:", 2, null, CancellationToken.None);
@@ -217,8 +217,8 @@ public sealed class XlFsStoreTests
         {
             await using var db = await MeansLogDb.OpenAsync(root, CancellationToken.None, XlMetaSyncModes.Batch);
             await db.PutBatchAsync([
-                new LogDbMutation("stats:a", Encoding.UTF8.GetBytes("1"), false),
-                new LogDbMutation("stats:b", Encoding.UTF8.GetBytes("2"), false)
+                new LogDbPut("stats:a", Encoding.UTF8.GetBytes("1")),
+                new LogDbPut("stats:b", Encoding.UTF8.GetBytes("2"))
             ], CancellationToken.None);
 
             var stats = db.GetStats();

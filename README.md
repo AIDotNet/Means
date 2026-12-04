@@ -36,7 +36,7 @@ Means is a self-deployable S3-compatible object storage service built on ASP.NET
 
 | Layer | Project | Purpose |
 |---|---|---|
-| **Host / API** | `src/Means` | ASP.NET Core `net10.0` application entry point, middleware pipeline, endpoints, DI composition |
+| **Host / API** | `src/Means` | ASP.NET Core `net11.0` application entry point, middleware pipeline, endpoints, DI composition |
 | **Protocol** | `src/Means.Protocol.S3` | S3-compatible address resolution, SigV4 signature validation, S3 XML response serialization |
 | **Storage Engine** | `src/Means.Infrastructure.XlFs` | Default XlFs storage backend (multi-disk, manifest, quorum, MeansLogDb metadata) |
 | **Core Abstractions** | `src/Means.Core` | Domain models, storage interfaces, policies, error definitions, placement strategies |

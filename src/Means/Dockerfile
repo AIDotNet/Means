@@ -5,7 +5,7 @@ RUN npm ci --include=dev
 COPY web/ ./
 RUN ./node_modules/.bin/tsc -b && ./node_modules/.bin/vite build --outDir /tmp/web-dist
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0-alpine AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0-alpine AS build
 ARG BUILD_CONFIGURATION=Release
 ARG ENABLE_MEANS_OPENTELEMETRY=false
 ARG TARGETARCH

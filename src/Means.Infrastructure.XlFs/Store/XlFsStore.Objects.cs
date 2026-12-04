@@ -46,12 +46,12 @@ public sealed partial class XlFsStore
         }
 
         await Db.PutBatchAsync([
-            new LogDbMutation(Keys.Bucket(bucketName), null, true),
-            new LogDbMutation(Keys.BucketEncryption(bucketName), null, true),
-            new LogDbMutation(Keys.BucketObjectLock(bucketName), null, true),
-            new LogDbMutation(Keys.BucketQuota(bucketName), null, true),
-            new LogDbMutation(Keys.BucketTenant(bucketName), null, true),
-            new LogDbMutation(Keys.BucketReplication(bucketName), null, true)
+            new LogDbDelete(Keys.Bucket(bucketName)),
+            new LogDbDelete(Keys.BucketEncryption(bucketName)),
+            new LogDbDelete(Keys.BucketObjectLock(bucketName)),
+            new LogDbDelete(Keys.BucketQuota(bucketName)),
+            new LogDbDelete(Keys.BucketTenant(bucketName)),
+            new LogDbDelete(Keys.BucketReplication(bucketName))
         ], cancellationToken);
     }
 
@@ -64,8 +64,8 @@ public sealed partial class XlFsStore
         var maxKeys = Math.Clamp(options.MaxKeys, 1, 10_000);
         var prefix = options.Prefix ?? string.Empty;
         var dbPrefix = Keys.CurrentObjectPrefix(bucketName) + Escape(prefix);
-        var objects = new List<ListedObject>();
-        var commonPrefixes = new SortedSet<string>(StringComparer.Ordinal);
+        List<ListedObject> objects = [];
+        SortedSet<string> commonPrefixes = [with(comparer: StringComparer.Ordinal)];
         string? afterKey = DecodeToken(options.ContinuationToken)
             ?? StartAfterExclusiveBound(bucketName, options.StartAfter, options.Delimiter);
         string? nextToken = null;
@@ -75,25 +75,24 @@ public sealed partial class XlFsStore
         // skip past each collapsed prefix so a large folder cannot hide sibling folders.
         const int scanBatchSize = 256;
 
+        pageLoop:
         while (objects.Count + commonPrefixes.Count < maxKeys)
         {
-            var rows = await Db.ScanPrefixAsync(dbPrefix, scanBatchSize, afterKey, cancellationToken);
+            var rows = await Db.ScanPrefixJsonAsync<XlObjectRecord>(dbPrefix, scanBatchSize, afterKey, cancellationToken);
             if (rows.Count == 0)
             {
                 break;
             }
 
-            var advancedPastCommonPrefix = false;
             foreach (var row in rows)
             {
                 if (objects.Count + commonPrefixes.Count >= maxKeys)
                 {
                     nextToken = afterKey is null ? null : EncodeToken(afterKey);
-                    advancedPastCommonPrefix = true;
-                    break;
+                    break pageLoop;
                 }
 
-                var record = Deserialize<XlObjectRecord>(row.Value);
+                var record = row.Value;
                 if (record.IsDeleteMarker)
                 {
                     afterKey = row.Key;
@@ -111,8 +110,7 @@ public sealed partial class XlFsStore
                         lastMarker = commonPrefix;
                         // Jump past every remaining object key under this common prefix.
                         afterKey = CommonPrefixExclusiveUpperBound(bucketName, commonPrefix);
-                        advancedPastCommonPrefix = true;
-                        break;
+                        continue pageLoop;
                     }
                 }
 
@@ -127,20 +125,18 @@ public sealed partial class XlFsStore
                 afterKey = row.Key;
             }
 
-            if (objects.Count + commonPrefixes.Count >= maxKeys)
+            if (rows.Count < scanBatchSize)
             {
-                var peek = await Db.ScanPrefixAsync(dbPrefix, 1, afterKey, cancellationToken);
-                if (peek.Count > 0)
-                {
-                    nextToken = afterKey is null ? null : EncodeToken(afterKey);
-                }
-
                 break;
             }
+        }
 
-            if (!advancedPastCommonPrefix && rows.Count < scanBatchSize)
+        if (nextToken is null && objects.Count + commonPrefixes.Count >= maxKeys)
+        {
+            var peek = await Db.ScanPrefixAsync(dbPrefix, 1, afterKey, cancellationToken);
+            if (peek.Count > 0)
             {
-                break;
+                nextToken = afterKey is null ? null : EncodeToken(afterKey);
             }
         }
 
@@ -199,8 +195,8 @@ public sealed partial class XlFsStore
             .Take(maxKeys + 1)
             .ToList();
 
-        var commonPrefixes = new SortedSet<string>(StringComparer.Ordinal);
-        var visiblePage = new List<XlObjectRecord>(maxKeys);
+        SortedSet<string> commonPrefixes = [with(comparer: StringComparer.Ordinal)];
+        List<XlObjectRecord> visiblePage = [with(capacity: maxKeys)];
         foreach (var record in page)
         {
             if (visiblePage.Count + commonPrefixes.Count >= maxKeys)
@@ -223,7 +219,7 @@ public sealed partial class XlFsStore
         }
 
         var visible = visiblePage.ToArray();
-        var current = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> current = [with(comparer: StringComparer.Ordinal)];
         foreach (var key in visible.Select(row => row.Key).Distinct(StringComparer.Ordinal))
         {
             var currentRecord = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
@@ -316,53 +312,127 @@ public sealed partial class XlFsStore
         var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
         await ValidateExplicitObjectLockAsync(request.BucketName, request.Retention, request.LegalHold, cancellationToken);
         var objectId = Guid.NewGuid().ToString("N");
+        var contentType = string.IsNullOrWhiteSpace(request.ContentType) ? "application/octet-stream" : request.ContentType;
+        var normalizedMetadata = NormalizeMetadata(request.Metadata);
+
+        // Fast path for unencrypted objects <= 2 MiB: hash, EC-encode, and write shards directly
+        // from a pooled memory buffer with zero .put.tmp disk I/O and zero shard re-reads.
+        if (encryptionTarget is not ConfiguredEncryption configured)
+        {
+            var buffered = await TryReadUpToInMemoryLimitAsync(request.Content, InMemoryObjectThresholdBytes, cancellationToken);
+            if (buffered.FitInMemory)
+            {
+                try
+                {
+                    var span = buffered.Buffer.AsSpan(0, buffered.Length);
+                    Span<byte> md5Bytes = stackalloc byte[16];
+                    Span<byte> sha256Bytes = stackalloc byte[32];
+                    MD5.HashData(span, md5Bytes);
+                    SHA256.HashData(span, sha256Bytes);
+                    var etag = Convert.ToHexStringLower(md5Bytes);
+                    var checksum = Convert.ToHexStringLower(sha256Bytes);
+                    return await CommitObjectFromMemoryAsync(
+                        request.BucketName,
+                        request.Key,
+                        objectId,
+                        buffered.Buffer.AsMemory(0, buffered.Length),
+                        etag,
+                        checksum,
+                        contentType,
+                        normalizedMetadata,
+                        request.CacheControl,
+                        request.ContentDisposition,
+                        storageClass,
+                        request.Retention,
+                        request.LegalHold,
+                        request.TenantId,
+                        request.Tags,
+                        request.IsReplica,
+                        cancellationToken);
+                }
+                finally
+                {
+                    if (buffered.Buffer.Length > 0)
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffered.Buffer);
+                    }
+                }
+            }
+
+            // Stream exceeded 2 MiB: spill buffered prefix + remaining stream into temp file seamlessly.
+            var spillTempPath = TempPath(objectId + ".put.tmp");
+            Directory.CreateDirectory(Path.GetDirectoryName(spillTempPath)!);
+            try
+            {
+                (string ETag, string ChecksumSha256, long Length) hash;
+                try
+                {
+                    hash = await WriteTempObjectWithPrefixAsync(
+                        buffered.Buffer.AsMemory(0, buffered.Length),
+                        request.Content,
+                        spillTempPath,
+                        cancellationToken);
+                }
+                finally
+                {
+                    if (buffered.Buffer.Length > 0)
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffered.Buffer);
+                    }
+                }
+
+                return await CommitObjectFromFileAsync(
+                    request.BucketName,
+                    request.Key,
+                    objectId,
+                    spillTempPath,
+                    hash.ETag,
+                    hash.ChecksumSha256,
+                    hash.Length,
+                    hash.Length,
+                    contentType,
+                    normalizedMetadata,
+                    request.CacheControl,
+                    request.ContentDisposition,
+                    encryption: null,
+                    storageClass,
+                    request.Retention,
+                    request.LegalHold,
+                    request.TenantId,
+                    request.Tags,
+                    request.IsReplica,
+                    cancellationToken);
+            }
+            finally
+            {
+                DeleteFileQuietly(spillTempPath);
+            }
+        }
+
         var tempPath = TempPath(objectId + ".put.tmp");
         Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
         try
         {
-            string etag;
-            string checksum;
-            long plaintextLength;
-            long storedLength;
-            ObjectEncryptionMetadata? encryption = null;
-
-            if (encryptionTarget is not null)
-            {
-                var encrypted = await WriteEncryptedTempObjectAsync(
-                    request.Content,
-                    tempPath,
-                    encryptionTarget.Value.Algorithm,
-                    encryptionTarget.Value.KmsKeyId,
-                    cancellationToken);
-                etag = encrypted.PlaintextETag;
-                checksum = encrypted.CiphertextSha256;
-                plaintextLength = encrypted.Metadata.PlaintextLength;
-                storedLength = encrypted.Metadata.CiphertextLength;
-                encryption = encrypted.Metadata;
-            }
-            else
-            {
-                var hash = await WriteTempObjectAsync(request.Content, tempPath, cancellationToken);
-                etag = hash.ETag;
-                checksum = hash.ChecksumSha256;
-                plaintextLength = hash.Length;
-                storedLength = hash.Length;
-            }
+            var encrypted = await WriteEncryptedTempObjectAsync(
+                request.Content,
+                tempPath,
+                configured.Spec,
+                cancellationToken);
 
             return await CommitObjectFromFileAsync(
                 request.BucketName,
                 request.Key,
                 objectId,
                 tempPath,
-                etag,
-                checksum,
-                plaintextLength,
-                storedLength,
-                string.IsNullOrWhiteSpace(request.ContentType) ? "application/octet-stream" : request.ContentType,
-                NormalizeMetadata(request.Metadata),
+                encrypted.PlaintextETag,
+                encrypted.CiphertextSha256,
+                encrypted.Metadata.PlaintextLength,
+                encrypted.Metadata.CiphertextLength,
+                contentType,
+                normalizedMetadata,
                 request.CacheControl,
                 request.ContentDisposition,
-                encryption,
+                encrypted.Metadata,
                 storageClass,
                 request.Retention,
                 request.LegalHold,
@@ -377,6 +447,103 @@ public sealed partial class XlFsStore
         }
     }
 
+    private readonly record struct BufferedPayload(byte[] Buffer, int Length, bool FitInMemory);
+
+    private static async Task<BufferedPayload> TryReadUpToInMemoryLimitAsync(
+        Stream input,
+        int limitBytes,
+        CancellationToken cancellationToken)
+    {
+        var initialCapacity = input.CanSeek && input.Length >= 0 && input.Length <= limitBytes
+            ? (int)input.Length
+            : 64 * 1024;
+        if (initialCapacity == 0 && input.CanSeek && input.Length == 0)
+        {
+            return new BufferedPayload([], 0, FitInMemory: true);
+        }
+
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(4096, initialCapacity));
+        var total = 0;
+        try
+        {
+            while (true)
+            {
+                if (total == buffer.Length)
+                {
+                    if (total > limitBytes)
+                    {
+                        return new BufferedPayload(buffer, total, FitInMemory: false);
+                    }
+
+                    var nextSize = Math.Min(limitBytes + 1, buffer.Length * 2);
+                    var grown = System.Buffers.ArrayPool<byte>.Shared.Rent(nextSize);
+                    buffer.AsSpan(0, total).CopyTo(grown);
+                    System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                    buffer = grown;
+                }
+
+                var maxToRead = Math.Min(buffer.Length - total, (limitBytes + 1) - total);
+                var read = await input.ReadAsync(buffer.AsMemory(total, maxToRead), cancellationToken);
+                if (read == 0)
+                {
+                    return new BufferedPayload(buffer, total, FitInMemory: true);
+                }
+
+                total += read;
+                if (total > limitBytes)
+                {
+                    return new BufferedPayload(buffer, total, FitInMemory: false);
+                }
+            }
+        }
+        catch
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            throw;
+        }
+    }
+
+    private async Task<(string ETag, string ChecksumSha256, long Length)> WriteTempObjectWithPrefixAsync(
+        ReadOnlyMemory<byte> prefix,
+        Stream input,
+        string path,
+        CancellationToken cancellationToken)
+    {
+        await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
+        using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        long length = 0;
+        if (prefix.Length > 0)
+        {
+            await output.WriteAsync(prefix, cancellationToken);
+            md5.AppendData(prefix.Span);
+            sha256.AppendData(prefix.Span);
+            length += prefix.Length;
+        }
+
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(XlStreamBufferSize);
+        try
+        {
+            int read;
+            while ((read = await input.ReadAsync(buffer.AsMemory(0, XlStreamBufferSize), cancellationToken)) > 0)
+            {
+                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                md5.AppendData(buffer.AsSpan(0, read));
+                sha256.AppendData(buffer.AsSpan(0, read));
+                length += read;
+            }
+
+            return (
+                Convert.ToHexStringLower(md5.GetHashAndReset()),
+                Convert.ToHexStringLower(sha256.GetHashAndReset()),
+                length);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     public Task<ObjectData> GetObjectAsync(string bucketName, string key, CancellationToken cancellationToken)
     {
         return GetObjectAsync(bucketName, key, null, cancellationToken);
@@ -387,59 +554,23 @@ public sealed partial class XlFsStore
         var info = await HeadObjectAsync(bucketName, key, versionId, cancellationToken);
         var manifest = await ReadManifestAsync(info, cancellationToken);
         var isEncrypted = manifest.Encryption is not null || manifest.Parts.Any(part => part.Encryption is not null);
-        if (IsReedSolomonErasure(manifest))
+        switch (XlStorageLayout.From(manifest))
         {
-            if (!isEncrypted)
+            case ReedSolomonLayout:
             {
-                return new ObjectData(info, await OpenErasureCodedObjectAsync(info, manifest, cancellationToken));
-            }
-
-            if (manifest.Parts.Count == 1)
-            {
-                var partEncryption = manifest.Parts[0].Encryption ?? manifest.Encryption!;
-                var cipherStream = await OpenErasureCodedObjectAsync(info, manifest, cancellationToken);
-                try
+                if (!isEncrypted)
                 {
-                    var decrypted = await EncryptionProvider.CreateDecryptStreamAsync(
-                        cipherStream,
-                        partEncryption,
-                        leaveOpen: false,
-                        cancellationToken);
-                    return new ObjectData(info, decrypted);
-                }
-                catch
-                {
-                    await cipherStream.DisposeAsync();
-                    throw;
-                }
-            }
-
-            return new ObjectData(info, await OpenEncryptedErasureCodedMultipartObjectAsync(info, manifest, cancellationToken));
-        }
-
-        if (manifest.Parts.Count == 1)
-        {
-            foreach (var shard in manifest.Parts[0].Shards.OrderBy(shard => shard.SetIndex))
-            {
-                var opened = await TryOpenReadableShardAsync(shard, cancellationToken);
-                if (opened.ChecksumMismatch)
-                {
-                    await QueueHealAsync(info, "ShardChecksumMismatch", cancellationToken);
-                    continue;
+                    return new ObjectData(info, await OpenErasureCodedObjectAsync(info, manifest, cancellationToken));
                 }
 
-                if (opened.Stream is not null)
+                if (manifest.Parts.Count == 1)
                 {
-                    if (!isEncrypted)
-                    {
-                        return new ObjectData(info, opened.Stream, opened.Path);
-                    }
-
                     var partEncryption = manifest.Parts[0].Encryption ?? manifest.Encryption!;
+                    var cipherStream = await OpenErasureCodedObjectAsync(info, manifest, cancellationToken);
                     try
                     {
                         var decrypted = await EncryptionProvider.CreateDecryptStreamAsync(
-                            opened.Stream,
+                            cipherStream,
                             partEncryption,
                             leaveOpen: false,
                             cancellationToken);
@@ -447,8 +578,51 @@ public sealed partial class XlFsStore
                     }
                     catch
                     {
-                        await opened.Stream.DisposeAsync();
+                        await cipherStream.DisposeAsync();
                         throw;
+                    }
+                }
+
+                return new ObjectData(info, await OpenEncryptedErasureCodedMultipartObjectAsync(info, manifest, cancellationToken));
+            }
+            case FullCopyLayout:
+                break;
+        }
+
+        if (manifest.Parts.Count == 1)
+        {
+            foreach (var shard in manifest.Parts[0].Shards.OrderBy(shard => shard.SetIndex))
+            {
+                switch (await TryOpenReadableShardAsync(shard, cancellationToken))
+                {
+                    case CorruptShard:
+                        await QueueHealAsync(info, "ShardChecksumMismatch", cancellationToken);
+                        continue;
+                    case MissingShard:
+                    case null:
+                        continue;
+                    case OpenedShard opened:
+                    {
+                        if (!isEncrypted)
+                        {
+                            return new ObjectData(info, opened.Stream, opened.Path);
+                        }
+
+                        var partEncryption = manifest.Parts[0].Encryption ?? manifest.Encryption!;
+                        try
+                        {
+                            var decrypted = await EncryptionProvider.CreateDecryptStreamAsync(
+                                opened.Stream,
+                                partEncryption,
+                                leaveOpen: false,
+                                cancellationToken);
+                            return new ObjectData(info, decrypted);
+                        }
+                        catch
+                        {
+                            await opened.Stream.DisposeAsync();
+                            throw;
+                        }
                     }
                 }
             }
@@ -457,33 +631,32 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.NoSuchKey, "Object content is missing.", 404);
         }
 
-        var segments = new List<ShardReadSegment>(manifest.Parts.Count);
+        List<ShardReadSegment> segments = [with(capacity: manifest.Parts.Count)];
         var orderedParts = manifest.Parts.OrderBy(part => part.PartNumber).ToArray();
+        partLoop:
         foreach (var part in orderedParts)
         {
-            var resolved = false;
             foreach (var shard in part.Shards.OrderBy(shard => shard.SetIndex))
             {
-                var path = await TryResolveReadableShardPathAsync(shard, cancellationToken);
-                if (path.ChecksumMismatch)
+                switch (await TryResolveReadableShardPathAsync(shard, cancellationToken))
                 {
-                    await QueueHealAsync(info, "ShardChecksumMismatch", cancellationToken);
-                    continue;
-                }
-
-                if (path.Path is not null)
-                {
-                    segments.Add(new ShardReadSegment(path.Path, part.Size));
-                    resolved = true;
-                    break;
+                    case CorruptShardPath:
+                        await QueueHealAsync(info, "ShardChecksumMismatch", cancellationToken);
+                        continue;
+                    case LocalShardPath local:
+                        segments.Add(new ShardReadSegment(local.Path, part.Size));
+                        continue partLoop;
+                    case TempShardPath temp:
+                        segments.Add(new ShardReadSegment(temp.Path, part.Size));
+                        continue partLoop;
+                    case MissingShardPath:
+                    case null:
+                        continue;
                 }
             }
 
-            if (!resolved)
-            {
-                await QueueHealAsync(info, "NoReadableMultipartPartShard", cancellationToken);
-                throw new MeansException(MeansErrorCodes.NoSuchKey, "Object content is missing.", 404);
-            }
+            await QueueHealAsync(info, "NoReadableMultipartPartShard", cancellationToken);
+            throw new MeansException(MeansErrorCodes.NoSuchKey, "Object content is missing.", 404);
         }
 
         if (!isEncrypted)
@@ -491,7 +664,7 @@ public sealed partial class XlFsStore
             return new ObjectData(info, new XlCompositeReadStream(segments));
         }
 
-        var partStreams = new List<Stream>(orderedParts.Length);
+        List<Stream> partStreams = [with(capacity: orderedParts.Length)];
         try
         {
             for (var index = 0; index < orderedParts.Length; index++)
@@ -593,19 +766,19 @@ public sealed partial class XlFsStore
             }
 
             var current = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
-            var mutations = new List<LogDbMutation>
-            {
-                new(Keys.Version(bucketName, key, versionId), null, true),
-                new(Keys.ObjectRetention(bucketName, key, versionId), null, true),
-                new(Keys.ObjectLegalHold(bucketName, key, versionId), null, true)
-            };
+            List<LogDbMutation> mutations =
+            [
+                new LogDbDelete(Keys.Version(bucketName, key, versionId)),
+                new LogDbDelete(Keys.ObjectRetention(bucketName, key, versionId)),
+                new LogDbDelete(Keys.ObjectLegalHold(bucketName, key, versionId))
+            ];
             if (current?.VersionId == versionId)
             {
                 var replacement = await FindLatestObjectVersionAsync(bucketName, key, versionId, cancellationToken);
                 mutations.Add(
                     replacement is null
-                        ? new LogDbMutation(Keys.CurrentObject(bucketName, key), null, true)
-                        : new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(replacement), false));
+                        ? new LogDbDelete(Keys.CurrentObject(bucketName, key))
+                        : new LogDbPut(Keys.CurrentObject(bucketName, key), Serialize(replacement)));
             }
 
             await Db.PutBatchAsync(mutations, cancellationToken);
@@ -628,8 +801,8 @@ public sealed partial class XlFsStore
             var now = DateTimeOffset.UtcNow;
             var marker = new XlObjectRecord(bucketName, key, markerId, markerId, string.Empty, 0, "application/octet-stream", now, true, new Dictionary<string, string>(), new Dictionary<string, string>(), null, null);
             await Db.PutBatchAsync([
-                new LogDbMutation(Keys.Version(bucketName, key, markerId), Serialize(marker), false),
-                new LogDbMutation(Keys.CurrentObject(bucketName, key), Serialize(marker), false)
+                new LogDbPut(Keys.Version(bucketName, key, markerId), Serialize(marker)),
+                new LogDbPut(Keys.CurrentObject(bucketName, key), Serialize(marker))
             ], cancellationToken);
             if (existingBeforeMarker is not null && !existingBeforeMarker.IsDeleteMarker && !existingBeforeMarkerProtected)
             {
@@ -660,10 +833,10 @@ public sealed partial class XlFsStore
         var existingIsProtectedVersion = existing is not null
             && await IsProtectedVersionRecordAsync(existing, cancellationToken);
         var isSuspended = string.Equals(versioningStatus, BucketVersioningStatuses.Suspended, StringComparison.Ordinal);
-        var deleteMutations = new List<LogDbMutation> { new(Keys.CurrentObject(bucketName, key), null, true) };
+        List<LogDbMutation> deleteMutations = [new LogDbDelete(Keys.CurrentObject(bucketName, key))];
         if (existing is not null && !isSuspended && !string.IsNullOrWhiteSpace(existing.VersionId))
         {
-            deleteMutations.Add(new LogDbMutation(Keys.Version(bucketName, key, existing.VersionId), null, true));
+            deleteMutations.Add(new LogDbDelete(Keys.Version(bucketName, key, existing.VersionId)));
         }
 
         await Db.PutBatchAsync(deleteMutations, cancellationToken);
@@ -692,8 +865,89 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        var deleted = new List<DeleteObjectResult>(objects.Count);
-        var errors = new List<BatchDeleteError>();
+        List<DeleteObjectResult> deleted = [with(capacity: objects.Count)];
+        List<BatchDeleteError> errors = [];
+        if (objects.Count == 0)
+        {
+            return new BatchDeleteResult(bucketName, deleted, errors);
+        }
+
+        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
+        if (!string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal))
+        {
+            var isSuspended = string.Equals(versioningStatus, BucketVersioningStatuses.Suspended, StringComparison.Ordinal);
+            List<LogDbMutation> batchMutations = [with(capacity: objects.Count * 2)];
+            List<XlObjectRecord> filesToDelete = [with(capacity: objects.Count)];
+            List<BatchDeleteObjectIdentifier> versionedItems = [];
+
+            foreach (var identifier in objects)
+            {
+                if (!string.IsNullOrWhiteSpace(identifier.VersionId))
+                {
+                    versionedItems.Add(identifier);
+                    continue;
+                }
+
+                var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, identifier.Key), cancellationToken);
+                var existingIsProtectedVersion = existing is not null
+                    && await IsProtectedVersionRecordAsync(existing, cancellationToken);
+                batchMutations.Add(new LogDbDelete(Keys.CurrentObject(bucketName, identifier.Key)));
+                if (existing is not null && !isSuspended && !string.IsNullOrWhiteSpace(existing.VersionId))
+                {
+                    batchMutations.Add(new LogDbDelete(Keys.Version(bucketName, identifier.Key, existing.VersionId)));
+                }
+
+                if (existing is not null
+                    && !existing.IsDeleteMarker
+                    && (!isSuspended || !existingIsProtectedVersion))
+                {
+                    filesToDelete.Add(existing);
+                }
+
+                deleted.Add(new DeleteObjectResult(bucketName, identifier.Key, null, false));
+            }
+
+            if (batchMutations.Count > 0)
+            {
+                await Db.PutBatchAsync(batchMutations, cancellationToken);
+            }
+
+            if (filesToDelete.Count > 0)
+            {
+                await Parallel.ForEachAsync(
+                    filesToDelete,
+                    new ParallelOptions
+                    {
+                        CancellationToken = CancellationToken.None,
+                        MaxDegreeOfParallelism = ShardTransferMaxConcurrency
+                    },
+                    async (record, token) => await DeleteObjectFilesQuietlyAsync(record, token));
+            }
+
+            foreach (var identifier in versionedItems)
+            {
+                try
+                {
+                    var result = await DeleteObjectAsync(bucketName, identifier.Key, identifier.VersionId, bypassGovernanceRetention, cancellationToken);
+                    deleted.Add(result);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (MeansException ex) when (ex.StatusCode == 404)
+                {
+                    deleted.Add(new DeleteObjectResult(bucketName, identifier.Key, identifier.VersionId, false));
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(new BatchDeleteError(identifier.Key, identifier.VersionId, ex is MeansException me ? me.Code : "InternalError", ex.Message));
+                }
+            }
+
+            return new BatchDeleteResult(bucketName, deleted, errors);
+        }
+
         foreach (var identifier in objects)
         {
             try
@@ -742,6 +996,82 @@ public sealed partial class XlFsStore
             LegalHold: request.LegalHold,
             TenantId: request.TenantId,
             Tags: sourceTags.Tags), cancellationToken);
+    }
+
+    private async Task<ObjectInfo> CommitObjectFromMemoryAsync(
+        string bucketName,
+        string key,
+        string objectId,
+        ReadOnlyMemory<byte> payload,
+        string etag,
+        string checksum,
+        string contentType,
+        IReadOnlyDictionary<string, string> metadata,
+        string? cacheControl,
+        string? contentDisposition,
+        string storageClass,
+        ObjectRetention? explicitRetention,
+        ObjectLegalHold? explicitLegalHold,
+        string? tenantId,
+        IReadOnlyDictionary<string, string>? tags,
+        bool isReplica,
+        CancellationToken cancellationToken)
+    {
+        var length = payload.Length;
+        var versioningStatus = await GetBucketVersioningStatusAsync(bucketName, cancellationToken);
+        var isVersioned = string.Equals(versioningStatus, BucketVersioningStatuses.Enabled, StringComparison.Ordinal);
+        var existing = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(bucketName, key), cancellationToken);
+
+        await EnforceWriteQuotaAsync(bucketName, length, existing, isVersioned, tenantId, cancellationToken);
+
+        var now = DateTimeOffset.UtcNow;
+        var (resolvedRetention, resolvedLegalHold) = await ResolveInitialObjectLockAsync(
+            bucketName,
+            explicitRetention,
+            explicitLegalHold,
+            now,
+            cancellationToken);
+
+        var erasureWrite = await TryWriteErasureCodedShardsFromMemoryAsync(
+            bucketName,
+            objectId,
+            payload,
+            cancellationToken);
+        var shards = erasureWrite?.Shards
+            ?? await WriteFullCopyShardsFromMemoryAsync(
+                bucketName,
+                key,
+                objectId,
+                payload,
+                setIndex => ObjectRelativePath(bucketName, objectId, setIndex),
+                checksum,
+                "Insufficient online disks for write quorum.",
+                cancellationToken);
+
+        return await FinalizeCommittedObjectAsync(
+            bucketName,
+            key,
+            objectId,
+            etag,
+            checksum,
+            length,
+            length,
+            contentType,
+            metadata,
+            cacheControl,
+            contentDisposition,
+            encryption: null,
+            storageClass,
+            resolvedRetention,
+            resolvedLegalHold,
+            tags,
+            isReplica,
+            isVersioned,
+            existing,
+            now,
+            erasureWrite,
+            shards,
+            cancellationToken);
     }
 
     private async Task<ObjectInfo> CommitObjectFromFileAsync(
@@ -798,10 +1128,61 @@ public sealed partial class XlFsStore
                 "Insufficient online disks for write quorum.",
                 cancellationToken);
 
+        return await FinalizeCommittedObjectAsync(
+            bucketName,
+            key,
+            objectId,
+            etag,
+            checksum,
+            plaintextLength,
+            storedLength,
+            contentType,
+            metadata,
+            cacheControl,
+            contentDisposition,
+            encryption,
+            storageClass,
+            resolvedRetention,
+            resolvedLegalHold,
+            tags,
+            isReplica,
+            isVersioned,
+            existing,
+            now,
+            erasureWrite,
+            shards,
+            cancellationToken);
+    }
+
+    private async Task<ObjectInfo> FinalizeCommittedObjectAsync(
+        string bucketName,
+        string key,
+        string objectId,
+        string etag,
+        string checksum,
+        long plaintextLength,
+        long storedLength,
+        string contentType,
+        IReadOnlyDictionary<string, string> metadata,
+        string? cacheControl,
+        string? contentDisposition,
+        ObjectEncryptionMetadata? encryption,
+        string storageClass,
+        ObjectRetention? resolvedRetention,
+        ObjectLegalHold? resolvedLegalHold,
+        IReadOnlyDictionary<string, string>? tags,
+        bool isReplica,
+        bool isVersioned,
+        XlObjectRecord? existing,
+        DateTimeOffset now,
+        XlErasureWriteResult? erasureWrite,
+        IReadOnlyList<XlShardManifest> shards,
+        CancellationToken cancellationToken)
+    {
         var versionId = isVersioned ? objectId : string.Empty;
-        var normalizedTags = tags is { Count: > 0 }
+        IReadOnlyDictionary<string, string> normalizedTags = tags is { Count: > 0 }
             ? NormalizeMetadata(tags)
-            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            : EmptyCaseInsensitiveMetadata;
 
         var record = new XlObjectRecord(
             bucketName,
@@ -830,7 +1211,7 @@ public sealed partial class XlFsStore
             contentType,
             now,
             false,
-            erasureWrite?.Erasure ?? new XlErasureInfo(FullCopyAlgorithm, Math.Max(1, _options.ErasureDataShards), Math.Max(0, _options.ErasureParityShards), 128 * 1024, WriteQuorum, ReadQuorum),
+            erasureWrite?.Erasure ?? new XlErasureInfo(XlStorageLayout.FullCopyAlgorithm, Math.Max(1, _options.ErasureDataShards), Math.Max(0, _options.ErasureParityShards), 128 * 1024, WriteQuorum, ReadQuorum),
             [new XlPartManifest(1, "part.0", storedLength, etag, checksum, shards, encryption)],
             metadata,
             normalizedTags,
@@ -840,25 +1221,22 @@ public sealed partial class XlFsStore
             storageClass);
         try
         {
-            await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken);
+            await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken, isNewObject: true);
 
             var existingIsProtectedVersion = existing is not null
                 && await IsProtectedVersionRecordAsync(existing, cancellationToken);
-            var mutations = new List<LogDbMutation>
-            {
-                new(Keys.CurrentObject(bucketName, key), Serialize(record), false)
-            };
+            List<LogDbMutation> mutations = [new LogDbPut(Keys.CurrentObject(bucketName, key), Serialize(record))];
             if (isVersioned)
             {
-                mutations.Add(new(Keys.Version(bucketName, key, versionId), Serialize(record), false));
+                mutations.Add(new LogDbPut(Keys.Version(bucketName, key, versionId), Serialize(record)));
                 if (resolvedRetention is not null)
                 {
-                    mutations.Add(new(Keys.ObjectRetention(bucketName, key, versionId), Serialize(resolvedRetention), false));
+                    mutations.Add(new LogDbPut(Keys.ObjectRetention(bucketName, key, versionId), Serialize(resolvedRetention)));
                 }
 
                 if (resolvedLegalHold is not null)
                 {
-                    mutations.Add(new(Keys.ObjectLegalHold(bucketName, key, versionId), Serialize(resolvedLegalHold), false));
+                    mutations.Add(new LogDbPut(Keys.ObjectLegalHold(bucketName, key, versionId), Serialize(resolvedLegalHold)));
                 }
             }
 
@@ -952,10 +1330,12 @@ public sealed partial class XlFsStore
         return await Db.GetJsonAsync<string>(Keys.BucketVersioning(bucketName), cancellationToken) ?? BucketVersioningStatuses.Off;
     }
 
-    private async Task<bool> IsProtectedVersionRecordAsync(XlObjectRecord record, CancellationToken cancellationToken)
+    private Task<bool> IsProtectedVersionRecordAsync(XlObjectRecord record, CancellationToken cancellationToken)
     {
-        return !string.IsNullOrWhiteSpace(record.VersionId)
-            && await Db.GetAsync(Keys.Version(record.BucketName, record.Key, record.VersionId), cancellationToken) is not null;
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(
+            !string.IsNullOrWhiteSpace(record.VersionId)
+            && Db.ContainsKey(Keys.Version(record.BucketName, record.Key, record.VersionId)));
     }
 
     private async Task<XlObjectRecord?> FindLatestObjectVersionAsync(
@@ -973,9 +1353,10 @@ public sealed partial class XlFsStore
 
     private async Task DeleteObjectFilesQuietlyAsync(XlObjectRecord record, CancellationToken cancellationToken)
     {
-        var manifests = new List<XlObjectManifest>();
-        var localShardPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var remoteShards = new Dictionary<string, XlShardManifest>(StringComparer.Ordinal);
+        _manifestCache.TryRemove(record.ObjectId, out _);
+        List<XlObjectManifest> manifests = [];
+        HashSet<string> localShardPaths = [with(comparer: StringComparer.OrdinalIgnoreCase)];
+        Dictionary<string, XlShardManifest> remoteShards = [with(comparer: StringComparer.Ordinal)];
         var manifestRelativePath = ObjectManifestRelativePath(record.BucketName, record.ObjectId);
         foreach (var disk in _disks)
         {
@@ -984,10 +1365,14 @@ public sealed partial class XlFsStore
             {
                 if (File.Exists(manifestPath))
                 {
-                    var manifest = JsonSerializer.Deserialize(File.ReadAllText(manifestPath), XlJsonContext.Default.XlObjectManifest);
+                    var manifest = JsonSerializer.Deserialize(File.ReadAllBytes(manifestPath), XlJsonContext.Default.XlObjectManifest);
                     if (manifest is not null)
                     {
                         manifests.Add(manifest);
+                        if (!_shardTransport.Enabled)
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -1000,7 +1385,7 @@ public sealed partial class XlFsStore
         {
             foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
             {
-                var shardDisk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+                var shardDisk = _disks[shard.DiskId];
                 if (shardDisk is not null)
                 {
                     localShardPaths.Add(Path.Combine(shardDisk.RootPath, shard.RelativePath));
@@ -1057,10 +1442,10 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         var manifestRelativePath = ObjectManifestRelativePath(manifest.BucketName, manifest.ObjectId);
-        var remoteDiskIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> remoteDiskIds = [with(comparer: StringComparer.Ordinal)];
         foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
         {
-            var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+            var disk = _disks[shard.DiskId];
             if (disk is not null)
             {
                 DeleteFileQuietly(Path.Combine(disk.RootPath, shard.RelativePath));

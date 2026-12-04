@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Means.Configuration;
+using Means.Endpoints.S3;
 using Means.Protocol.S3;
 using Means.Security;
 using Microsoft.Extensions.Logging.Console;
@@ -59,19 +60,17 @@ public static partial class StructuredRequestLoggingMiddleware
 
     public static IApplicationBuilder UseMeansStructuredRequestLogging(this IApplicationBuilder app)
     {
+        var loggingOptions = app.ApplicationServices.GetService<IOptions<LoggingOptions>>()?.Value ?? new LoggingOptions();
+        if (!loggingOptions.LogRequests)
+        {
+            return app;
+        }
+
+        var logger = app.ApplicationServices.GetRequiredService<ILoggerFactory>().CreateLogger(LoggerCategoryName);
+        var addressing = app.ApplicationServices.GetService<IOptions<S3AddressingOptions>>()?.Value ?? new S3AddressingOptions();
+
         return app.Use(async (context, next) =>
         {
-            var loggingOptions = context.RequestServices.GetService<IOptions<LoggingOptions>>()?.Value ?? new LoggingOptions();
-            if (!loggingOptions.LogRequests)
-            {
-                await next();
-                return;
-            }
-
-            var loggerFactory = context.RequestServices.GetRequiredService<ILoggerFactory>();
-            var logger = loggerFactory.CreateLogger(LoggerCategoryName);
-            var addressing = context.RequestServices.GetService<IOptions<S3AddressingOptions>>()?.Value ?? new S3AddressingOptions();
-
             var method = context.Request.Method;
             var path = context.Request.Path.HasValue ? context.Request.Path.Value! : "/";
             var clientIp = ClientIpResolver.Resolve(context);
@@ -202,9 +201,9 @@ public static partial class StructuredRequestLoggingMiddleware
 
         try
         {
-            var address = S3AddressResolver.Resolve(context.Request, addressing);
-            var operation = ResolveS3Operation(context, address);
-            return new S3RequestLogContext(address.BucketName, address.ObjectKey, operation);
+            var resolved = context.ResolveS3Request(addressing);
+            var operation = resolved.Operation.ToLogOperationName(context.Request.Method);
+            return new S3RequestLogContext(resolved.Address.BucketName, resolved.Address.ObjectKey, operation);
         }
         catch (UriFormatException)
         {
@@ -232,219 +231,6 @@ public static partial class StructuredRequestLoggingMiddleware
         return string.Equals(host, addressing.ServiceHost, StringComparison.OrdinalIgnoreCase)
             || (!string.IsNullOrWhiteSpace(addressing.DomainSuffix)
                 && host.EndsWith("." + addressing.DomainSuffix, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static string ResolveS3Operation(HttpContext context, S3Address address)
-    {
-        var method = context.Request.Method;
-        var query = context.Request.Query;
-
-        if (address.BucketName is null)
-        {
-            return HttpMethods.IsGet(method) ? "ListBuckets" : "S3Service" + method;
-        }
-
-        if (HttpMethods.IsOptions(method))
-        {
-            return "CorsPreflight";
-        }
-
-        if (address.ObjectKey is null)
-        {
-            if (query.ContainsKey("policy"))
-            {
-                return method switch
-                {
-                    "GET" => "GetBucketPolicy",
-                    "PUT" => "PutBucketPolicy",
-                    "DELETE" => "DeleteBucketPolicy",
-                    _ => "BucketPolicy" + method
-                };
-            }
-
-            if (query.ContainsKey("versioning"))
-            {
-                return HttpMethods.IsPut(method) ? "PutBucketVersioning" : "GetBucketVersioning";
-            }
-
-            if (query.ContainsKey("encryption"))
-            {
-                return method switch
-                {
-                    "GET" => "GetBucketEncryption",
-                    "PUT" => "PutBucketEncryption",
-                    "DELETE" => "DeleteBucketEncryption",
-                    _ => "BucketEncryption" + method
-                };
-            }
-
-            if (query.ContainsKey("replication"))
-            {
-                return method switch
-                {
-                    "GET" => "GetBucketReplication",
-                    "PUT" => "PutBucketReplication",
-                    "DELETE" => "DeleteBucketReplication",
-                    _ => "BucketReplication" + method
-                };
-            }
-
-            if (query.ContainsKey("object-lock"))
-            {
-                return HttpMethods.IsPut(method) ? "PutObjectLockConfiguration" : "GetObjectLockConfiguration";
-            }
-
-            if (query.ContainsKey("lifecycle"))
-            {
-                return method switch
-                {
-                    "GET" => "GetBucketLifecycle",
-                    "PUT" => "PutBucketLifecycle",
-                    "DELETE" => "DeleteBucketLifecycle",
-                    _ => "BucketLifecycle" + method
-                };
-            }
-
-            if (query.ContainsKey("cors"))
-            {
-                return method switch
-                {
-                    "GET" => "GetBucketCors",
-                    "PUT" => "PutBucketCors",
-                    "DELETE" => "DeleteBucketCors",
-                    _ => "BucketCors" + method
-                };
-            }
-
-            if (query.ContainsKey("notification"))
-            {
-                return HttpMethods.IsPut(method) ? "PutBucketNotification" : "GetBucketNotification";
-            }
-
-            if (query.ContainsKey("location"))
-            {
-                return "GetBucketLocation";
-            }
-
-            if (query.ContainsKey("acl"))
-            {
-                return "GetBucketAcl";
-            }
-
-            if (query.ContainsKey("uploads"))
-            {
-                return "ListMultipartUploads";
-            }
-
-            if (query.ContainsKey("versions"))
-            {
-                return "ListObjectVersions";
-            }
-
-            if (query.ContainsKey("delete") && HttpMethods.IsPost(method))
-            {
-                return "DeleteObjects";
-            }
-
-            if (HttpMethods.IsHead(method))
-            {
-                return "HeadBucket";
-            }
-
-            if (HttpMethods.IsPut(method))
-            {
-                return "CreateBucket";
-            }
-
-            if (HttpMethods.IsDelete(method))
-            {
-                return "DeleteBucket";
-            }
-
-            if (HttpMethods.IsGet(method))
-            {
-                return string.Equals(query["list-type"].ToString(), "2", StringComparison.Ordinal)
-                    ? "ListObjectsV2"
-                    : "ListObjects";
-            }
-
-            return "S3Bucket" + method;
-        }
-
-        if (query.ContainsKey("tagging"))
-        {
-            return method switch
-            {
-                "GET" => "GetObjectTagging",
-                "PUT" => "PutObjectTagging",
-                "DELETE" => "DeleteObjectTagging",
-                _ => "ObjectTagging" + method
-            };
-        }
-
-        if (query.ContainsKey("retention"))
-        {
-            return HttpMethods.IsPut(method) ? "PutObjectRetention" : "GetObjectRetention";
-        }
-
-        if (query.ContainsKey("legal-hold"))
-        {
-            return HttpMethods.IsPut(method) ? "PutObjectLegalHold" : "GetObjectLegalHold";
-        }
-
-        if (query.ContainsKey("uploads") && HttpMethods.IsPost(method))
-        {
-            return "CreateMultipartUpload";
-        }
-
-        if (query.ContainsKey("uploadId"))
-        {
-            if (HttpMethods.IsPut(method) && query.ContainsKey("partNumber"))
-            {
-                return context.Request.Headers.ContainsKey("x-amz-copy-source")
-                    ? "UploadPartCopy"
-                    : "UploadPart";
-            }
-
-            if (HttpMethods.IsPost(method))
-            {
-                return "CompleteMultipartUpload";
-            }
-
-            if (HttpMethods.IsDelete(method))
-            {
-                return "AbortMultipartUpload";
-            }
-
-            if (HttpMethods.IsGet(method))
-            {
-                return "ListParts";
-            }
-        }
-
-        if (HttpMethods.IsGet(method))
-        {
-            return "GetObject";
-        }
-
-        if (HttpMethods.IsHead(method))
-        {
-            return "HeadObject";
-        }
-
-        if (HttpMethods.IsPut(method))
-        {
-            return context.Request.Headers.ContainsKey("x-amz-copy-source")
-                ? "CopyObject"
-                : "PutObject";
-        }
-
-        if (HttpMethods.IsDelete(method))
-        {
-            return "DeleteObject";
-        }
-
-        return "S3Object" + method;
     }
 
     [LoggerMessage(

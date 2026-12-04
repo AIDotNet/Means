@@ -81,7 +81,7 @@ public static class S3Checksums
 
     public static S3ChecksumCalculator CreateCalculator(S3ChecksumAlgorithm algorithm)
     {
-        return new S3ChecksumCalculator(algorithm);
+        return S3ChecksumCalculator.Create(algorithm);
     }
 
     /// <summary>

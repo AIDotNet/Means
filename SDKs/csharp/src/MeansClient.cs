@@ -144,10 +144,11 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(maxKeys), "Max keys must be greater than zero.");
         }
 
-        var query = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> query =
+        [
+            with(capacity: 5),
             new("list-type", "2")
-        };
+        ];
 
         AddQuery(query, "prefix", prefix);
         AddQuery(query, "delimiter", delimiter);
@@ -167,20 +168,19 @@ public sealed class MeansClient : IDisposable
     public async Task<BucketVersioningResult> GetBucketVersioningAsync(string bucketName, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, new[] { new KeyValuePair<string, string>("versioning", "") });
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, [new("versioning", "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseBucketVersioning(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName);
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseBucketVersioning(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName),
+            response);
     }
 
     public async Task SetBucketVersioningAsync(string bucketName, string status, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
         ValidateBucketVersioningStatus(status);
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, new[] { new KeyValuePair<string, string>("versioning", "") });
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, [new("versioning", "")]);
         request.Content = new StringContent(BuildBucketVersioningXml(status), Encoding.UTF8, "application/xml");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
@@ -201,10 +201,11 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(maxKeys), "Max keys cannot be negative.");
         }
 
-        var query = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> query =
+        [
+            with(capacity: 6),
             new("versions", "")
-        };
+        ];
         AddQuery(query, "prefix", prefix);
         AddQuery(query, "delimiter", delimiter);
         AddQuery(query, "key-marker", keyMarker);
@@ -217,32 +218,31 @@ public sealed class MeansClient : IDisposable
         using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseObjectVersions(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName);
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseObjectVersions(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName),
+            response);
     }
 
     public async Task<BucketLifecycleResult> GetBucketLifecycleAsync(string bucketName, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, new[] { new KeyValuePair<string, string>("lifecycle", "") });
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, [new("lifecycle", "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new BucketLifecycleResult
-        {
-            BucketName = bucketName,
-            Configuration = S3XmlParser.ParseBucketLifecycle(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new BucketLifecycleResult
+            {
+                BucketName = bucketName,
+                Configuration = S3XmlParser.ParseBucketLifecycle(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     public async Task PutBucketLifecycleAsync(string bucketName, BucketLifecycleConfiguration configuration, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
         ValidateLifecycleConfiguration(configuration);
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, new[] { new KeyValuePair<string, string>("lifecycle", "") });
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, [new("lifecycle", "")]);
         request.Content = new StringContent(BuildBucketLifecycleXml(configuration), Encoding.UTF8, "application/xml");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
@@ -251,7 +251,7 @@ public sealed class MeansClient : IDisposable
     public async Task DeleteBucketLifecycleAsync(string bucketName, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Delete, bucketName, key: null, new[] { new KeyValuePair<string, string>("lifecycle", "") });
+        using var request = CreateRequest(HttpMethod.Delete, bucketName, key: null, [new("lifecycle", "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
     }
@@ -289,16 +289,16 @@ public sealed class MeansClient : IDisposable
     public async Task<ObjectLockConfigurationResult> GetObjectLockConfigurationAsync(string bucketName, CancellationToken cancellationToken = default)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, new[] { new KeyValuePair<string, string>("object-lock", "") });
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, [new("object-lock", "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new ObjectLockConfigurationResult
-        {
-            BucketName = bucketName,
-            Configuration = S3XmlParser.ParseObjectLockConfiguration(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new ObjectLockConfigurationResult
+            {
+                BucketName = bucketName,
+                Configuration = S3XmlParser.ParseObjectLockConfiguration(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     public async Task PutObjectLockConfigurationAsync(
@@ -308,7 +308,7 @@ public sealed class MeansClient : IDisposable
     {
         ValidateBucketName(bucketName);
         ValidateObjectLockConfiguration(configuration);
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, new[] { new KeyValuePair<string, string>("object-lock", "") });
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, [new("object-lock", "")]);
         request.Content = new StringContent(BuildObjectLockConfigurationXml(configuration), Encoding.UTF8, "application/xml");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
@@ -325,10 +325,9 @@ public sealed class MeansClient : IDisposable
         using var request = CreateRequest(HttpMethod.Get, bucketName, key, SubresourceVersionQuery("retention", versionId));
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseObjectRetention(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId);
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseObjectRetention(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId),
+            response);
     }
 
     public async Task PutObjectRetentionAsync(
@@ -364,10 +363,9 @@ public sealed class MeansClient : IDisposable
         using var request = CreateRequest(HttpMethod.Get, bucketName, key, SubresourceVersionQuery("legal-hold", versionId));
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseObjectLegalHold(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId);
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseObjectLegalHold(await response.Content.ReadAsStringAsync().ConfigureAwait(false), bucketName, key, versionId),
+            response);
     }
 
     public async Task PutObjectLegalHoldAsync(
@@ -466,16 +464,16 @@ public sealed class MeansClient : IDisposable
 
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new PutObjectResult
-        {
-            BucketName = options.BucketName,
-            Key = options.Key,
-            StatusCode = response.StatusCode,
-            ETag = S3XmlParser.NormalizeETag(HeaderValue(response, "ETag")),
-            LastModified = response.Content.Headers.LastModified ?? response.Headers.Date,
-            VersionId = HeaderValue(response, "x-amz-version-id"),
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new PutObjectResult
+            {
+                BucketName = options.BucketName,
+                Key = options.Key,
+                ETag = S3XmlParser.NormalizeETag(response["ETag"]),
+                LastModified = response.Content.Headers.LastModified ?? response.Headers.Date,
+                VersionId = response["x-amz-version-id"]
+            },
+            response);
     }
 
     /// <summary>
@@ -601,15 +599,15 @@ public sealed class MeansClient : IDisposable
 
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new DeleteObjectResult
-        {
-            BucketName = bucketName,
-            Key = key,
-            VersionId = HeaderValue(response, "x-amz-version-id"),
-            DeleteMarker = string.Equals(HeaderValue(response, "x-amz-delete-marker"), "true", StringComparison.OrdinalIgnoreCase),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new DeleteObjectResult
+            {
+                BucketName = bucketName,
+                Key = key,
+                VersionId = response["x-amz-version-id"],
+                DeleteMarker = string.Equals(response["x-amz-delete-marker"], "true", StringComparison.OrdinalIgnoreCase)
+            },
+            response);
     }
 
     /// <summary>
@@ -691,10 +689,8 @@ public sealed class MeansClient : IDisposable
         result.SourceBucketName = sourceBucketName;
         result.SourceKey = sourceKey;
         result.SourceVersionId = options.SourceVersionId;
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        result.VersionId = HeaderValue(response, "x-amz-version-id");
-        return result;
+        result.VersionId = response["x-amz-version-id"];
+        return IMeansResponse.PopulateHttpMetadata(result, response);
     }
 
     public async Task<ObjectTaggingResult> GetObjectTaggingAsync(
@@ -709,15 +705,15 @@ public sealed class MeansClient : IDisposable
         using var request = CreateRequest(HttpMethod.Get, bucketName, key, query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new ObjectTaggingResult
-        {
-            BucketName = bucketName,
-            Key = key,
-            VersionId = versionId,
-            Tags = S3XmlParser.ParseObjectTagging(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new ObjectTaggingResult
+            {
+                BucketName = bucketName,
+                Key = key,
+                VersionId = versionId,
+                Tags = S3XmlParser.ParseObjectTagging(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     public Task<ObjectTaggingResult> GetObjectTaggingAsync(
@@ -793,7 +789,7 @@ public sealed class MeansClient : IDisposable
             HttpMethod.Post,
             bucketName,
             key,
-            new[] { new KeyValuePair<string, string>("uploads", "") });
+            [new("uploads", "")]);
         request.Content = new ByteArrayContent(Array.Empty<byte>());
         if (!string.IsNullOrWhiteSpace(contentType))
         {
@@ -814,10 +810,9 @@ public sealed class MeansClient : IDisposable
 
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseInitiateMultipartUpload(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseInitiateMultipartUpload(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -844,24 +839,23 @@ public sealed class MeansClient : IDisposable
             HttpMethod.Put,
             bucketName,
             key,
-            new[]
-            {
-                new KeyValuePair<string, string>("partNumber", partNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                new KeyValuePair<string, string>("uploadId", uploadId)
-            });
+            [
+                new("partNumber", partNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("uploadId", uploadId)
+            ]);
         request.Content = new StreamContent(content);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new UploadPartResult
-        {
-            BucketName = bucketName,
-            Key = key,
-            UploadId = uploadId,
-            PartNumber = partNumber,
-            ETag = S3XmlParser.NormalizeETag(HeaderValue(response, "ETag")),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new UploadPartResult
+            {
+                BucketName = bucketName,
+                Key = key,
+                UploadId = uploadId,
+                PartNumber = partNumber,
+                ETag = S3XmlParser.NormalizeETag(response["ETag"])
+            },
+            response);
     }
 
     /// <summary>
@@ -885,11 +879,10 @@ public sealed class MeansClient : IDisposable
             HttpMethod.Put,
             options.BucketName,
             options.Key,
-            new[]
-            {
-                new KeyValuePair<string, string>("partNumber", options.PartNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                new KeyValuePair<string, string>("uploadId", options.UploadId)
-            });
+            [
+                new("partNumber", options.PartNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("uploadId", options.UploadId)
+            ]);
         request.Headers.TryAddWithoutValidation("x-amz-copy-source", BuildCopySource(options.SourceBucketName, options.SourceKey, options.SourceVersionId));
         if (!string.IsNullOrWhiteSpace(options.CopySourceRange))
         {
@@ -906,9 +899,7 @@ public sealed class MeansClient : IDisposable
         result.SourceBucketName = options.SourceBucketName;
         result.SourceKey = options.SourceKey;
         result.SourceVersionId = options.SourceVersionId;
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(result, response);
     }
 
     /// <summary>
@@ -930,14 +921,13 @@ public sealed class MeansClient : IDisposable
             HttpMethod.Post,
             bucketName,
             key,
-            new[] { new KeyValuePair<string, string>("uploadId", uploadId) });
+            [new("uploadId", uploadId)]);
         request.Content = new StringContent(BuildCompleteMultipartXml(parts), Encoding.UTF8, "application/xml");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseCompleteMultipartUpload(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseCompleteMultipartUpload(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -956,7 +946,7 @@ public sealed class MeansClient : IDisposable
             HttpMethod.Delete,
             bucketName,
             key,
-            new[] { new KeyValuePair<string, string>("uploadId", uploadId) });
+            [new("uploadId", uploadId)]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
     }
@@ -985,10 +975,11 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(maxParts), "Max parts must be greater than zero.");
         }
 
-        var query = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> query =
+        [
+            with(capacity: 3),
             new("uploadId", uploadId)
-        };
+        ];
         if (partNumberMarker > 0)
         {
             AddQuery(query, "part-number-marker", partNumberMarker.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -1006,10 +997,9 @@ public sealed class MeansClient : IDisposable
             query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseParts(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseParts(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -1051,10 +1041,11 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Max uploads must be greater than zero.");
         }
 
-        var query = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> query =
+        [
+            with(capacity: 6),
             new("uploads", "")
-        };
+        ];
         AddQuery(query, "prefix", options.Prefix);
         AddQuery(query, "delimiter", options.Delimiter);
         AddQuery(query, "key-marker", options.KeyMarker);
@@ -1067,10 +1058,9 @@ public sealed class MeansClient : IDisposable
         using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseMultipartUploads(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseMultipartUploads(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -1105,7 +1095,9 @@ public sealed class MeansClient : IDisposable
         }
 
         var upload = await InitiateMultipartUploadAsync(bucketName, key, contentType, metadata, cacheControl, contentDisposition, cancellationToken).ConfigureAwait(false);
-        var completedParts = new List<CompletedMultipartPart>();
+        var remaining = Math.Max(0, content.Length - content.Position);
+        var estimatedParts = remaining == 0 ? 1 : (int)Math.Min(int.MaxValue, (remaining + partSize - 1) / partSize);
+        List<CompletedMultipartPart> completedParts = [with(capacity: estimatedParts)];
         try
         {
             var partNumber = 1;
@@ -1232,11 +1224,10 @@ public sealed class MeansClient : IDisposable
         var uri = BuildUri(
             bucketName,
             key,
-            new[]
-            {
-                new KeyValuePair<string, string>("partNumber", partNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                new KeyValuePair<string, string>("uploadId", uploadId)
-            });
+            [
+                new("partNumber", partNumber.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                new("uploadId", uploadId)
+            ]);
         return SigV4Signer.Presign(uri, HttpMethod.Put, credentials, expires, _options.Region, _options.Service);
     }
 
@@ -1314,13 +1305,14 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Duration seconds must be greater than zero.");
         }
 
-        var form = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> form =
+        [
+            with(capacity: 6),
             new("Action", "AssumeRole"),
             new("Version", "2011-06-15"),
             new("RoleArn", options.RoleArn),
             new("RoleSessionName", options.RoleSessionName)
-        };
+        ];
         if (options.DurationSeconds is not null)
         {
             form.Add(new("DurationSeconds", options.DurationSeconds.Value.ToString(CultureInfo.InvariantCulture)));
@@ -1335,10 +1327,9 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(BuildFormUrlEncoded(form), Encoding.UTF8, "application/x-www-form-urlencoded");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseAssumeRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId ??= HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseAssumeRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -1363,11 +1354,12 @@ public sealed class MeansClient : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "Duration seconds must be greater than zero.");
         }
 
-        var form = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> form =
+        [
+            with(capacity: 3),
             new("Action", "GetSessionToken"),
             new("Version", "2011-06-15")
-        };
+        ];
         if (options?.DurationSeconds is not null)
         {
             form.Add(new("DurationSeconds", options.DurationSeconds.Value.ToString(CultureInfo.InvariantCulture)));
@@ -1377,10 +1369,9 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(BuildFormUrlEncoded(form), Encoding.UTF8, "application/x-www-form-urlencoded");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = S3XmlParser.ParseGetSessionToken(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-        result.StatusCode = response.StatusCode;
-        result.RequestId ??= HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            S3XmlParser.ParseGetSessionToken(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
+            response);
     }
 
     /// <summary>
@@ -1388,18 +1379,18 @@ public sealed class MeansClient : IDisposable
     /// </summary>
     public async Task<ListIamUsersResult> ListIamUsersAsync(string? tenantId = null, CancellationToken cancellationToken = default)
     {
-        var query = string.IsNullOrWhiteSpace(tenantId)
+        IReadOnlyList<KeyValuePair<string, string>>? query = string.IsNullOrWhiteSpace(tenantId)
             ? null
-            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+            : [new("tenantId", tenantId!)];
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/users", query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new ListIamUsersResult
-        {
-            Users = IamJsonSerializer.ParseIamUsers(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new ListIamUsersResult
+            {
+                Users = IamJsonSerializer.ParseIamUsers(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     /// <summary>
@@ -1417,12 +1408,12 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(IamJsonSerializer.SerializeCreateIamUser(options), Encoding.UTF8, "application/json");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamUserResult
-        {
-            User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.UserName),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamUserResult
+            {
+                User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.UserName)
+            },
+            response);
     }
 
     /// <summary>
@@ -1434,12 +1425,12 @@ public sealed class MeansClient : IDisposable
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/users/" + EscapePathSegment(userName));
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamUserResult
-        {
-            User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), userName),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamUserResult
+            {
+                User = IamJsonSerializer.ParseIamUser(await response.Content.ReadAsStringAsync().ConfigureAwait(false), userName)
+            },
+            response);
     }
 
     /// <summary>
@@ -1458,18 +1449,18 @@ public sealed class MeansClient : IDisposable
     /// </summary>
     public async Task<ListIamRolesResult> ListIamRolesAsync(string? tenantId = null, CancellationToken cancellationToken = default)
     {
-        var query = string.IsNullOrWhiteSpace(tenantId)
+        IReadOnlyList<KeyValuePair<string, string>>? query = string.IsNullOrWhiteSpace(tenantId)
             ? null
-            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+            : [new("tenantId", tenantId!)];
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/roles", query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new ListIamRolesResult
-        {
-            Roles = IamJsonSerializer.ParseIamRoles(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new ListIamRolesResult
+            {
+                Roles = IamJsonSerializer.ParseIamRoles(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     /// <summary>
@@ -1487,12 +1478,12 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(IamJsonSerializer.SerializeCreateIamRole(options), Encoding.UTF8, "application/json");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamRoleResult
-        {
-            Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.RoleName),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamRoleResult
+            {
+                Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), options.RoleName)
+            },
+            response);
     }
 
     /// <summary>
@@ -1504,12 +1495,12 @@ public sealed class MeansClient : IDisposable
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/roles/" + EscapePathSegment(roleName));
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamRoleResult
-        {
-            Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), roleName),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamRoleResult
+            {
+                Role = IamJsonSerializer.ParseIamRole(await response.Content.ReadAsStringAsync().ConfigureAwait(false), roleName)
+            },
+            response);
     }
 
     /// <summary>
@@ -1528,18 +1519,18 @@ public sealed class MeansClient : IDisposable
     /// </summary>
     public async Task<ListIamPoliciesResult> ListIamPoliciesAsync(string? tenantId = null, CancellationToken cancellationToken = default)
     {
-        var query = string.IsNullOrWhiteSpace(tenantId)
+        IReadOnlyList<KeyValuePair<string, string>>? query = string.IsNullOrWhiteSpace(tenantId)
             ? null
-            : new[] { new KeyValuePair<string, string>("tenantId", tenantId!) };
+            : [new("tenantId", tenantId!)];
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/policies", query);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new ListIamPoliciesResult
-        {
-            Policies = IamJsonSerializer.ParseIamPolicies(await response.Content.ReadAsStringAsync().ConfigureAwait(false)),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new ListIamPoliciesResult
+            {
+                Policies = IamJsonSerializer.ParseIamPolicies(await response.Content.ReadAsStringAsync().ConfigureAwait(false))
+            },
+            response);
     }
 
     /// <summary>
@@ -1551,12 +1542,12 @@ public sealed class MeansClient : IDisposable
         using var request = CreateEndpointRequest(HttpMethod.Get, "api/iam/policies/" + EscapePathSegment(policyName));
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamPolicyResult
-        {
-            Policy = IamJsonSerializer.ParseIamPolicy(await response.Content.ReadAsStringAsync().ConfigureAwait(false), policyName),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamPolicyResult
+            {
+                Policy = IamJsonSerializer.ParseIamPolicy(await response.Content.ReadAsStringAsync().ConfigureAwait(false), policyName)
+            },
+            response);
     }
 
     /// <summary>
@@ -1600,15 +1591,15 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(IamJsonSerializer.SerializePutIamPolicy(options), Encoding.UTF8, "application/json");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new IamPolicyResult
-        {
-            Policy = IamJsonSerializer.ParseIamPolicy(
-                await response.Content.ReadAsStringAsync().ConfigureAwait(false),
-                options.PolicyName,
-                options.Document),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new IamPolicyResult
+            {
+                Policy = IamJsonSerializer.ParseIamPolicy(
+                    await response.Content.ReadAsStringAsync().ConfigureAwait(false),
+                    options.PolicyName,
+                    options.Document)
+            },
+            response);
     }
 
     /// <summary>
@@ -1640,10 +1631,9 @@ public sealed class MeansClient : IDisposable
         request.Content = new StringContent(IamJsonSerializer.SerializeRotateAccessKey(options), Encoding.UTF8, "application/json");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        var result = IamJsonSerializer.ParseRotateAccessKey(await response.Content.ReadAsStringAsync().ConfigureAwait(false), accessKey);
-        result.StatusCode = response.StatusCode;
-        result.RequestId = HeaderValue(response, "x-amz-request-id");
-        return result;
+        return IMeansResponse.PopulateHttpMetadata(
+            IamJsonSerializer.ParseRotateAccessKey(await response.Content.ReadAsStringAsync().ConfigureAwait(false), accessKey),
+            response);
     }
 
     public void Dispose()
@@ -1692,16 +1682,16 @@ public sealed class MeansClient : IDisposable
         CancellationToken cancellationToken)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, new[] { new KeyValuePair<string, string>(subresource, "") });
+        using var request = CreateRequest(HttpMethod.Get, bucketName, key: null, [new(subresource, "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
-        return new BucketXmlConfigurationResult
-        {
-            BucketName = bucketName,
-            Xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false),
-            StatusCode = response.StatusCode,
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        return IMeansResponse.PopulateHttpMetadata(
+            new BucketXmlConfigurationResult
+            {
+                BucketName = bucketName,
+                Xml = await response.Content.ReadAsStringAsync().ConfigureAwait(false)
+            },
+            response);
     }
 
     private async Task PutBucketXmlConfigurationAsync(
@@ -1713,7 +1703,7 @@ public sealed class MeansClient : IDisposable
     {
         ValidateBucketName(bucketName);
         ValidateXmlRoot(xml, expectedRootName);
-        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, new[] { new KeyValuePair<string, string>(subresource, "") });
+        using var request = CreateRequest(HttpMethod.Put, bucketName, key: null, [new(subresource, "")]);
         request.Content = new StringContent(xml, Encoding.UTF8, "application/xml");
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
@@ -1722,7 +1712,7 @@ public sealed class MeansClient : IDisposable
     private async Task DeleteBucketXmlConfigurationAsync(string bucketName, string subresource, CancellationToken cancellationToken)
     {
         ValidateBucketName(bucketName);
-        using var request = CreateRequest(HttpMethod.Delete, bucketName, key: null, new[] { new KeyValuePair<string, string>(subresource, "") });
+        using var request = CreateRequest(HttpMethod.Delete, bucketName, key: null, [new(subresource, "")]);
         using var response = await SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         await EnsureSuccessAsync(response).ConfigureAwait(false);
     }
@@ -1793,25 +1783,25 @@ public sealed class MeansClient : IDisposable
 
     private static ObjectHeadResult ReadObjectHeaders(HttpResponseMessage response, string bucketName, string key)
     {
-        var result = new ObjectHeadResult
-        {
-            BucketName = bucketName,
-            Key = key,
-            StatusCode = response.StatusCode,
-            ETag = S3XmlParser.NormalizeETag(HeaderValue(response, "ETag")),
-            ContentLength = response.Content.Headers.ContentLength,
-            ContentType = response.Content.Headers.ContentType?.ToString(),
-            LastModified = response.Content.Headers.LastModified ?? response.Headers.Date,
-            CacheControl = response.Headers.CacheControl?.ToString(),
-            ContentDisposition = response.Content.Headers.ContentDisposition?.ToString(),
-            ContentEncoding = response.Content.Headers.ContentEncoding.FirstOrDefault(),
-            AcceptRanges = HeaderValue(response, "Accept-Ranges"),
-            VersionId = HeaderValue(response, "x-amz-version-id"),
-            ObjectLockMode = HeaderValue(response, "x-amz-object-lock-mode"),
-            ObjectLockRetainUntilDate = S3XmlParser.ParseDate(HeaderValue(response, "x-amz-object-lock-retain-until-date")),
-            ObjectLockLegalHoldStatus = HeaderValue(response, "x-amz-object-lock-legal-hold"),
-            RequestId = HeaderValue(response, "x-amz-request-id")
-        };
+        var result = IMeansResponse.PopulateHttpMetadata(
+            new ObjectHeadResult
+            {
+                BucketName = bucketName,
+                Key = key,
+                ETag = S3XmlParser.NormalizeETag(response["ETag"]),
+                ContentLength = response.Content.Headers.ContentLength,
+                ContentType = response.Content.Headers.ContentType?.ToString(),
+                LastModified = response.Content.Headers.LastModified ?? response.Headers.Date,
+                CacheControl = response.Headers.CacheControl?.ToString(),
+                ContentDisposition = response.Content.Headers.ContentDisposition?.ToString(),
+                ContentEncoding = response.Content.Headers.ContentEncoding.FirstOrDefault(),
+                AcceptRanges = response["Accept-Ranges"],
+                VersionId = response["x-amz-version-id"],
+                ObjectLockMode = response["x-amz-object-lock-mode"],
+                ObjectLockRetainUntilDate = S3XmlParser.ParseDate(response["x-amz-object-lock-retain-until-date"]),
+                ObjectLockLegalHoldStatus = response["x-amz-object-lock-legal-hold"]
+            },
+            response);
 
         foreach (var header in response.Headers.Concat(response.Content.Headers))
         {
@@ -1852,7 +1842,7 @@ public sealed class MeansClient : IDisposable
             return null;
         }
 
-        var query = new List<KeyValuePair<string, string>>();
+        List<KeyValuePair<string, string>> query = [with(capacity: 7)];
         AddQuery(query, "versionId", NullIfWhiteSpace(options.VersionId));
         AddQuery(query, "response-content-type", NullIfWhiteSpace(options.ResponseContentType));
         AddQuery(query, "response-content-language", NullIfWhiteSpace(options.ResponseContentLanguage));
@@ -1872,7 +1862,7 @@ public sealed class MeansClient : IDisposable
     {
         return string.IsNullOrWhiteSpace(versionId)
             ? null
-            : new[] { new KeyValuePair<string, string>("versionId", versionId) };
+            : [new("versionId", versionId!)];
     }
 
     private static IReadOnlyList<KeyValuePair<string, string>> TaggingQuery(string? versionId)
@@ -1882,10 +1872,11 @@ public sealed class MeansClient : IDisposable
 
     private static IReadOnlyList<KeyValuePair<string, string>> SubresourceVersionQuery(string subresource, string? versionId)
     {
-        var query = new List<KeyValuePair<string, string>>
-        {
+        List<KeyValuePair<string, string>> query =
+        [
+            with(capacity: 2),
             new(subresource, "")
-        };
+        ];
         AddQuery(query, "versionId", string.IsNullOrWhiteSpace(versionId) ? null : versionId);
         return query;
     }
@@ -2421,18 +2412,6 @@ public sealed class MeansClient : IDisposable
     private static string EscapeQueryComponent(string value)
     {
         return Uri.EscapeDataString(value).Replace("%7E", "~", StringComparison.Ordinal);
-    }
-
-    private static string? HeaderValue(HttpResponseMessage response, string name)
-    {
-        if (response.Headers.TryGetValues(name, out var values))
-        {
-            return values.FirstOrDefault();
-        }
-
-        return response.Content.Headers.TryGetValues(name, out values)
-            ? values.FirstOrDefault()
-            : null;
     }
 
     private static bool IsIpAddressOrLocalhost(string host)

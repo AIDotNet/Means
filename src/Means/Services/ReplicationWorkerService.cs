@@ -42,11 +42,6 @@ public sealed class ReplicationWorkerService
             cancellationToken);
     }
 
-    public static TimeSpan ComputeRetryDelay(int attemptCount, int baseRetryDelaySeconds)
-    {
-        return ReplicationEngine.ComputeRetryDelay(attemptCount, baseRetryDelaySeconds);
-    }
-
     private void LogReplicationFailure(
         ReplicationTaskRecord task,
         int attemptCount,

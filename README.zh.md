@@ -36,7 +36,7 @@ Means 是一个可自部署的 S3 兼容对象存储服务，基于 ASP.NET Core
 
 | 层级 | 项目 | 用途 |
 |---|---|---|
-| **主机 / API** | `src/Means` | ASP.NET Core `net10.0` 应用入口、中间件管道、端点、DI 组合 |
+| **主机 / API** | `src/Means` | ASP.NET Core `net11.0` 应用入口、中间件管道、端点、DI 组合 |
 | **协议层** | `src/Means.Protocol.S3` | S3 兼容地址解析、SigV4 签名校验、S3 XML 响应序列化 |
 | **存储引擎** | `src/Means.Infrastructure.XlFs` | 默认 XlFs 存储后端（多盘、manifest、quorum、MeansLogDb 元数据） |
 | **核心抽象** | `src/Means.Core` | 领域模型、存储接口、策略、错误定义、放置策略 |

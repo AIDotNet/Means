@@ -78,10 +78,8 @@ public static class SigV4RequestSigner
             query["X-Amz-Security-Token"] = new StringValues(credentials.SessionToken);
         }
 
-        var headers = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["host"] = uri.Authority.ToLowerInvariant()
-        };
+        Dictionary<string, string> headers = [with(StringComparer.Ordinal)];
+        headers["host"] = uri.Authority.ToLowerInvariant();
         var scope = new SigV4CredentialScope(credentials.AccessKey, date, region, service);
         var canonicalRequest = SigV4CanonicalRequest.Build(
             method.Method,
@@ -99,10 +97,8 @@ public static class SigV4RequestSigner
 
     private static Dictionary<string, string> BuildHeaderLookup(HttpRequestMessage request)
     {
-        var headers = new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["host"] = request.RequestUri!.Authority.ToLowerInvariant()
-        };
+        Dictionary<string, string> headers = [with(StringComparer.Ordinal)];
+        headers["host"] = request.RequestUri!.Authority.ToLowerInvariant();
 
         foreach (var header in request.Headers)
         {
@@ -119,7 +115,7 @@ public static class SigV4RequestSigner
 
     private static Dictionary<string, StringValues> ParseQuery(string query)
     {
-        var result = new Dictionary<string, StringValues>(StringComparer.Ordinal);
+        Dictionary<string, StringValues> result = [with(StringComparer.Ordinal)];
         var trimmed = query.TrimStart('?');
         if (string.IsNullOrEmpty(trimmed))
         {

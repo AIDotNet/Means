@@ -1,8 +1,64 @@
+using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Means.Core;
 
 namespace Means.Protocol.S3;
+
+public readonly record struct XmlElementMatched(string LocalName, string Content, int NextPosition);
+
+public readonly record struct XmlEndOfDocument;
+
+/// <summary>
+/// Non-boxing C# 15 union representing the result of scanning the next XML element from a payload.
+/// </summary>
+[Union]
+public readonly struct XmlElementReadResult : IUnion
+{
+    private readonly byte _tag;
+    private readonly string? _localName;
+    private readonly string? _content;
+    private readonly int _nextPosition;
+
+    public XmlElementReadResult(XmlElementMatched value)
+    {
+        _tag = 1;
+        _localName = value.LocalName;
+        _content = value.Content;
+        _nextPosition = value.NextPosition;
+    }
+
+    public XmlElementReadResult(XmlEndOfDocument value)
+    {
+        _ = value;
+        _tag = 2;
+        _localName = null;
+        _content = null;
+        _nextPosition = 0;
+    }
+
+    public object? Value => _tag switch
+    {
+        1 => new XmlElementMatched(_localName!, _content!, _nextPosition),
+        2 => new XmlEndOfDocument(),
+        _ => null
+    };
+
+    public bool HasValue => _tag != 0;
+
+    public bool TryGetValue(out XmlElementMatched value)
+    {
+        value = _tag == 1 ? new XmlElementMatched(_localName!, _content!, _nextPosition) : default;
+        return _tag == 1;
+    }
+
+    public bool TryGetValue(out XmlEndOfDocument value)
+    {
+        value = default;
+        return _tag == 2;
+    }
+}
 
 /// <summary>
 /// Minimal XML serializer for the S3-compatible data plane.
@@ -11,6 +67,7 @@ namespace Means.Protocol.S3;
 public static class S3Xml
 {
     private const string S3Namespace = "http://s3.amazonaws.com/doc/2006-03-01/";
+    private static readonly SearchValues<char> XmlEscapeChars = SearchValues.Create("&<>");
 
     public static string ListBuckets(IReadOnlyList<BucketInfo> buckets)
     {
@@ -36,7 +93,8 @@ public static class S3Xml
         string? encodingType = null)
     {
         var encode = KeyEncoder(encodingType);
-        var xml = BeginS3("ListBucketResult");
+        var estimatedCapacity = 384 + result.Objects.Count * 224 + result.CommonPrefixes.Count * 64;
+        var xml = BeginS3("ListBucketResult", estimatedCapacity);
         Element(xml, "Name", result.BucketName);
         Element(xml, "Prefix", encode(result.Prefix));
         Element(xml, "KeyCount", result.KeyCount);
@@ -72,7 +130,8 @@ public static class S3Xml
     public static string ListObjects(ListObjectsResult result, string? marker, string? encodingType = null)
     {
         var encode = KeyEncoder(encodingType);
-        var xml = BeginS3("ListBucketResult");
+        var estimatedCapacity = 384 + result.Objects.Count * 224 + result.CommonPrefixes.Count * 64;
+        var xml = BeginS3("ListBucketResult", estimatedCapacity);
         Element(xml, "Name", result.BucketName);
         Element(xml, "Prefix", encode(result.Prefix));
         Element(xml, "Marker", encode(marker));
@@ -420,35 +479,34 @@ public static class S3Xml
             throw new MeansException(MeansErrorCodes.MalformedXML, "Malformed ServerSideEncryptionConfiguration XML.", 400);
         }
 
-        var rule = FindFirstElementContent(rootContent, "Rule");
+        var rule = FirstElementContent(rootContent, "Rule");
         if (rule is null)
         {
             throw new MeansException(MeansErrorCodes.MalformedXML, "ServerSideEncryptionConfiguration requires a Rule element.", 400);
         }
 
-        var applyDefault = FindFirstElementContent(rule, "ApplyServerSideEncryptionByDefault");
+        var applyDefault = FirstElementContent(rule, "ApplyServerSideEncryptionByDefault");
         if (applyDefault is null)
         {
             throw new MeansException(MeansErrorCodes.MalformedXML, "Rule requires an ApplyServerSideEncryptionByDefault element.", 400);
         }
 
-        var rawAlgorithm = FindFirstElementValue(applyDefault, "SSEAlgorithm")?.Trim();
+        var rawAlgorithm = FirstElementValue(applyDefault, "SSEAlgorithm")?.Trim();
         if (string.IsNullOrWhiteSpace(rawAlgorithm))
         {
             throw new MeansException(MeansErrorCodes.MalformedXML, "ApplyServerSideEncryptionByDefault requires an SSEAlgorithm element.", 400);
         }
 
-        var algorithm = ServerSideEncryptionAlgorithms.Normalize(rawAlgorithm);
-        var kmsMasterKeyId = FindFirstElementValue(applyDefault, "KMSMasterKeyID")?.Trim();
+        var kmsMasterKeyId = FirstElementValue(applyDefault, "KMSMasterKeyID")?.Trim();
         if (string.IsNullOrWhiteSpace(kmsMasterKeyId))
         {
             kmsMasterKeyId = null;
         }
 
-        ServerSideEncryptionAlgorithms.Validate(algorithm, kmsMasterKeyId);
+        var spec = IServerSideEncryptionProvider.ParseSpec(rawAlgorithm, kmsMasterKeyId);
 
         var bucketKeyEnabled = false;
-        var rawBucketKeyEnabled = FindFirstElementValue(rule, "BucketKeyEnabled")?.Trim();
+        var rawBucketKeyEnabled = FirstElementValue(rule, "BucketKeyEnabled")?.Trim();
         if (!string.IsNullOrWhiteSpace(rawBucketKeyEnabled))
         {
             if (!bool.TryParse(rawBucketKeyEnabled, out bucketKeyEnabled))
@@ -457,7 +515,7 @@ public static class S3Xml
             }
         }
 
-        return new BucketEncryptionConfiguration(algorithm, kmsMasterKeyId, bucketKeyEnabled);
+        return new BucketEncryptionConfiguration(spec.Algorithm, spec.KmsKeyId, bucketKeyEnabled);
     }
 
     public static string BucketReplication(BucketReplicationConfiguration configuration)
@@ -737,9 +795,9 @@ public static class S3Xml
         return etag.StartsWith('"') ? etag : $"\"{etag}\"";
     }
 
-    private static StringBuilder BeginS3(string root)
+    private static StringBuilder BeginS3(string root, int capacity = 512)
     {
-        var xml = new StringBuilder(512);
+        var xml = new StringBuilder(capacity);
         xml.Append('<').Append(root).Append(" xmlns=\"").Append(S3Namespace).Append("\">");
         return xml;
     }
@@ -762,15 +820,38 @@ public static class S3Xml
         IReadOnlyList<ListedObject> objects,
         Func<string?, string?> encode)
     {
+        Span<char> dateBuffer = stackalloc char[32];
         foreach (var item in objects)
         {
-            Open(xml, "Contents");
-            Element(xml, "Key", encode(item.Key));
-            Element(xml, "LastModified", FormatDate(item.LastModified));
-            Element(xml, "ETag", QuoteEtag(item.ETag));
-            Element(xml, "Size", item.Size);
-            Element(xml, "StorageClass", NormalizeStorageClass(item.StorageClass));
-            Close(xml, "Contents");
+            xml.Append("<Contents><Key>");
+            AppendEscaped(xml, encode(item.Key) ?? string.Empty);
+            xml.Append("</Key><LastModified>");
+            if (item.LastModified.UtcDateTime.TryFormat(dateBuffer, out var dateLen, "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture))
+            {
+                xml.Append(dateBuffer[..dateLen]);
+            }
+            else
+            {
+                xml.Append(FormatDate(item.LastModified));
+            }
+
+            xml.Append("</LastModified><ETag>");
+            if (item.ETag.StartsWith('"'))
+            {
+                AppendEscaped(xml, item.ETag);
+            }
+            else
+            {
+                xml.Append('"');
+                AppendEscaped(xml, item.ETag);
+                xml.Append('"');
+            }
+
+            xml.Append("</ETag><Size>");
+            AppendInt64(xml, item.Size);
+            xml.Append("</Size><StorageClass>");
+            AppendEscaped(xml, NormalizeStorageClass(item.StorageClass));
+            xml.Append("</StorageClass></Contents>");
         }
     }
 
@@ -827,38 +908,91 @@ public static class S3Xml
 
     private static void Element(StringBuilder xml, string name, int value)
     {
-        Element(xml, name, value.ToString(CultureInfo.InvariantCulture));
+        Open(xml, name);
+        Span<char> buf = stackalloc char[16];
+        if (value.TryFormat(buf, out var written, provider: CultureInfo.InvariantCulture))
+        {
+            xml.Append(buf[..written]);
+        }
+        else
+        {
+            xml.Append(value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        Close(xml, name);
     }
 
     private static void Element(StringBuilder xml, string name, long value)
     {
-        Element(xml, name, value.ToString(CultureInfo.InvariantCulture));
+        Open(xml, name);
+        AppendInt64(xml, value);
+        Close(xml, name);
+    }
+
+    private static void AppendInt64(StringBuilder xml, long value)
+    {
+        Span<char> buf = stackalloc char[24];
+        if (value.TryFormat(buf, out var written, provider: CultureInfo.InvariantCulture))
+        {
+            xml.Append(buf[..written]);
+        }
+        else
+        {
+            xml.Append(value.ToString(CultureInfo.InvariantCulture));
+        }
     }
 
     private static void Element(StringBuilder xml, string name, bool value)
     {
-        Element(xml, name, value ? "true" : "false");
+        Open(xml, name);
+        xml.Append(value ? "true" : "false");
+        Close(xml, name);
     }
 
     private static void AppendEscaped(StringBuilder xml, string value)
     {
-        foreach (var character in value)
+        if (string.IsNullOrEmpty(value))
         {
-            switch (character)
+            return;
+        }
+
+        var span = value.AsSpan();
+        var nextSpecial = span.IndexOfAny(XmlEscapeChars);
+        if (nextSpecial < 0)
+        {
+            xml.Append(value);
+            return;
+        }
+
+        var start = 0;
+        while (nextSpecial >= 0)
+        {
+            var specialIndex = start + nextSpecial;
+            if (nextSpecial > 0)
             {
-                case '&':
-                    xml.Append("&amp;");
-                    break;
-                case '<':
-                    xml.Append("&lt;");
-                    break;
-                case '>':
-                    xml.Append("&gt;");
-                    break;
-                default:
-                    xml.Append(character);
-                    break;
+                xml.Append(span.Slice(start, nextSpecial));
             }
+
+            xml.Append(span[specialIndex] switch
+            {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                _ => string.Empty
+            });
+
+            start = specialIndex + 1;
+            if (start >= span.Length)
+            {
+                return;
+            }
+
+            nextSpecial = span[start..].IndexOfAny(XmlEscapeChars);
+        }
+
+        if (start < span.Length)
+        {
+            xml.Append(span[start..]);
         }
     }
 
@@ -901,12 +1035,12 @@ public static class S3Xml
             : throw new MeansException(MeansErrorCodes.MalformedXML, message, 400);
     }
 
-    private static string? FirstElementContent(string xml, string localName)
+    public static string? FirstElementContent(string xml, string localName)
     {
         return Elements(xml, localName).FirstOrDefault();
     }
 
-    private static string? FirstElementValue(string? xml, string localName)
+    public static string? FirstElementValue(string? xml, string localName)
     {
         if (string.IsNullOrEmpty(xml))
         {
@@ -917,34 +1051,23 @@ public static class S3Xml
         return content is null ? null : DecodeXml(content);
     }
 
-    private static IEnumerable<string> Elements(string xml, string localName)
+    public static IEnumerable<string> Elements(string xml, string localName)
     {
         var position = 0;
-        while (TryReadNextElement(xml, position, out var name, out var content, out var next))
+        while (ReadNextElement(xml, position) is XmlElementMatched matched)
         {
-            if (string.Equals(name, localName, StringComparison.Ordinal))
+            if (string.Equals(matched.LocalName, localName, StringComparison.Ordinal))
             {
-                yield return content;
+                yield return matched.Content;
             }
 
-            foreach (var child in Elements(content, localName))
+            foreach (var child in Elements(matched.Content, localName))
             {
                 yield return child;
             }
 
-            position = next;
+            position = matched.NextPosition;
         }
-    }
-
-    private static string? FindFirstElementContent(string xml, string localName)
-    {
-        return Elements(xml, localName).FirstOrDefault();
-    }
-
-    private static string? FindFirstElementValue(string xml, string localName)
-    {
-        var content = FindFirstElementContent(xml, localName);
-        return content is null ? null : DecodeXml(content);
     }
 
     private static BucketReplicationRule ParseReplicationRule(string ruleXml)
@@ -1075,7 +1198,7 @@ public static class S3Xml
             throw new MeansException(MeansErrorCodes.InvalidTag, "Replication filter tag requires a Key.", 400);
         }
 
-        tags ??= new Dictionary<string, string>(StringComparer.Ordinal);
+        tags ??= [with(StringComparer.Ordinal)];
         tags[key] = value;
     }
 
@@ -1128,11 +1251,18 @@ public static class S3Xml
     private static IEnumerable<(string Name, string Content)> ChildElements(string xml)
     {
         var position = 0;
-        while (TryReadNextElement(xml, position, out var name, out var content, out var next))
+        while (ReadNextElement(xml, position) is XmlElementMatched matched)
         {
-            yield return (name, content);
-            position = next;
+            yield return (matched.LocalName, matched.Content);
+            position = matched.NextPosition;
         }
+    }
+
+    public static XmlElementReadResult ReadNextElement(string xml, int start)
+    {
+        return TryReadNextElement(xml, start, out var localName, out var content, out var next)
+            ? new XmlElementMatched(localName, content, next)
+            : new XmlEndOfDocument();
     }
 
     private static bool TryReadNextElement(
@@ -1307,7 +1437,7 @@ public static class S3Xml
         return separator < 0 ? name : name[(separator + 1)..];
     }
 
-    private static string DecodeXml(string value)
+    public static string DecodeXml(string value)
     {
         return value
             .Replace("&lt;", "<", StringComparison.Ordinal)

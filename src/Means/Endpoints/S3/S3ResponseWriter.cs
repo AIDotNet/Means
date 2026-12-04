@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO.Compression;
 using Means.Core;
@@ -25,7 +26,7 @@ internal static class S3ResponseWriter
         }
 
         context.Response.Headers["x-amz-server-side-encryption"] = serverSideEncryption;
-        if (string.Equals(serverSideEncryption, ServerSideEncryptionAlgorithms.AwsKms, StringComparison.Ordinal)
+        if (string.Equals(serverSideEncryption, IServerSideEncryptionProvider.AwsKms, StringComparison.Ordinal)
             && !string.IsNullOrWhiteSpace(kmsKeyId))
         {
             context.Response.Headers["x-amz-server-side-encryption-aws-kms-key-id"] = kmsKeyId;
@@ -58,7 +59,7 @@ internal static class S3ResponseWriter
         context.Response.ContentType = "application/xml";
         context.Response.Headers["x-amz-request-id"] = requestId;
         context.Response.Headers["x-amz-id-2"] = S3RequestIds.New() + S3RequestIds.New();
-        foreach (var header in responseHeaders ?? new Dictionary<string, string>())
+        foreach (var header in responseHeaders ?? ReadOnlyDictionary<string, string>.Empty)
         {
             context.Response.Headers[header.Key] = header.Value;
         }
@@ -107,18 +108,24 @@ internal static class S3ResponseWriter
                 return;
             }
 
-            var headRange = context.Request.Headers.Range.ToString();
-            if (!string.IsNullOrWhiteSpace(headRange))
+            if (context.Request.Headers.Range.Count > 0)
             {
-                await WriteRangeAsync(context, Stream.Null, contentPath: null, headInfo.ContentLength, headRange, headOnly: true, cancellationToken);
-                return;
+                var headRange = context.Request.Headers.Range.ToString();
+                if (!string.IsNullOrWhiteSpace(headRange))
+                {
+                    await WriteRangeAsync(context, Stream.Null, contentPath: null, headInfo.ContentLength, headRange, headOnly: true, cancellationToken);
+                    return;
+                }
             }
 
-            var headEncoding = S3Compression.Negotiate(context.Request.Headers.AcceptEncoding.ToString(), headInfo.ContentType, headInfo.ContentLength, hasRangeHeader: false);
-            if (headEncoding is not null)
+            if (context.Request.Headers.AcceptEncoding.Count > 0)
             {
-                await WriteCompressedAsync(context, Stream.Null, headInfo.ETag, headEncoding, headOnly: true, cancellationToken);
-                return;
+                var headEncoding = S3Compression.Negotiate(context.Request.Headers.AcceptEncoding.ToString(), headInfo.ContentType, headInfo.ContentLength, hasRangeHeader: false);
+                if (headEncoding is not null)
+                {
+                    await WriteCompressedAsync(context, Stream.Null, headInfo.ETag, headEncoding, headOnly: true, cancellationToken);
+                    return;
+                }
             }
 
             context.Response.StatusCode = StatusCodes.Status200OK;
@@ -140,28 +147,47 @@ internal static class S3ResponseWriter
             return;
         }
 
-        var rangeHeader = context.Request.Headers.Range.ToString();
-        if (!string.IsNullOrWhiteSpace(rangeHeader))
+        if (context.Request.Headers.Range.Count > 0)
         {
-            await WriteRangeAsync(context, data.Content, data.ContentPath, info.ContentLength, rangeHeader, headOnly, cancellationToken);
-            return;
+            var rangeHeader = context.Request.Headers.Range.ToString();
+            if (!string.IsNullOrWhiteSpace(rangeHeader))
+            {
+                await WriteRangeAsync(context, data.Content, data.ContentPath, info.ContentLength, rangeHeader, headOnly, cancellationToken);
+                return;
+            }
         }
 
-        var encoding = S3Compression.Negotiate(context.Request.Headers.AcceptEncoding.ToString(), info.ContentType, info.ContentLength, hasRangeHeader: false);
-        if (encoding is not null)
+        if (context.Request.Headers.AcceptEncoding.Count > 0)
         {
-            await WriteCompressedAsync(context, data.Content, info.ETag, encoding, headOnly, cancellationToken);
-            return;
+            var encoding = S3Compression.Negotiate(context.Request.Headers.AcceptEncoding.ToString(), info.ContentType, info.ContentLength, hasRangeHeader: false);
+            if (encoding is not null)
+            {
+                await WriteCompressedAsync(context, data.Content, info.ETag, encoding, headOnly, cancellationToken);
+                return;
+            }
         }
 
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentLength = info.ContentLength;
         if (!headOnly)
         {
-            context.Items[S3MetricsItems.EgressBytes] = info.ContentLength;
+            context[S3MetricKind.EgressBytes] = info.ContentLength;
             if (!string.IsNullOrWhiteSpace(data.ContentPath))
             {
                 await context.Response.SendFileAsync(data.ContentPath, 0, info.ContentLength, cancellationToken);
+                return;
+            }
+
+            if (data.Content is MemoryStream memoryStream && memoryStream.TryGetBuffer(out var bufferSegment))
+            {
+                var remaining = bufferSegment.Count - (int)memoryStream.Position;
+                if (remaining > 0)
+                {
+                    await context.Response.Body.WriteAsync(
+                        bufferSegment.AsMemory((int)memoryStream.Position, remaining),
+                        cancellationToken);
+                }
+
                 return;
             }
 
@@ -191,7 +217,7 @@ internal static class S3ResponseWriter
         CancellationToken cancellationToken)
     {
         var range = S3RequestParser.ParseRange(rangeHeader, contentLength);
-        if (range is null)
+        if (range is not ByteRangeValid validRange)
         {
             throw new MeansException(
                 MeansErrorCodes.InvalidRange,
@@ -200,7 +226,7 @@ internal static class S3ResponseWriter
                 new Dictionary<string, string> { ["Content-Range"] = $"bytes */{contentLength}" });
         }
 
-        var (start, end) = range.Value;
+        var (start, end) = validRange;
         var length = end - start + 1;
         context.Response.StatusCode = StatusCodes.Status206PartialContent;
         context.Response.Headers.ContentRange = $"bytes {start}-{end}/{contentLength}";
@@ -210,7 +236,7 @@ internal static class S3ResponseWriter
             return;
         }
 
-        context.Items[S3MetricsItems.EgressBytes] = length;
+        context[S3MetricKind.EgressBytes] = length;
         if (!string.IsNullOrWhiteSpace(contentPath))
         {
             await context.Response.SendFileAsync(contentPath, start, length, cancellationToken);
@@ -265,7 +291,7 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers.CacheControl = info.CacheControl;
         }
-        else if (TryGetDefaultHeader(bucketSettings, "Cache-Control", out var defaultCacheControl))
+        else if (bucketSettings["Cache-Control"] is { } defaultCacheControl)
         {
             context.Response.Headers.CacheControl = defaultCacheControl;
         }
@@ -278,7 +304,7 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers.ContentDisposition = info.ContentDisposition;
         }
-        else if (TryGetDefaultHeader(bucketSettings, "Content-Disposition", out var defaultContentDisposition))
+        else if (bucketSettings["Content-Disposition"] is { } defaultContentDisposition)
         {
             context.Response.Headers.ContentDisposition = defaultContentDisposition;
         }
@@ -287,7 +313,7 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers["Content-Language"] = overrideContentLanguage;
         }
-        else if (TryGetDefaultHeader(bucketSettings, "Content-Language", out var contentLanguage))
+        else if (bucketSettings["Content-Language"] is { } contentLanguage)
         {
             context.Response.Headers["Content-Language"] = contentLanguage;
         }
@@ -296,7 +322,7 @@ internal static class S3ResponseWriter
         {
             context.Response.Headers["Expires"] = overrideExpires;
         }
-        else if (TryGetDefaultHeader(bucketSettings, "Expires", out var expires))
+        else if (bucketSettings["Expires"] is { } expires)
         {
             context.Response.Headers["Expires"] = expires;
         }
@@ -306,15 +332,32 @@ internal static class S3ResponseWriter
             context.Response.Headers.ContentEncoding = overrideContentEncoding;
         }
 
-        var metadata = new Dictionary<string, string>(bucketSettings.DefaultMetadata, StringComparer.OrdinalIgnoreCase);
-        foreach (var item in info.Metadata)
+        if (bucketSettings.DefaultMetadata.Count == 0)
         {
-            metadata[item.Key] = item.Value;
+            foreach (var item in info.Metadata)
+            {
+                context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
+            }
         }
-
-        foreach (var item in metadata)
+        else if (info.Metadata.Count == 0)
         {
-            context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
+            foreach (var item in bucketSettings.DefaultMetadata)
+            {
+                context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
+            }
+        }
+        else
+        {
+            Dictionary<string, string> metadata = [with(bucketSettings.DefaultMetadata, StringComparer.OrdinalIgnoreCase)];
+            foreach (var item in info.Metadata)
+            {
+                metadata[item.Key] = item.Value;
+            }
+
+            foreach (var item in metadata)
+            {
+                context.Response.Headers["x-amz-meta-" + item.Key] = item.Value;
+            }
         }
 
         WriteEncryptionHeaders(context, info.ServerSideEncryption, info.KmsKeyId);
@@ -362,18 +405,24 @@ internal static class S3ResponseWriter
 
     private static bool TryWriteConditionalResponse(HttpContext context, ObjectInfo info, bool headOnly)
     {
-        var ifMatch = context.Request.Headers.IfMatch.ToString();
-        if (!string.IsNullOrWhiteSpace(ifMatch) && !EtagConditionMatches(ifMatch, info.ETag))
+        if (context.Request.Headers.IfMatch.Count > 0)
         {
-            throw new MeansException(MeansErrorCodes.PreconditionFailed, "At least one precondition failed.", StatusCodes.Status412PreconditionFailed);
+            var ifMatch = context.Request.Headers.IfMatch.ToString();
+            if (!string.IsNullOrWhiteSpace(ifMatch) && !EtagConditionMatches(ifMatch, info.ETag))
+            {
+                throw new MeansException(MeansErrorCodes.PreconditionFailed, "At least one precondition failed.", StatusCodes.Status412PreconditionFailed);
+            }
         }
 
-        var ifNoneMatch = context.Request.Headers.IfNoneMatch.ToString();
-        if (!string.IsNullOrWhiteSpace(ifNoneMatch) && EtagConditionMatches(ifNoneMatch, info.ETag))
+        if (context.Request.Headers.IfNoneMatch.Count > 0)
         {
-            context.Response.StatusCode = StatusCodes.Status304NotModified;
-            context.Response.ContentLength = 0;
-            return true;
+            var ifNoneMatch = context.Request.Headers.IfNoneMatch.ToString();
+            if (!string.IsNullOrWhiteSpace(ifNoneMatch) && EtagConditionMatches(ifNoneMatch, info.ETag))
+            {
+                context.Response.StatusCode = StatusCodes.Status304NotModified;
+                context.Response.ContentLength = 0;
+                return true;
+            }
         }
 
         return false;
@@ -395,19 +444,6 @@ internal static class S3ResponseWriter
     {
         var value = context.Request.Query[queryName].FirstOrDefault();
         return string.IsNullOrWhiteSpace(value) ? null : value;
-    }
-
-    private static bool TryGetDefaultHeader(BucketSettings settings, string headerName, out string value)
-    {
-        if (settings.DefaultResponseHeaders.TryGetValue(headerName, out var configured)
-            && !string.IsNullOrWhiteSpace(configured))
-        {
-            value = configured;
-            return true;
-        }
-
-        value = "";
-        return false;
     }
 
     private static async Task CompressAsync(Stream input, Stream output, string encoding, CancellationToken cancellationToken)

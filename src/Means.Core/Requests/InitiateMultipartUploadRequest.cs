@@ -16,4 +16,18 @@ public sealed record InitiateMultipartUploadRequest(
     string? StorageClass = null,
     ObjectRetention? Retention = null,
     ObjectLegalHold? LegalHold = null,
-    string? TenantId = null);
+    string? TenantId = null)
+    : ObjectWriteRequest(
+        Metadata,
+        ContentType,
+        CacheControl,
+        ContentDisposition,
+        ServerSideEncryption,
+        KmsKeyId,
+        StorageClass,
+        Retention,
+        LegalHold,
+        TenantId)
+{
+    public new string ContentType { get; init; } = ContentType;
+}

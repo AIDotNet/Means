@@ -87,10 +87,8 @@ internal static class SigV4Signer
             SetQuery(query, "X-Amz-Security-Token", credentials.SessionToken);
         }
 
-        var headers = new SortedDictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["host"] = uri.Authority.ToLowerInvariant()
-        };
+        SortedDictionary<string, string> headers = [with(StringComparer.Ordinal)];
+        headers["host"] = uri.Authority.ToLowerInvariant();
 
         var canonicalRequest = BuildCanonicalRequest(
             method.Method,
@@ -159,10 +157,8 @@ internal static class SigV4Signer
 
     private static SortedDictionary<string, string> BuildHeaderLookup(HttpRequestMessage request)
     {
-        var headers = new SortedDictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["host"] = request.RequestUri!.Authority.ToLowerInvariant()
-        };
+        SortedDictionary<string, string> headers = [with(StringComparer.Ordinal)];
+        headers["host"] = request.RequestUri!.Authority.ToLowerInvariant();
 
         foreach (var header in request.Headers)
         {
@@ -224,16 +220,17 @@ internal static class SigV4Signer
 
     private static List<KeyValuePair<string, string>> ParseQuery(string query)
     {
-        var result = new List<KeyValuePair<string, string>>();
         var trimmed = query.TrimStart('?');
         if (trimmed.Length == 0)
         {
-            return result;
+            return [];
         }
 
-        foreach (var pair in trimmed.Split(new[] { '&' }, StringSplitOptions.RemoveEmptyEntries))
+        var pairs = trimmed.Split(['&'], StringSplitOptions.RemoveEmptyEntries);
+        List<KeyValuePair<string, string>> result = [with(capacity: pairs.Length)];
+        foreach (var pair in pairs)
         {
-            var parts = pair.Split(new[] { '=' }, 2);
+            var parts = pair.Split(['='], 2);
             result.Add(new KeyValuePair<string, string>(
                 Uri.UnescapeDataString(parts[0].Replace("+", " ", StringComparison.Ordinal)),
                 parts.Length == 2 ? Uri.UnescapeDataString(parts[1].Replace("+", " ", StringComparison.Ordinal)) : ""));

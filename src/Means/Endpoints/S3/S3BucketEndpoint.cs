@@ -9,28 +9,9 @@ namespace Means.Endpoints.S3;
 /// </summary>
 internal static class S3BucketEndpoint
 {
-    /// <summary>
-    /// Bucket subresources defined by S3 that Means does not implement. They are rejected explicitly
-    /// so a request such as <c>GET /{bucket}?logging</c> cannot fall through to an object listing.
-    /// </summary>
-    private static readonly string[] UnsupportedSubresources =
-    [
-        "accelerate",
-        "analytics",
-        "intelligent-tiering",
-        "inventory",
-        "logging",
-        "metrics",
-        "ownershipControls",
-        "publicAccessBlock",
-        "requestPayment",
-        "tagging",
-        "website"
-    ];
-
-    public static async Task HandleAsync(
+    public static Task HandleAsync(
         HttpContext context,
-        string bucketName,
+        S3BucketOp operation,
         string region,
         IObjectStore store,
         IBucketEncryptionStore encryptionStore,
@@ -41,159 +22,140 @@ internal static class S3BucketEndpoint
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
     {
-        var method = context.Request.Method;
-        if (context.Request.Query.ContainsKey("object-lock"))
+        return operation switch
         {
-            await HandleObjectLockAsync(context, bucketName, objectLockStore, authorizer, cancellationToken);
-            return;
+            BucketObjectLockOp op => HandleObjectLockAsync(context, op.BucketName, objectLockStore, authorizer, cancellationToken),
+            BucketVersioningOp op => HandleVersioningAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            BucketEncryptionOp op => HandleEncryptionAsync(context, op.BucketName, encryptionStore, authorizer, cancellationToken),
+            BucketLifecycleOp op => HandleLifecycleAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            BucketReplicationOp op => HandleReplicationAsync(context, op.BucketName, replicationStore, authorizer, cancellationToken),
+            BucketCorsOp op => HandleCorsAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            BucketNotificationOp op => HandleNotificationAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            BucketLocationOp op => HandleLocationAsync(context, op.BucketName, region, store, authorizer, cancellationToken),
+            BucketAclOp op => HandleAclAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            DeleteObjectsOp op => HandleDeleteObjectsAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            UnsupportedBucketSubresourceOp op => HandleUnsupportedSubresourceAsync(context, op.Subresource, authorizer, cancellationToken),
+            CreateBucketOp op => HandleCreateBucketAsync(context, op.BucketName, region, store, iamStore, objectLockStore, quotaStore, authorizer, cancellationToken),
+            HeadBucketOp op => HandleHeadBucketAsync(context, op.BucketName, region, store, authorizer, cancellationToken),
+            DeleteBucketOp op => HandleDeleteBucketAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            ListMultipartUploadsOp op => HandleListMultipartUploadsAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            ListObjectVersionsOp op => HandleListObjectVersionsAsync(context, op.BucketName, store, authorizer, cancellationToken),
+            ListObjectsOp op => HandleListObjectsAsync(context, op.BucketName, op.IsV2, store, authorizer, cancellationToken),
+            UnsupportedBucketOp => throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported bucket operation.", 400)
+        };
+    }
+
+    private static async Task HandleUnsupportedSubresourceAsync(
+        HttpContext context,
+        string subresource,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        // Authenticate first so anonymous callers cannot probe which subresources exist.
+        await authorizer.RequireAuthenticatedAsync(context, cancellationToken);
+        throw new MeansException(
+            MeansErrorCodes.NotImplemented,
+            $"The bucket subresource '{subresource}' is not implemented.",
+            501);
+    }
+
+    private static async Task HandleCreateBucketAsync(
+        HttpContext context,
+        string bucketName,
+        string region,
+        IObjectStore store,
+        IIamStore iamStore,
+        IObjectLockStore objectLockStore,
+        IQuotaStore quotaStore,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        var actor = await authorizer.AuthorizeAsync(context, S3Actions.CreateBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
+        S3RequestParser.EnsureSupportedCannedAcl(context);
+        var objectLockEnabled = S3RequestParser.ParseBucketObjectLockEnabled(context);
+        await store.CreateBucketAsync(bucketName, cancellationToken);
+        if (objectLockEnabled)
+        {
+            await objectLockStore.EnableBucketObjectLockAsync(bucketName, cancellationToken);
         }
 
-        if (context.Request.Query.ContainsKey("versioning"))
+        if (!string.IsNullOrWhiteSpace(authorizer.CurrentTenantId))
         {
-            await HandleVersioningAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
+            await iamStore.SetBucketTenantAsync(bucketName, authorizer.CurrentTenantId, cancellationToken);
         }
 
-        if (context.Request.Query.ContainsKey("encryption"))
+        var quotaTenantId = authorizer.CurrentTenantId ?? S3RequestParser.ResolveRequestTenantId(context, actor);
+        if (!string.IsNullOrWhiteSpace(quotaTenantId))
         {
-            await HandleEncryptionAsync(context, bucketName, encryptionStore, authorizer, cancellationToken);
-            return;
+            await quotaStore.SetBucketTenantAsync(bucketName, quotaTenantId, cancellationToken);
         }
 
-        if (context.Request.Query.ContainsKey("lifecycle"))
-        {
-            await HandleLifecycleAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.Headers.Location = "/" + bucketName;
+        context.Response.Headers["x-amz-bucket-region"] = region;
+    }
 
-        if (context.Request.Query.ContainsKey("replication"))
-        {
-            await HandleReplicationAsync(context, bucketName, replicationStore, authorizer, cancellationToken);
-            return;
-        }
+    private static async Task HandleHeadBucketAsync(
+        HttpContext context,
+        string bucketName,
+        string region,
+        IObjectStore store,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        await authorizer.AuthorizeAsync(context, S3Actions.ListBucket, bucketName, null, requireAuthenticated: false, cancellationToken);
+        await EnsureBucketExistsAsync(store, bucketName, cancellationToken);
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        // Clients such as s3fs and the AWS SDKs read the bucket region from HeadBucket to pick a signing region.
+        context.Response.Headers["x-amz-bucket-region"] = region;
+    }
 
-        if (context.Request.Query.ContainsKey("cors"))
-        {
-            await HandleCorsAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
+    private static async Task HandleDeleteBucketAsync(
+        HttpContext context,
+        string bucketName,
+        IObjectStore store,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        await authorizer.AuthorizeAsync(context, S3Actions.DeleteBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
+        await store.DeleteBucketAsync(bucketName, cancellationToken);
+        context.Response.StatusCode = StatusCodes.Status204NoContent;
+    }
 
-        if (context.Request.Query.ContainsKey("notification"))
-        {
-            await HandleNotificationAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
+    private static async Task HandleListMultipartUploadsAsync(
+        HttpContext context,
+        string bucketName,
+        IObjectStore store,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        await authorizer.AuthorizeAsync(context, S3Actions.ListBucket, bucketName, null, requireAuthenticated: false, cancellationToken);
+        var options = new ListMultipartUploadsOptions(
+            context.Request.Query["prefix"].FirstOrDefault(),
+            context.Request.Query["delimiter"].FirstOrDefault(),
+            context.Request.Query["key-marker"].FirstOrDefault(),
+            context.Request.Query["upload-id-marker"].FirstOrDefault(),
+            S3RequestParser.ParseMaxUploads(context.Request.Query["max-uploads"].FirstOrDefault()));
+        var result = await store.ListMultipartUploadsAsync(bucketName, options, cancellationToken);
+        await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ListMultipartUploads(result), cancellationToken);
+    }
 
-        if (context.Request.Query.ContainsKey("location"))
-        {
-            await HandleLocationAsync(context, bucketName, region, store, authorizer, cancellationToken);
-            return;
-        }
-
-        if (context.Request.Query.ContainsKey("acl"))
-        {
-            await HandleAclAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
-
-        if (context.Request.Query.ContainsKey("delete"))
-        {
-            await HandleDeleteObjectsAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
-
-        var unsupported = UnsupportedSubresources.FirstOrDefault(context.Request.Query.ContainsKey);
-        if (unsupported is not null)
-        {
-            // Authenticate first so anonymous callers cannot probe which subresources exist.
-            await authorizer.RequireAuthenticatedAsync(context, cancellationToken);
-            throw new MeansException(
-                MeansErrorCodes.NotImplemented,
-                $"The bucket subresource '{unsupported}' is not implemented.",
-                501);
-        }
-
-        if (HttpMethods.IsPut(method))
-        {
-            var actor = await authorizer.AuthorizeAsync(context, S3Actions.CreateBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
-            S3RequestParser.EnsureSupportedCannedAcl(context);
-            var objectLockEnabled = S3RequestParser.ParseBucketObjectLockEnabled(context);
-            await store.CreateBucketAsync(bucketName, cancellationToken);
-            if (objectLockEnabled)
-            {
-                await objectLockStore.EnableBucketObjectLockAsync(bucketName, cancellationToken);
-            }
-
-            if (!string.IsNullOrWhiteSpace(authorizer.CurrentTenantId))
-            {
-                await iamStore.SetBucketTenantAsync(bucketName, authorizer.CurrentTenantId, cancellationToken);
-            }
-
-            var quotaTenantId = authorizer.CurrentTenantId ?? S3RequestParser.ResolveRequestTenantId(context, actor);
-            if (!string.IsNullOrWhiteSpace(quotaTenantId))
-            {
-                await quotaStore.SetBucketTenantAsync(bucketName, quotaTenantId, cancellationToken);
-            }
-
-            context.Response.StatusCode = StatusCodes.Status200OK;
-            context.Response.Headers.Location = "/" + bucketName;
-            context.Response.Headers["x-amz-bucket-region"] = region;
-            return;
-        }
-
-        if (HttpMethods.IsHead(method))
-        {
-            await authorizer.AuthorizeAsync(context, S3Actions.ListBucket, bucketName, null, requireAuthenticated: false, cancellationToken);
-            await EnsureBucketExistsAsync(store, bucketName, cancellationToken);
-            context.Response.StatusCode = StatusCodes.Status200OK;
-            // Clients such as s3fs and the AWS SDKs read the bucket region from HeadBucket to pick a signing region.
-            context.Response.Headers["x-amz-bucket-region"] = region;
-            return;
-        }
-
-        if (HttpMethods.IsDelete(method))
-        {
-            await authorizer.AuthorizeAsync(context, S3Actions.DeleteBucket, bucketName, null, requireAuthenticated: true, cancellationToken);
-            await store.DeleteBucketAsync(bucketName, cancellationToken);
-            context.Response.StatusCode = StatusCodes.Status204NoContent;
-            return;
-        }
-
-        if (HttpMethods.IsGet(method) && context.Request.Query.ContainsKey("uploads"))
-        {
-            await authorizer.AuthorizeAsync(context, S3Actions.ListBucket, bucketName, null, requireAuthenticated: false, cancellationToken);
-            var options = new ListMultipartUploadsOptions(
-                context.Request.Query["prefix"].FirstOrDefault(),
-                context.Request.Query["delimiter"].FirstOrDefault(),
-                context.Request.Query["key-marker"].FirstOrDefault(),
-                context.Request.Query["upload-id-marker"].FirstOrDefault(),
-                S3RequestParser.ParseMaxUploads(context.Request.Query["max-uploads"].FirstOrDefault()));
-            var result = await store.ListMultipartUploadsAsync(bucketName, options, cancellationToken);
-            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ListMultipartUploads(result), cancellationToken);
-            return;
-        }
-
-        if (HttpMethods.IsGet(method) && context.Request.Query.ContainsKey("versions"))
-        {
-            await authorizer.AuthorizeAsync(context, S3Actions.ListBucketVersions, bucketName, null, requireAuthenticated: false, cancellationToken);
-            var options = new ListObjectVersionsOptions(
-                context.Request.Query["prefix"].FirstOrDefault(),
-                context.Request.Query["delimiter"].FirstOrDefault(),
-                context.Request.Query["key-marker"].FirstOrDefault(),
-                context.Request.Query["version-id-marker"].FirstOrDefault(),
-                S3RequestParser.ParseMaxKeys(context.Request.Query["max-keys"].FirstOrDefault()));
-            var result = await store.ListObjectVersionsAsync(bucketName, options, cancellationToken);
-            await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ListObjectVersions(result), cancellationToken);
-            return;
-        }
-
-        if (HttpMethods.IsGet(method))
-        {
-            await HandleListObjectsAsync(context, bucketName, store, authorizer, cancellationToken);
-            return;
-        }
-
-        throw new MeansException(MeansErrorCodes.InvalidRequest, "Unsupported bucket operation.", 400);
+    private static async Task HandleListObjectVersionsAsync(
+        HttpContext context,
+        string bucketName,
+        IObjectStore store,
+        S3RequestAuthorizer authorizer,
+        CancellationToken cancellationToken)
+    {
+        await authorizer.AuthorizeAsync(context, S3Actions.ListBucketVersions, bucketName, null, requireAuthenticated: false, cancellationToken);
+        var options = new ListObjectVersionsOptions(
+            context.Request.Query["prefix"].FirstOrDefault(),
+            context.Request.Query["delimiter"].FirstOrDefault(),
+            context.Request.Query["key-marker"].FirstOrDefault(),
+            context.Request.Query["version-id-marker"].FirstOrDefault(),
+            S3RequestParser.ParseMaxKeys(context.Request.Query["max-keys"].FirstOrDefault()));
+        var result = await store.ListObjectVersionsAsync(bucketName, options, cancellationToken);
+        await S3ResponseWriter.WriteXmlAsync(context, StatusCodes.Status200OK, S3Xml.ListObjectVersions(result), cancellationToken);
     }
 
     /// <summary>
@@ -203,6 +165,7 @@ internal static class S3BucketEndpoint
     private static async Task HandleListObjectsAsync(
         HttpContext context,
         string bucketName,
+        bool isV2,
         IObjectStore store,
         S3RequestAuthorizer authorizer,
         CancellationToken cancellationToken)
@@ -213,7 +176,7 @@ internal static class S3BucketEndpoint
         var maxKeys = S3RequestParser.ParseMaxKeys(context.Request.Query["max-keys"].FirstOrDefault());
         var encodingType = S3RequestParser.ParseEncodingType(context.Request.Query["encoding-type"].FirstOrDefault());
 
-        if (context.Request.Query["list-type"] == "2")
+        if (isV2)
         {
             var continuationToken = context.Request.Query["continuation-token"].FirstOrDefault();
             var startAfter = context.Request.Query["start-after"].FirstOrDefault();
@@ -310,25 +273,36 @@ internal static class S3BucketEndpoint
 
         var bypassGovernance = S3RequestParser.ParseBypassGovernanceRetention(context);
         var (requested, quiet) = await S3RequestParser.ParseDeleteObjectsAsync(context.Request.Body, cancellationToken);
-        var authorized = new List<BatchDeleteObjectIdentifier>(requested.Count);
-        var rejected = new List<BatchDeleteError>();
+        List<BatchDeleteObjectIdentifier> authorized = [with(capacity: requested.Count)];
+        List<BatchDeleteError> rejected = [];
         foreach (var identifier in requested)
         {
             try
             {
                 S3RequestParser.ValidateObjectKey(identifier.Key);
-                await authorizer.AuthorizeAsync(context, S3Actions.DeleteObject, bucketName, identifier.Key, requireAuthenticated: false, cancellationToken);
-                if (bypassGovernance)
-                {
-                    await authorizer.AuthorizeAsync(context, S3Actions.BypassGovernanceRetention, bucketName, identifier.Key, requireAuthenticated: true, cancellationToken);
-                }
-
-                authorized.Add(identifier);
             }
             catch (MeansException ex)
             {
                 rejected.Add(new BatchDeleteError(identifier.Key, identifier.VersionId, ex.Code, ex.Message));
+                continue;
             }
+
+            if (await authorizer.EvaluateAuthorizationAsync(context, S3Actions.DeleteObject, bucketName, identifier.Key, requireAuthenticated: false, cancellationToken)
+                is S3AuthDenied deleteDenied)
+            {
+                rejected.Add(new BatchDeleteError(identifier.Key, identifier.VersionId, deleteDenied.ErrorCode, deleteDenied.Message));
+                continue;
+            }
+
+            if (bypassGovernance
+                && await authorizer.EvaluateAuthorizationAsync(context, S3Actions.BypassGovernanceRetention, bucketName, identifier.Key, requireAuthenticated: true, cancellationToken)
+                    is S3AuthDenied bypassDenied)
+            {
+                rejected.Add(new BatchDeleteError(identifier.Key, identifier.VersionId, bypassDenied.ErrorCode, bypassDenied.Message));
+                continue;
+            }
+
+            authorized.Add(identifier);
         }
 
         var result = await store.DeleteObjectsAsync(bucketName, authorized, bypassGovernance, cancellationToken);

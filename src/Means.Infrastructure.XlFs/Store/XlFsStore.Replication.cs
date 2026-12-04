@@ -34,7 +34,7 @@ public sealed partial class XlFsStore
     public async Task DeleteBucketReplicationAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.BucketReplication(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.BucketReplication(bucketName))], cancellationToken);
     }
 
     public async Task<ReplicationTaskRecord> EnqueueReplicationTaskAsync(
@@ -137,8 +137,8 @@ public sealed partial class XlFsStore
         var statusRecord = new ObjectReplicationStatus(ObjectReplicationStatuses.Pending, now, null);
         await Db.PutBatchAsync(
         [
-            new LogDbMutation(Keys.ReplicationTask(updated.TaskId), Serialize(updated), false),
-            new LogDbMutation(Keys.ReplicationStatus(updated.SourceBucket, updated.Key, updated.VersionId), Serialize(statusRecord), false)
+            new LogDbPut(Keys.ReplicationTask(updated.TaskId), Serialize(updated)),
+            new LogDbPut(Keys.ReplicationStatus(updated.SourceBucket, updated.Key, updated.VersionId), Serialize(statusRecord))
         ], cancellationToken);
         return updated;
     }
@@ -238,7 +238,7 @@ public sealed partial class XlFsStore
             return existingStatus?.Status;
         }
 
-        var matchedRules = ReplicationRuleMatcher.Match(config, key, tags, isDeleteMarker);
+        var matchedRules = IReplicationStore.MatchRules(config, key, tags, isDeleteMarker);
         if (matchedRules.Count == 0)
         {
             return existingStatus?.Status;
@@ -259,7 +259,7 @@ public sealed partial class XlFsStore
                 .ToHashSet(StringComparer.Ordinal);
         }
 
-        var mutations = new List<LogDbMutation>();
+        List<LogDbMutation> mutations = [];
         var enqueuedCount = 0;
         var maxAttempts = MaxReplicationAttempts;
         foreach (var rule in matchedRules)
@@ -290,7 +290,7 @@ public sealed partial class XlFsStore
                 UpdatedAt: now,
                 NextAttemptAt: now,
                 LastError: null);
-            mutations.Add(new LogDbMutation(Keys.ReplicationTask(taskId), Serialize(task), false));
+            mutations.Add(new LogDbPut(Keys.ReplicationTask(taskId), Serialize(task)));
             enqueuedCount++;
         }
 
@@ -300,7 +300,7 @@ public sealed partial class XlFsStore
         }
 
         var statusRecord = new ObjectReplicationStatus(ObjectReplicationStatuses.Pending, now, null);
-        mutations.Add(new LogDbMutation(Keys.ReplicationStatus(bucketName, key, versionId), Serialize(statusRecord), false));
+        mutations.Add(new LogDbPut(Keys.ReplicationStatus(bucketName, key, versionId), Serialize(statusRecord)));
         await Db.PutBatchAsync(mutations, cancellationToken);
         return ObjectReplicationStatuses.Pending;
     }
@@ -325,8 +325,8 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.MalformedXML, "Replication configuration requires at least one rule.", 400);
         }
 
-        var normalizedRules = new List<BucketReplicationRule>(configuration.Rules.Count);
-        var seenRuleIds = new HashSet<string>(StringComparer.Ordinal);
+        List<BucketReplicationRule> normalizedRules = [with(capacity: configuration.Rules.Count)];
+        HashSet<string> seenRuleIds = [with(comparer: StringComparer.Ordinal)];
         foreach (var rule in configuration.Rules)
         {
             var id = string.IsNullOrWhiteSpace(rule.Id) ? Guid.NewGuid().ToString("N") : rule.Id.Trim();
@@ -376,7 +376,7 @@ public sealed partial class XlFsStore
             Dictionary<string, string>? normalizedTags = null;
             if (rule.Tags is { Count: > 0 })
             {
-                normalizedTags = new Dictionary<string, string>(StringComparer.Ordinal);
+                normalizedTags = [with(comparer: StringComparer.Ordinal)];
                 foreach (var tag in rule.Tags)
                 {
                     if (string.IsNullOrWhiteSpace(tag.Key))

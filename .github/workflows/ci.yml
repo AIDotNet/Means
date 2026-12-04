@@ -14,7 +14,7 @@ jobs:
         with:
           dotnet-version: |
             8.0.x
-            10.0.x
+            11.0.x
       - name: Restore & Test
         run: dotnet test Means.slnx --configuration Release --nologo
 

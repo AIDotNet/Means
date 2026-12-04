@@ -142,8 +142,8 @@ public sealed class ConsoleApiTests
         });
 
         var limiter = factory.Services.GetRequiredService<UploadConcurrencyLimiter>();
-        var lease = await limiter.TryAcquireAsync(CancellationToken.None);
-        Assert.NotNull(lease);
+        var acquisition = await limiter.AcquireAsync(CancellationToken.None);
+        var lease = Assert.IsType<UploadConcurrencyLease>(acquisition.Value);
         await using (lease)
         {
             var response = await client.PutAsync("/s3/concurrency-bucket/object.bin", new ByteArrayContent([1, 2, 3]));

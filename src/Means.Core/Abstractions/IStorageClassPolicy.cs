@@ -5,6 +5,8 @@ namespace Means.Core;
 /// </summary>
 public interface IStorageClassPolicy
 {
+    public static IStorageClassPolicy Default => DefaultStorageClassPolicy.DefaultInstance;
+
     IReadOnlyList<StorageClassProfile> ListProfiles();
 
     StorageClassProfile? Resolve(string? storageClass);
@@ -14,7 +16,7 @@ public interface IStorageClassPolicy
 
 public sealed class DefaultStorageClassPolicy : IStorageClassPolicy
 {
-    public static readonly DefaultStorageClassPolicy Instance = new();
+    internal static readonly DefaultStorageClassPolicy DefaultInstance = new();
 
     private static readonly StorageClassProfile[] Profiles =
     [

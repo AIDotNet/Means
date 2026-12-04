@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+
 namespace Means.Core;
 
 /// <summary>
@@ -16,7 +18,7 @@ public sealed class MeansException : Exception
     {
         Code = code;
         StatusCode = statusCode;
-        ResponseHeaders = responseHeaders ?? new Dictionary<string, string>();
+        ResponseHeaders = responseHeaders ?? ReadOnlyDictionary<string, string>.Empty;
     }
 
     public string Code { get; }

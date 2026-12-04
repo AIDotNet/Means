@@ -48,21 +48,21 @@ public sealed class ReplicationTests
                     Destination: new ReplicationDestination("arn:aws:s3:::dest-b"))
             ]);
 
-        var matchedWithTag = ReplicationRuleMatcher.Match(
+        var matchedWithTag = IReplicationStore.MatchRules(
             config,
             "logs/app.log",
             new Dictionary<string, string> { ["Env"] = "prod", ["team"] = "core" },
             isDeleteMarker: false);
         Assert.Equal(["high-priority-same-dest", "second-dest"], matchedWithTag.Select(rule => rule.Id).ToArray());
 
-        var matchedWithoutTag = ReplicationRuleMatcher.Match(
+        var matchedWithoutTag = IReplicationStore.MatchRules(
             config,
             "logs/app.log",
             objectTags: null,
             isDeleteMarker: false);
         Assert.Equal(["second-dest", "low-priority-same-dest"], matchedWithoutTag.Select(rule => rule.Id).ToArray());
 
-        var matchedDeleteMarker = ReplicationRuleMatcher.Match(
+        var matchedDeleteMarker = IReplicationStore.MatchRules(
             config,
             "logs/app.log",
             objectTags: null,

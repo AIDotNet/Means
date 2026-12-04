@@ -1,7 +1,46 @@
+using System.Runtime.CompilerServices;
 using Means.Configuration;
 using Microsoft.Extensions.Options;
 
 namespace Means.Services;
+
+public readonly record struct UploadLeaseSaturated;
+
+/// <summary>
+/// Non-boxing C# 15 union representing the outcome of acquiring an upload concurrency slot.
+/// </summary>
+[Union]
+public readonly struct UploadLeaseAcquisition : IUnion
+{
+    private readonly UploadConcurrencyLease? _lease;
+
+    public UploadLeaseAcquisition(UploadConcurrencyLease lease)
+    {
+        _lease = lease ?? throw new ArgumentNullException(nameof(lease));
+    }
+
+    public UploadLeaseAcquisition(UploadLeaseSaturated value)
+    {
+        _ = value;
+        _lease = null;
+    }
+
+    public object? Value => _lease is not null ? _lease : new UploadLeaseSaturated();
+
+    public bool HasValue => true;
+
+    public bool TryGetValue(out UploadConcurrencyLease value)
+    {
+        value = _lease!;
+        return _lease is not null;
+    }
+
+    public bool TryGetValue(out UploadLeaseSaturated value)
+    {
+        value = default;
+        return _lease is null;
+    }
+}
 
 public sealed class UploadConcurrencyLimiter
 {
@@ -17,12 +56,12 @@ public sealed class UploadConcurrencyLimiter
 
     public int InFlightUploads => MaxConcurrentUploads - _semaphore.CurrentCount;
 
-    public ValueTask<UploadConcurrencyLease?> TryAcquireAsync(CancellationToken cancellationToken)
+    public ValueTask<UploadLeaseAcquisition> AcquireAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         return _semaphore.Wait(0)
-            ? ValueTask.FromResult<UploadConcurrencyLease?>(new UploadConcurrencyLease(_semaphore))
-            : ValueTask.FromResult<UploadConcurrencyLease?>(null);
+            ? ValueTask.FromResult<UploadLeaseAcquisition>(new UploadConcurrencyLease(_semaphore))
+            : ValueTask.FromResult<UploadLeaseAcquisition>(new UploadLeaseSaturated());
     }
 }
 

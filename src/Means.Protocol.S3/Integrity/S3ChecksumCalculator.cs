@@ -4,14 +4,46 @@ using System.Security.Cryptography;
 namespace Means.Protocol.S3;
 
 /// <summary>
-/// Computes a single S3 payload checksum incrementally so uploads can be validated while they
-/// stream to storage.
+/// C# 15 closed hierarchy for computing a single S3 payload checksum incrementally while uploads
+/// stream to storage. Splitting CRC and cryptographic-hash state into sealed subtypes removes
+/// mutually exclusive nullable fields and hot-loop branching.
 /// </summary>
-/// <remarks>
-/// The CRC variants are generated from their reflected polynomials at first use rather than
-/// hardcoded as tables, which keeps the values verifiable against the published CRC check vectors.
-/// </remarks>
-public sealed class S3ChecksumCalculator : IDisposable
+public closed class S3ChecksumCalculator : IDisposable
+{
+    protected S3ChecksumCalculator(S3ChecksumAlgorithm algorithm)
+    {
+        Algorithm = algorithm;
+    }
+
+    public S3ChecksumAlgorithm Algorithm { get; }
+
+    /// <summary>Response header name for this checksum, for example <c>x-amz-checksum-crc32</c>.</summary>
+    public string HeaderName => S3Checksums.HeaderName(Algorithm);
+
+    public abstract void Append(ReadOnlySpan<byte> data);
+
+    /// <summary>Returns the base64 checksum S3 clients compare against.</summary>
+    public abstract string ToBase64();
+
+    public virtual void Dispose()
+    {
+    }
+
+    internal static S3ChecksumCalculator Create(S3ChecksumAlgorithm algorithm) => algorithm switch
+    {
+        S3ChecksumAlgorithm.Crc32 => new CrcChecksumCalculator(algorithm),
+        S3ChecksumAlgorithm.Crc32C => new CrcChecksumCalculator(algorithm),
+        S3ChecksumAlgorithm.Crc64Nvme => new CrcChecksumCalculator(algorithm),
+        S3ChecksumAlgorithm.Sha1 => new HashChecksumCalculator(algorithm, HashAlgorithmName.SHA1),
+        S3ChecksumAlgorithm.Sha256 => new HashChecksumCalculator(algorithm, HashAlgorithmName.SHA256),
+        _ => throw new ArgumentOutOfRangeException(nameof(algorithm))
+    };
+}
+
+/// <summary>
+/// Table-driven reflected CRC calculator supporting CRC-32/ISO-HDLC, CRC-32C (Castagnoli), and CRC-64/NVME.
+/// </summary>
+public sealed class CrcChecksumCalculator : S3ChecksumCalculator
 {
     // Reflected polynomials: CRC-32/ISO-HDLC, CRC-32/ISCSI (Castagnoli), and CRC-64/NVME.
     private const ulong Crc32Polynomial = 0xEDB88320UL;
@@ -22,53 +54,28 @@ public sealed class S3ChecksumCalculator : IDisposable
     private static readonly Lazy<ulong[]> Crc32CTable = new(() => BuildTable(Crc32CPolynomial, uint.MaxValue));
     private static readonly Lazy<ulong[]> Crc64NvmeTable = new(() => BuildTable(Crc64NvmePolynomial, ulong.MaxValue));
 
-    private readonly IncrementalHash? _hash;
-    private readonly ulong[]? _table;
+    private readonly ulong[] _table;
     private readonly ulong _mask;
     private readonly int _width;
     private ulong _crc;
 
-    internal S3ChecksumCalculator(S3ChecksumAlgorithm algorithm)
+    internal CrcChecksumCalculator(S3ChecksumAlgorithm algorithm)
+        : base(algorithm)
     {
-        Algorithm = algorithm;
-        switch (algorithm)
+        (_table, _mask, _width) = algorithm switch
         {
-            case S3ChecksumAlgorithm.Crc32:
-                (_table, _mask, _width) = (Crc32Table.Value, uint.MaxValue, 4);
-                break;
-            case S3ChecksumAlgorithm.Crc32C:
-                (_table, _mask, _width) = (Crc32CTable.Value, uint.MaxValue, 4);
-                break;
-            case S3ChecksumAlgorithm.Crc64Nvme:
-                (_table, _mask, _width) = (Crc64NvmeTable.Value, ulong.MaxValue, 8);
-                break;
-            case S3ChecksumAlgorithm.Sha1:
-                _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
-                break;
-            case S3ChecksumAlgorithm.Sha256:
-                _hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(algorithm));
-        }
+            S3ChecksumAlgorithm.Crc32 => (Crc32Table.Value, (ulong)uint.MaxValue, 4),
+            S3ChecksumAlgorithm.Crc32C => (Crc32CTable.Value, (ulong)uint.MaxValue, 4),
+            S3ChecksumAlgorithm.Crc64Nvme => (Crc64NvmeTable.Value, ulong.MaxValue, 8),
+            _ => throw new ArgumentOutOfRangeException(nameof(algorithm))
+        };
 
         _crc = _mask;
     }
 
-    public S3ChecksumAlgorithm Algorithm { get; }
-
-    /// <summary>Response header name for this checksum, for example <c>x-amz-checksum-crc32</c>.</summary>
-    public string HeaderName => S3Checksums.HeaderName(Algorithm);
-
-    public void Append(ReadOnlySpan<byte> data)
+    public override void Append(ReadOnlySpan<byte> data)
     {
-        if (_hash is not null)
-        {
-            _hash.AppendData(data);
-            return;
-        }
-
-        var table = _table!;
+        var table = _table;
         var crc = _crc;
         foreach (var value in data)
         {
@@ -78,22 +85,11 @@ public sealed class S3ChecksumCalculator : IDisposable
         _crc = crc;
     }
 
-    /// <summary>Returns the base64 checksum S3 clients compare against.</summary>
-    public string ToBase64()
+    public override string ToBase64()
     {
-        if (_hash is not null)
-        {
-            return Convert.ToBase64String(_hash.GetCurrentHash());
-        }
-
         Span<byte> buffer = stackalloc byte[8];
         BinaryPrimitives.WriteUInt64BigEndian(buffer, (_crc ^ _mask) & _mask);
         return Convert.ToBase64String(buffer[(8 - _width)..]);
-    }
-
-    public void Dispose()
-    {
-        _hash?.Dispose();
     }
 
     private static ulong[] BuildTable(ulong polynomial, ulong mask)
@@ -112,4 +108,24 @@ public sealed class S3ChecksumCalculator : IDisposable
 
         return table;
     }
+}
+
+/// <summary>
+/// Incremental cryptographic hash calculator supporting SHA-1 and SHA-256.
+/// </summary>
+public sealed class HashChecksumCalculator : S3ChecksumCalculator
+{
+    private readonly IncrementalHash _hash;
+
+    internal HashChecksumCalculator(S3ChecksumAlgorithm algorithm, HashAlgorithmName hashAlgorithmName)
+        : base(algorithm)
+    {
+        _hash = IncrementalHash.CreateHash(hashAlgorithmName);
+    }
+
+    public override void Append(ReadOnlySpan<byte> data) => _hash.AppendData(data);
+
+    public override string ToBase64() => Convert.ToBase64String(_hash.GetCurrentHash());
+
+    public override void Dispose() => _hash.Dispose();
 }

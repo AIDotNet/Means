@@ -4,9 +4,40 @@ using Means.Core;
 
 namespace Means.Infrastructure.XlFs;
 
+/// <summary>
+/// C# 15 closed hierarchy distinguishing object data shards from xl.meta manifests in cluster transport operations.
+/// </summary>
+internal closed record class ClusterFileKind
+{
+    public static readonly ShardClusterFile Shard = new();
+    public static readonly ManifestClusterFile Manifest = new();
+
+    public string DisplayName => this switch
+    {
+        ShardClusterFile => "Shard",
+        ManifestClusterFile => "Manifest"
+    };
+
+    public string LowerName => this switch
+    {
+        ShardClusterFile => "shard",
+        ManifestClusterFile => "manifest"
+    };
+
+    public string TempSubdirectory => this switch
+    {
+        ShardClusterFile => "remote-shards",
+        ManifestClusterFile => "remote-manifests"
+    };
+}
+
+internal sealed record class ShardClusterFile : ClusterFileKind;
+
+internal sealed record class ManifestClusterFile : ClusterFileKind;
+
 public sealed partial class XlFsStore
 {
-    public async Task<ClusterShardWriteResult> WriteShardAsync(
+    public Task<ClusterShardWriteResult> WriteShardAsync(
         string diskId,
         string relativePath,
         Stream content,
@@ -15,68 +46,23 @@ public sealed partial class XlFsStore
         long maxBytes,
         CancellationToken cancellationToken)
     {
-        await EnsureInitializedAsync(cancellationToken);
-        if (expectedLength is < 0)
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid shard length.", 400);
-        }
-
-        if (expectedLength is not null && expectedLength > maxBytes)
-        {
-            throw new MeansException(MeansErrorCodes.EntityTooLarge, "Shard exceeds the configured transfer limit.", 413);
-        }
-
-        var (disk, targetPath, normalizedRelativePath) = ResolveShardTarget(diskId, relativePath);
-        var tempPath = Path.Combine(disk.RootPath, ".means.sys", "tmp", "remote-shards", Guid.NewGuid().ToString("N") + ".tmp");
-        Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
-        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        try
-        {
-            var (length, checksum) = await WriteShardTempFileAsync(
-                content,
-                tempPath,
-                maxBytes,
-                cancellationToken);
-            if (expectedLength is not null && length != expectedLength)
-            {
-                throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard length mismatch.", 400);
-            }
-
-            if (!string.IsNullOrWhiteSpace(expectedChecksumSha256)
-                && !string.Equals(checksum, expectedChecksumSha256.Trim(), StringComparison.OrdinalIgnoreCase))
-            {
-                throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard checksum mismatch.", 400);
-            }
-
-            File.Move(tempPath, targetPath, overwrite: true);
-            return new ClusterShardWriteResult(disk.DiskId, normalizedRelativePath, length, checksum);
-        }
-        finally
-        {
-            DeleteFileQuietly(tempPath);
-        }
+        return WriteClusterFileAsync(
+            ClusterFileKind.Shard,
+            diskId,
+            relativePath,
+            content,
+            expectedLength,
+            expectedChecksumSha256,
+            maxBytes,
+            cancellationToken);
     }
 
-    public async Task<ClusterShardReadResult> OpenShardAsync(
+    public Task<ClusterShardReadResult> OpenShardAsync(
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
     {
-        await EnsureInitializedAsync(cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var (disk, targetPath, normalizedRelativePath) = ResolveShardTarget(diskId, relativePath);
-        if (!File.Exists(targetPath))
-        {
-            throw new MeansException(MeansErrorCodes.NoSuchKey, "Shard does not exist.", 404);
-        }
-
-        var file = new FileInfo(targetPath);
-        return new ClusterShardReadResult(
-            disk.DiskId,
-            normalizedRelativePath,
-            file.Length,
-            new FileStream(targetPath, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan),
-            targetPath);
+        return OpenClusterFileAsync(ClusterFileKind.Shard, diskId, relativePath, cancellationToken);
     }
 
     public Task<ClusterShardStatResult> StatShardAsync(
@@ -84,27 +70,63 @@ public sealed partial class XlFsStore
         string relativePath,
         CancellationToken cancellationToken)
     {
-        return StatClusterFileAsync(ResolveShardTarget, diskId, relativePath, "Shard does not exist.", cancellationToken);
+        return StatClusterFileAsync(ClusterFileKind.Shard, diskId, relativePath, cancellationToken);
     }
 
-    public async Task<bool> DeleteShardAsync(
+    public Task<bool> DeleteShardAsync(
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
     {
-        await EnsureInitializedAsync(cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var (_, targetPath, _) = ResolveShardTarget(diskId, relativePath);
-        if (!File.Exists(targetPath))
-        {
-            return false;
-        }
-
-        File.Delete(targetPath);
-        return true;
+        return DeleteClusterFileAsync(ClusterFileKind.Shard, diskId, relativePath, cancellationToken);
     }
 
-    public async Task<ClusterShardWriteResult> WriteManifestAsync(
+    public Task<ClusterShardWriteResult> WriteManifestAsync(
+        string diskId,
+        string relativePath,
+        Stream content,
+        long? expectedLength,
+        string? expectedChecksumSha256,
+        long maxBytes,
+        CancellationToken cancellationToken)
+    {
+        return WriteClusterFileAsync(
+            ClusterFileKind.Manifest,
+            diskId,
+            relativePath,
+            content,
+            expectedLength,
+            expectedChecksumSha256,
+            maxBytes,
+            cancellationToken);
+    }
+
+    public Task<ClusterShardReadResult> OpenManifestAsync(
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        return OpenClusterFileAsync(ClusterFileKind.Manifest, diskId, relativePath, cancellationToken);
+    }
+
+    public Task<ClusterShardStatResult> StatManifestAsync(
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        return StatClusterFileAsync(ClusterFileKind.Manifest, diskId, relativePath, cancellationToken);
+    }
+
+    public Task<bool> DeleteManifestAsync(
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        return DeleteClusterFileAsync(ClusterFileKind.Manifest, diskId, relativePath, cancellationToken);
+    }
+
+    private async Task<ClusterShardWriteResult> WriteClusterFileAsync(
+        ClusterFileKind kind,
         string diskId,
         string relativePath,
         Stream content,
@@ -116,34 +138,35 @@ public sealed partial class XlFsStore
         await EnsureInitializedAsync(cancellationToken);
         if (expectedLength is < 0)
         {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Invalid manifest length.", 400);
+            throw new MeansException(MeansErrorCodes.InvalidArgument, $"Invalid {kind.LowerName} length.", 400);
         }
 
         if (expectedLength is not null && expectedLength > maxBytes)
         {
-            throw new MeansException(MeansErrorCodes.EntityTooLarge, "Manifest exceeds the configured transfer limit.", 413);
+            throw new MeansException(MeansErrorCodes.EntityTooLarge, $"{kind.DisplayName} exceeds the configured transfer limit.", 413);
         }
 
-        var (disk, targetPath, normalizedRelativePath) = ResolveManifestTarget(diskId, relativePath);
-        var tempPath = Path.Combine(disk.RootPath, ".means.sys", "tmp", "remote-manifests", Guid.NewGuid().ToString("N") + ".tmp");
+        var (disk, targetPath, normalizedRelativePath) = ResolveClusterFileTarget(kind, diskId, relativePath);
+        var tempPath = Path.Combine(disk.RootPath, ".means.sys", "tmp", kind.TempSubdirectory, Guid.NewGuid().ToString("N") + ".tmp");
         Directory.CreateDirectory(Path.GetDirectoryName(tempPath)!);
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
         try
         {
-            var (length, checksum) = await WriteShardTempFileAsync(
+            var (length, checksum) = await WriteClusterTempFileAsync(
+                kind,
                 content,
                 tempPath,
                 maxBytes,
                 cancellationToken);
             if (expectedLength is not null && length != expectedLength)
             {
-                throw new MeansException(MeansErrorCodes.InvalidArgument, "Manifest length mismatch.", 400);
+                throw new MeansException(MeansErrorCodes.InvalidArgument, $"{kind.DisplayName} length mismatch.", 400);
             }
 
             if (!string.IsNullOrWhiteSpace(expectedChecksumSha256)
                 && !string.Equals(checksum, expectedChecksumSha256.Trim(), StringComparison.OrdinalIgnoreCase))
             {
-                throw new MeansException(MeansErrorCodes.InvalidArgument, "Manifest checksum mismatch.", 400);
+                throw new MeansException(MeansErrorCodes.InvalidArgument, $"{kind.DisplayName} checksum mismatch.", 400);
             }
 
             File.Move(tempPath, targetPath, overwrite: true);
@@ -155,17 +178,18 @@ public sealed partial class XlFsStore
         }
     }
 
-    public async Task<ClusterShardReadResult> OpenManifestAsync(
+    private async Task<ClusterShardReadResult> OpenClusterFileAsync(
+        ClusterFileKind kind,
         string diskId,
         string relativePath,
         CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var (disk, targetPath, normalizedRelativePath) = ResolveManifestTarget(diskId, relativePath);
+        var (disk, targetPath, normalizedRelativePath) = ResolveClusterFileTarget(kind, diskId, relativePath);
         if (!File.Exists(targetPath))
         {
-            throw new MeansException(MeansErrorCodes.NoSuchKey, "Manifest does not exist.", 404);
+            throw new MeansException(MeansErrorCodes.NoSuchKey, $"{kind.DisplayName} does not exist.", 404);
         }
 
         var file = new FileInfo(targetPath);
@@ -177,44 +201,18 @@ public sealed partial class XlFsStore
             targetPath);
     }
 
-    public Task<ClusterShardStatResult> StatManifestAsync(
-        string diskId,
-        string relativePath,
-        CancellationToken cancellationToken)
-    {
-        return StatClusterFileAsync(ResolveManifestTarget, diskId, relativePath, "Manifest does not exist.", cancellationToken);
-    }
-
-    public async Task<bool> DeleteManifestAsync(
-        string diskId,
-        string relativePath,
-        CancellationToken cancellationToken)
-    {
-        await EnsureInitializedAsync(cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-        var (_, targetPath, _) = ResolveManifestTarget(diskId, relativePath);
-        if (!File.Exists(targetPath))
-        {
-            return false;
-        }
-
-        File.Delete(targetPath);
-        return true;
-    }
-
     private async Task<ClusterShardStatResult> StatClusterFileAsync(
-        Func<string, string, (XlDisk Disk, string TargetPath, string NormalizedRelativePath)> resolveTarget,
+        ClusterFileKind kind,
         string diskId,
         string relativePath,
-        string missingMessage,
         CancellationToken cancellationToken)
     {
         await EnsureInitializedAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var (disk, targetPath, normalizedRelativePath) = resolveTarget(diskId, relativePath);
+        var (disk, targetPath, normalizedRelativePath) = ResolveClusterFileTarget(kind, diskId, relativePath);
         if (!File.Exists(targetPath))
         {
-            throw new MeansException(MeansErrorCodes.NoSuchKey, missingMessage, 404);
+            throw new MeansException(MeansErrorCodes.NoSuchKey, $"{kind.DisplayName} does not exist.", 404);
         }
 
         var file = new FileInfo(targetPath);
@@ -225,7 +223,26 @@ public sealed partial class XlFsStore
             await ComputeFileSha256Async(targetPath, cancellationToken));
     }
 
-    private async Task<(long Length, string ChecksumSha256)> WriteShardTempFileAsync(
+    private async Task<bool> DeleteClusterFileAsync(
+        ClusterFileKind kind,
+        string diskId,
+        string relativePath,
+        CancellationToken cancellationToken)
+    {
+        await EnsureInitializedAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var (_, targetPath, _) = ResolveClusterFileTarget(kind, diskId, relativePath);
+        if (!File.Exists(targetPath))
+        {
+            return false;
+        }
+
+        File.Delete(targetPath);
+        return true;
+    }
+
+    private async Task<(long Length, string ChecksumSha256)> WriteClusterTempFileAsync(
+        ClusterFileKind kind,
         Stream content,
         string tempPath,
         long maxBytes,
@@ -243,7 +260,7 @@ public sealed partial class XlFsStore
                 length += read;
                 if (length > maxBytes)
                 {
-                    throw new MeansException(MeansErrorCodes.EntityTooLarge, "Shard exceeds the configured transfer limit.", 413);
+                    throw new MeansException(MeansErrorCodes.EntityTooLarge, $"{kind.DisplayName} exceeds the configured transfer limit.", 413);
                 }
 
                 await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
@@ -258,88 +275,63 @@ public sealed partial class XlFsStore
         return (length, Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant());
     }
 
-    private (XlDisk Disk, string TargetPath, string NormalizedRelativePath) ResolveShardTarget(
-        string diskId,
-        string relativePath)
-    {
-        return ResolveClusterFileTarget(diskId, NormalizeShardRelativePath(relativePath));
-    }
-
-    private (XlDisk Disk, string TargetPath, string NormalizedRelativePath) ResolveManifestTarget(
-        string diskId,
-        string relativePath)
-    {
-        return ResolveClusterFileTarget(diskId, NormalizeManifestRelativePath(relativePath));
-    }
-
     private (XlDisk Disk, string TargetPath, string NormalizedRelativePath) ResolveClusterFileTarget(
+        ClusterFileKind kind,
         string diskId,
-        string normalizedRelativePath)
+        string relativePath)
     {
+        var normalizedRelativePath = NormalizeClusterRelativePath(kind, relativePath);
         if (string.IsNullOrWhiteSpace(diskId))
         {
             throw new MeansException(MeansErrorCodes.InvalidArgument, "Disk id is required.", 400);
         }
 
-        var disk = _disks.FirstOrDefault(item => string.Equals(item.DiskId, diskId.Trim(), StringComparison.Ordinal))
+        var disk = _disks[diskId.Trim()]
             ?? throw new MeansException(MeansErrorCodes.InvalidArgument, "Disk is not registered on this node.", 404);
         var targetPath = Path.GetFullPath(Path.Combine(disk.RootPath, normalizedRelativePath));
         var diskRoot = Path.GetFullPath(disk.RootPath);
         if (!targetPath.StartsWith(diskRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
         {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard path escapes the disk root.", 400);
+            throw new MeansException(MeansErrorCodes.InvalidArgument, $"{kind.DisplayName} path escapes the disk root.", 400);
         }
 
         return (disk, targetPath, normalizedRelativePath);
     }
 
-    private static string NormalizeShardRelativePath(string relativePath)
+    private static string NormalizeClusterRelativePath(ClusterFileKind kind, string relativePath)
     {
         var normalized = (relativePath ?? string.Empty).Trim()
             .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
+        var label = kind is ShardClusterFile ? "Shard" : "Cluster file";
         if (string.IsNullOrWhiteSpace(normalized) || Path.IsPathRooted(normalized))
         {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard path must be relative.", 400);
+            throw new MeansException(MeansErrorCodes.InvalidArgument, $"{label} path must be relative.", 400);
         }
 
         if (normalized.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Any(part => part == ".."))
         {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard path cannot contain traversal segments.", 400);
+            throw new MeansException(MeansErrorCodes.InvalidArgument, $"{label} path cannot contain traversal segments.", 400);
         }
 
-        if (!normalized.StartsWith("objects" + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-            || string.Equals(Path.GetFileName(normalized), "xl.meta", StringComparison.OrdinalIgnoreCase))
+        var isObjectPath = normalized.StartsWith("objects" + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        var isManifestFile = string.Equals(Path.GetFileName(normalized), "xl.meta", StringComparison.OrdinalIgnoreCase);
+
+        switch (kind)
         {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard path must target an object data file.", 400);
-        }
+            case ShardClusterFile:
+                if (!isObjectPath || isManifestFile)
+                {
+                    throw new MeansException(MeansErrorCodes.InvalidArgument, "Shard path must target an object data file.", 400);
+                }
 
-        return normalized;
-    }
+                break;
+            case ManifestClusterFile:
+                if (!isObjectPath || !isManifestFile)
+                {
+                    throw new MeansException(MeansErrorCodes.InvalidArgument, "Manifest path must target an object xl.meta file.", 400);
+                }
 
-    private static string NormalizeManifestRelativePath(string relativePath)
-    {
-        var normalized = NormalizeClusterRelativePath(relativePath);
-        if (!normalized.StartsWith("objects" + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-            || !string.Equals(Path.GetFileName(normalized), "xl.meta", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Manifest path must target an object xl.meta file.", 400);
-        }
-
-        return normalized;
-    }
-
-    private static string NormalizeClusterRelativePath(string relativePath)
-    {
-        var normalized = (relativePath ?? string.Empty).Trim()
-            .Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar);
-        if (string.IsNullOrWhiteSpace(normalized) || Path.IsPathRooted(normalized))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Cluster file path must be relative.", 400);
-        }
-
-        if (normalized.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries).Any(part => part == ".."))
-        {
-            throw new MeansException(MeansErrorCodes.InvalidArgument, "Cluster file path cannot contain traversal segments.", 400);
+                break;
         }
 
         return normalized;

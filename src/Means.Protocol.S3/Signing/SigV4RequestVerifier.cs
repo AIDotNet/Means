@@ -4,6 +4,8 @@ using Microsoft.AspNetCore.Http;
 
 namespace Means.Protocol.S3;
 
+internal union CredentialValidationResult(AccessKeyCredential, SigV4AuthFailure);
+
 /// <summary>
 /// Verifies S3/IAM/STS SigV4 authentication for both Authorization headers and query presigned URLs.
 /// Supports permanent access keys as well as short-lived STS session credentials with strict
@@ -41,7 +43,7 @@ public sealed class SigV4RequestVerifier
             return await VerifyHeaderAsync(request, credentialResolver, services, cancellationToken);
         }
 
-        return SigV4AuthResult.Anonymous;
+        return new SigV4Anonymous();
     }
 
     private static async Task<SigV4AuthResult> VerifyHeaderAsync(
@@ -51,28 +53,26 @@ public sealed class SigV4RequestVerifier
         CancellationToken cancellationToken)
     {
         var authorization = request.Headers.Authorization.ToString();
-        if (!SigV4AuthorizationHeader.TryParse(authorization, out var fields))
+        var parsedHeader = SigV4AuthorizationHeader.Parse(authorization);
+        if (parsedHeader is not ParsedSigV4Header header)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unsupported authorization scheme.");
+            return parsedHeader switch
+            {
+                UnsupportedAuthScheme => new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Unsupported authorization scheme."),
+                MalformedAuthHeader => new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Malformed authorization header."),
+                _ => new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Malformed authorization header.")
+            };
         }
 
-        if (!fields.TryGetValue("Credential", out var credentialValue)
-            || !fields.TryGetValue("SignedHeaders", out var signedHeaders)
-            || !fields.TryGetValue("Signature", out var providedSignature))
-        {
-            return Failure(MeansErrorCodes.AccessDenied, "Malformed authorization header.");
-        }
-
-        var credential = SigV4CredentialScope.Parse(credentialValue);
+        var credential = SigV4CredentialScope.Parse(header.Credential);
         if (credential is null || !allowedServices.Contains(credential.Service, StringComparer.Ordinal))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
         }
 
-        var signedHeaderSet = signedHeaders.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (!signedHeaderSet.Any(header => string.Equals(header, "host", StringComparison.OrdinalIgnoreCase)))
+        if (!ContainsSignedHeader(header.SignedHeaders, "host"))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Host header must be signed.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Host header must be signed.");
         }
 
         var amzDate = request.Headers["x-amz-date"].ToString();
@@ -84,42 +84,73 @@ public sealed class SigV4RequestVerifier
                 DateTimeStyles.AssumeUniversal,
                 out var signedAt))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Missing or invalid x-amz-date.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Missing or invalid x-amz-date.");
         }
 
-        if (!string.Equals(amzDate[..8], credential.Date, StringComparison.Ordinal))
+        if (!amzDate.AsSpan(0, 8).Equals(credential.Date.AsSpan(), StringComparison.Ordinal))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Credential date does not match x-amz-date.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Credential date does not match x-amz-date.");
         }
 
         if ((DateTimeOffset.UtcNow - signedAt).Duration() > MaxHeaderClockSkew)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Request timestamp is outside the allowed clock skew window.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Request timestamp is outside the allowed clock skew window.");
         }
 
         var storedCredential = await credentialResolver(credential.AccessKey, cancellationToken);
-        var tokenFailure = ValidateCredentialAndToken(
+        var validation = ValidateCredentialAndToken(
             storedCredential,
             request.Headers["x-amz-security-token"].FirstOrDefault());
-        if (tokenFailure is not null)
-        {
-            return tokenFailure;
-        }
 
+        return validation switch
+        {
+            SigV4AuthFailure failure => failure,
+            AccessKeyCredential validCredential => VerifyHeaderSignature(request, validCredential, credential, amzDate, header.SignedHeaders, header.Signature)
+        };
+    }
+
+    private static SigV4AuthResult VerifyHeaderSignature(
+        HttpRequest request,
+        AccessKeyCredential credential,
+        SigV4CredentialScope scope,
+        string amzDate,
+        string signedHeaders,
+        string providedSignature)
+    {
         var payloadHash = request.Headers["x-amz-content-sha256"].FirstOrDefault() ?? "UNSIGNED-PAYLOAD";
         var canonicalRequest = SigV4CanonicalRequest.Build(
-            request.Method,
-            request.Path.Value ?? "/",
-            request.Query,
-            SigV4CanonicalRequest.BuildHeaderLookup(request),
+            request,
             signedHeaders,
             payloadHash,
             includeSignature: true);
-        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential!.SecretKey, credential, amzDate, canonicalRequest);
+        var expectedSignature = SigV4Cryptography.ComputeSignature(credential.SecretKey, scope, amzDate, canonicalRequest);
 
         return SigV4Cryptography.FixedTimeEquals(expectedSignature, providedSignature)
-            ? new SigV4AuthResult(true, true, credential.AccessKey, null, null)
-            : Failure(MeansErrorCodes.SignatureDoesNotMatch, "The request signature does not match.");
+            ? new SigV4Authenticated(scope.AccessKey)
+            : new SigV4AuthFailure(MeansErrorCodes.SignatureDoesNotMatch, "The request signature does not match.");
+    }
+
+    private static bool ContainsSignedHeader(string signedHeaders, string target)
+    {
+        var span = signedHeaders.AsSpan();
+        while (!span.IsEmpty)
+        {
+            var sep = span.IndexOf(';');
+            var token = (sep < 0 ? span : span[..sep]).Trim();
+            if (token.Equals(target.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (sep < 0)
+            {
+                break;
+            }
+
+            span = span[(sep + 1)..];
+        }
+
+        return false;
     }
 
     private static async Task<SigV4AuthResult> VerifyPresignedAsync(
@@ -131,13 +162,13 @@ public sealed class SigV4RequestVerifier
         var algorithm = request.Query["X-Amz-Algorithm"].ToString();
         if (!algorithm.Equals("AWS4-HMAC-SHA256", StringComparison.Ordinal))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unsupported presign algorithm.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Unsupported presign algorithm.");
         }
 
         var credential = SigV4CredentialScope.Parse(request.Query["X-Amz-Credential"].ToString());
         if (credential is null || !allowedServices.Contains(credential.Service, StringComparer.Ordinal))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Malformed credential scope.");
         }
 
         var signature = request.Query["X-Amz-Signature"].ToString();
@@ -145,7 +176,7 @@ public sealed class SigV4RequestVerifier
         var amzDate = request.Query["X-Amz-Date"].ToString();
         if (string.IsNullOrWhiteSpace(signature) || string.IsNullOrWhiteSpace(signedHeaders) || string.IsNullOrWhiteSpace(amzDate))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Missing presign parameters.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Missing presign parameters.");
         }
 
         if (!DateTimeOffset.TryParseExact(
@@ -155,87 +186,90 @@ public sealed class SigV4RequestVerifier
                 DateTimeStyles.AssumeUniversal,
                 out var signedAt))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Invalid presign timestamp.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Invalid presign timestamp.");
         }
 
         if (!int.TryParse(request.Query["X-Amz-Expires"].ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var expiresSeconds)
             || expiresSeconds <= 0)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Invalid presign expiration.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Invalid presign expiration.");
         }
 
         if (expiresSeconds > MaxPresignExpiresSeconds)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Presign expiration exceeds the maximum allowed duration.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Presign expiration exceeds the maximum allowed duration.");
         }
 
         if (DateTimeOffset.UtcNow > signedAt.AddSeconds(expiresSeconds))
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Presigned URL has expired.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Presigned URL has expired.");
         }
 
         var storedCredential = await credentialResolver(credential.AccessKey, cancellationToken);
-        var tokenFailure = ValidateCredentialAndToken(
+        var validation = ValidateCredentialAndToken(
             storedCredential,
             request.Query["X-Amz-Security-Token"].FirstOrDefault());
-        if (tokenFailure is not null)
-        {
-            return tokenFailure;
-        }
 
+        return validation switch
+        {
+            SigV4AuthFailure failure => failure,
+            AccessKeyCredential validCredential => VerifyPresignedSignature(request, validCredential, credential, amzDate, signedHeaders, signature)
+        };
+    }
+
+    private static SigV4AuthResult VerifyPresignedSignature(
+        HttpRequest request,
+        AccessKeyCredential credential,
+        SigV4CredentialScope scope,
+        string amzDate,
+        string signedHeaders,
+        string signature)
+    {
         var canonicalRequest = SigV4CanonicalRequest.Build(
-            request.Method,
-            request.Path.Value ?? "/",
-            request.Query,
-            SigV4CanonicalRequest.BuildHeaderLookup(request),
+            request,
             signedHeaders,
             "UNSIGNED-PAYLOAD",
             includeSignature: false);
-        var expectedSignature = SigV4Cryptography.ComputeSignature(storedCredential!.SecretKey, credential, amzDate, canonicalRequest);
+        var expectedSignature = SigV4Cryptography.ComputeSignature(credential.SecretKey, scope, amzDate, canonicalRequest);
 
         return SigV4Cryptography.FixedTimeEquals(expectedSignature, signature)
-            ? new SigV4AuthResult(true, true, credential.AccessKey, null, null)
-            : Failure(MeansErrorCodes.SignatureDoesNotMatch, "The request signature does not match.");
+            ? new SigV4Authenticated(scope.AccessKey)
+            : new SigV4AuthFailure(MeansErrorCodes.SignatureDoesNotMatch, "The request signature does not match.");
     }
 
-    private static SigV4AuthResult? ValidateCredentialAndToken(
+    private static CredentialValidationResult ValidateCredentialAndToken(
         AccessKeyCredential? storedCredential,
         string? providedSecurityToken)
     {
         if (storedCredential is null)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
         }
 
         if (storedCredential.IsTemporary)
         {
             if (storedCredential.ExpiresAt is not null && DateTimeOffset.UtcNow >= storedCredential.ExpiresAt.Value)
             {
-                return Failure(MeansErrorCodes.ExpiredToken, "The provided security token has expired.");
+                return new SigV4AuthFailure(MeansErrorCodes.ExpiredToken, "The provided security token has expired.");
             }
 
             if (string.IsNullOrEmpty(providedSecurityToken)
                 || string.IsNullOrEmpty(storedCredential.SessionToken)
                 || !SigV4Cryptography.FixedTimeEquals(storedCredential.SessionToken, providedSecurityToken))
             {
-                return Failure(MeansErrorCodes.InvalidToken, "The provided security token is invalid or missing.");
+                return new SigV4AuthFailure(MeansErrorCodes.InvalidToken, "The provided security token is invalid or missing.");
             }
         }
         else if (!string.IsNullOrEmpty(providedSecurityToken))
         {
-            return Failure(MeansErrorCodes.InvalidToken, "A security token is not valid for permanent credentials.");
+            return new SigV4AuthFailure(MeansErrorCodes.InvalidToken, "A security token is not valid for permanent credentials.");
         }
 
         if (!storedCredential.Enabled)
         {
-            return Failure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
+            return new SigV4AuthFailure(MeansErrorCodes.AccessDenied, "Unknown or disabled access key.");
         }
 
-        return null;
-    }
-
-    private static SigV4AuthResult Failure(string code, string message)
-    {
-        return new SigV4AuthResult(true, false, null, code, message);
+        return storedCredential;
     }
 }

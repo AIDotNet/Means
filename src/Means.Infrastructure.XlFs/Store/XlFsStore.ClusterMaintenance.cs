@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Means.Core;
@@ -57,9 +58,9 @@ public sealed partial class XlFsStore
             registeredAt);
 
         await Db.PutBatchAsync([
-            new LogDbMutation(Keys.ClusterInfo, Serialize(cluster), false),
-            new LogDbMutation(Keys.ClusterPool(registration.ClusterId, registration.PoolId), Serialize(pool), false),
-            new LogDbMutation(Keys.ClusterNode(node.NodeId), Serialize(node), false)
+            new LogDbPut(Keys.ClusterInfo, Serialize(cluster)),
+            new LogDbPut(Keys.ClusterPool(registration.ClusterId, registration.PoolId), Serialize(pool)),
+            new LogDbPut(Keys.ClusterNode(node.NodeId), Serialize(node))
         ], cancellationToken);
     }
 
@@ -106,6 +107,11 @@ public sealed partial class XlFsStore
         await EnsureInitializedAsync(cancellationToken);
         RefreshLocalDiskCapacity();
         var cluster = await Db.GetJsonAsync<StorageClusterInfo>(Keys.ClusterInfo, cancellationToken);
+        if (cluster is null)
+        {
+            return BuildLocalTopology(offlineBeforeUtc);
+        }
+
         var nodeRows = await Db.ScanPrefixAsync(Keys.ClusterNodePrefix, 100_000, null, cancellationToken);
         var nodes = nodeRows.Select(row => Deserialize<ClusterNodeInfo>(row.Value))
             .Where(node => cluster is null || string.Equals(node.ClusterId, cluster.ClusterId, StringComparison.Ordinal))
@@ -200,7 +206,7 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.InvalidArgument, "The default XlFs EC profile cannot be deleted.", 400);
         }
 
-        await Db.PutBatchAsync([new LogDbMutation(Keys.EcProfile(normalized), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.EcProfile(normalized))], cancellationToken);
     }
 
     public Task<IReadOnlyList<SchemaMigrationInfo>> ListSchemaMigrationsAsync(CancellationToken cancellationToken)
@@ -296,7 +302,7 @@ public sealed partial class XlFsStore
             foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
             {
                 var probe = await ProbeShardAsync(shard, verifyChecksum: false, cancellationToken);
-                if (probe.Status != ShardProbeStatus.Available)
+                if (probe is not ShardAvailable)
                 {
                     missingFiles++;
                     missingObjectShards++;
@@ -354,13 +360,65 @@ public sealed partial class XlFsStore
         long expiredTempFiles = 0;
         var limitReached = false;
 
+        diskScan:
         foreach (var disk in _disks)
         {
-            ScanPath(Path.Combine(disk.RootPath, "objects"), isTempRoot: false);
-            ScanPath(Path.Combine(disk.RootPath, ".means.sys", "tmp"), isTempRoot: true);
-            if (limitReached)
+            ReadOnlySpan<(string Path, bool IsTempRoot)> scanRoots =
+            [
+                (Path.Combine(disk.RootPath, "objects"), false),
+                (Path.Combine(disk.RootPath, ".means.sys", "tmp"), true)
+            ];
+            foreach (var (rootPath, isTempRoot) in scanRoots)
             {
-                break;
+                foreach (var file in EnumerateFilesSafe(rootPath, "*", SearchOption.AllDirectories))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    scanned++;
+                    var full = NormalizeStoragePath(file);
+                    var isTemp = isTempRoot || file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+                    if (!isTemp && referenced.Contains(full))
+                    {
+                        continue;
+                    }
+
+                    if (!IsOlderThan(full, cutoff))
+                    {
+                        continue;
+                    }
+
+                    candidates++;
+                    if (isTemp)
+                    {
+                        expiredTempFiles++;
+                    }
+                    else if (full.Contains($"{Path.DirectorySeparatorChar}multipart-", StringComparison.Ordinal))
+                    {
+                        orphanedMultipartFiles++;
+                    }
+                    else
+                    {
+                        orphanedReplicaFiles++;
+                    }
+
+                    if (delete)
+                    {
+                        try
+                        {
+                            File.Delete(full);
+                            deleted++;
+                        }
+                        catch
+                        {
+                            failed++;
+                        }
+                    }
+
+                    if (candidates >= limit)
+                    {
+                        limitReached = true;
+                        break diskScan;
+                    }
+                }
             }
         }
 
@@ -376,63 +434,6 @@ public sealed partial class XlFsStore
             orphanedMultipartFiles,
             0,
             expiredTempFiles);
-
-        void ScanPath(string path, bool isTempRoot)
-        {
-            foreach (var file in EnumerateFilesSafe(path, "*", SearchOption.AllDirectories))
-            {
-                if (limitReached)
-                {
-                    return;
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                scanned++;
-                var full = NormalizeStoragePath(file);
-                var isTemp = isTempRoot || file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
-                if (!isTemp && referenced.Contains(full))
-                {
-                    continue;
-                }
-
-                if (!IsOlderThan(full, cutoff))
-                {
-                    continue;
-                }
-
-                candidates++;
-                if (isTemp)
-                {
-                    expiredTempFiles++;
-                }
-                else if (full.Contains($"{Path.DirectorySeparatorChar}multipart-", StringComparison.Ordinal))
-                {
-                    orphanedMultipartFiles++;
-                }
-                else
-                {
-                    orphanedReplicaFiles++;
-                }
-
-                if (delete)
-                {
-                    try
-                    {
-                        File.Delete(full);
-                        deleted++;
-                    }
-                    catch
-                    {
-                        failed++;
-                    }
-                }
-
-                if (candidates >= limit)
-                {
-                    limitReached = true;
-                }
-            }
-        }
     }
 
     public async Task<int> DetectAndIsolateFailedDisksAsync(CancellationToken cancellationToken)
@@ -455,7 +456,7 @@ public sealed partial class XlFsStore
         var batchLimit = Math.Clamp(maxItems, 1, 10_000);
         var scanLimit = Math.Clamp(batchLimit * 4, batchLimit, 10_000);
         var rows = await Db.ScanPrefixAsync(Keys.HealPrefix, scanLimit, null, cancellationToken);
-        var candidates = new List<(string RowKey, XlHealRecord Repair)>(batchLimit);
+        List<(string RowKey, XlHealRecord Repair)> candidates = [with(capacity: batchLimit)];
         var now = DateTimeOffset.UtcNow;
         foreach (var row in rows)
         {
@@ -464,7 +465,7 @@ public sealed partial class XlFsStore
                 || string.IsNullOrWhiteSpace(repair.Key)
                 || string.IsNullOrWhiteSpace(repair.ObjectId))
             {
-                await Db.PutBatchAsync([new LogDbMutation(row.Key, null, true)], cancellationToken);
+                await Db.PutBatchAsync([new LogDbDelete(row.Key)], cancellationToken);
                 continue;
             }
 
@@ -540,7 +541,7 @@ public sealed partial class XlFsStore
             var record = await Db.GetJsonAsync<XlObjectRecord>(Keys.CurrentObject(repair.BucketName, repair.Key), cancellationToken);
             if (record is null || !string.Equals(record.ObjectId, repair.ObjectId, StringComparison.Ordinal))
             {
-                await Db.PutBatchAsync([new LogDbMutation(rowKey, null, true)], cancellationToken);
+                await Db.PutBatchAsync([new LogDbDelete(rowKey)], cancellationToken);
                 return false;
             }
 
@@ -549,7 +550,7 @@ public sealed partial class XlFsStore
                 throw new MeansException(MeansErrorCodes.SlowDown, "Object repair could not be completed from available shards.", 503);
             }
 
-            await Db.PutBatchAsync([new LogDbMutation(rowKey, null, true)], cancellationToken);
+            await Db.PutBatchAsync([new LogDbDelete(rowKey)], cancellationToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -612,9 +613,11 @@ public sealed partial class XlFsStore
                     continue;
                 }
 
-                var rebalanced = IsReedSolomonErasure(manifest)
-                    ? await TryRebalanceReedSolomonObjectAsync(record, manifest, topology, cancellationToken)
-                    : await TryRebalanceFullCopyObjectAsync(record, manifest, topology, cancellationToken);
+                var rebalanced = XlStorageLayout.From(manifest) switch
+                {
+                    ReedSolomonLayout => await TryRebalanceReedSolomonObjectAsync(record, manifest, topology, cancellationToken),
+                    FullCopyLayout => await TryRebalanceFullCopyObjectAsync(record, manifest, topology, cancellationToken)
+                };
                 if (rebalanced)
                 {
                     migrated++;
@@ -660,9 +663,9 @@ public sealed partial class XlFsStore
             .SelectMany(part => part.Shards)
             .Select(ShardLocationKey)
             .ToHashSet(StringComparer.Ordinal);
-        var stagedNewShards = new List<XlShardManifest>();
+        List<XlShardManifest> stagedNewShards = [];
         var wroteShard = false;
-        var updatedParts = new List<XlPartManifest>(manifest.Parts.Count);
+        List<XlPartManifest> updatedParts = [with(capacity: manifest.Parts.Count)];
         try
         {
             foreach (var part in manifest.Parts)
@@ -670,7 +673,7 @@ public sealed partial class XlFsStore
                 var existingByIndex = part.Shards
                     .GroupBy(shard => shard.SetIndex)
                     .ToDictionary(group => group.Key, group => group.First());
-                var updatedShards = new List<XlShardManifest>(totalShards);
+                List<XlShardManifest> updatedShards = [with(capacity: totalShards)];
                 for (var shardIndex = 0; shardIndex < totalShards; shardIndex++)
                 {
                     if (!existingByIndex.TryGetValue(shardIndex, out var sourceShard))
@@ -687,7 +690,7 @@ public sealed partial class XlFsStore
                         sourceShard.Size,
                         sourceShard.ChecksumSha256);
                     var targetProbe = await ProbeShardAsync(targetShard, verifyChecksum: true, cancellationToken);
-                    if (targetProbe.Status == ShardProbeStatus.Available)
+                    if (targetProbe is ShardAvailable)
                     {
                         updatedShards.Add(targetShard);
                         continue;
@@ -695,7 +698,7 @@ public sealed partial class XlFsStore
 
                     var copied = false;
                     var sourceProbe = await ProbeShardAsync(sourceShard, verifyChecksum: true, cancellationToken);
-                    if (sourceProbe.Status == ShardProbeStatus.Available)
+                    if (sourceProbe is ShardAvailable)
                     {
                         copied = await TryCopyShardToTargetAsync(sourceShard, targetShard, cancellationToken);
                     }
@@ -772,9 +775,9 @@ public sealed partial class XlFsStore
             .SelectMany(part => part.Shards)
             .Select(ShardLocationKey)
             .ToHashSet(StringComparer.Ordinal);
-        var stagedNewShards = new List<XlShardManifest>();
+        List<XlShardManifest> stagedNewShards = [];
         var wroteShard = false;
-        var updatedParts = new List<XlPartManifest>(manifest.Parts.Count);
+        List<XlPartManifest> updatedParts = [with(capacity: manifest.Parts.Count)];
         try
         {
             foreach (var part in manifest.Parts)
@@ -814,14 +817,14 @@ public sealed partial class XlFsStore
 
                 try
                 {
-                    var updatedShards = new List<XlShardManifest>(desiredReplicas);
+                    List<XlShardManifest> updatedShards = [with(capacity: desiredReplicas)];
                     for (var replicaIndex = 0; replicaIndex < plannedTargets.Count; replicaIndex++)
                     {
                         var target = plannedTargets[replicaIndex];
                         if (existingByDisk.TryGetValue(target.DiskId, out var existing))
                         {
                             var probe = await ProbeShardAsync(existing, verifyChecksum: true, cancellationToken);
-                            if (probe.Status == ShardProbeStatus.Available)
+                            if (probe is ShardAvailable)
                             {
                                 updatedShards.Add(existing with { SetIndex = replicaIndex });
                                 continue;
@@ -838,9 +841,9 @@ public sealed partial class XlFsStore
                             part.Size,
                             part.ChecksumSha256);
                         var targetProbe = await ProbeShardAsync(targetShard, verifyChecksum: true, cancellationToken);
-                        if (targetProbe.Status != ShardProbeStatus.Available)
+                        if (targetProbe is not ShardAvailable)
                         {
-                            await CommitCopiedShardToTargetAsync(source.Path, targetShard, cancellationToken);
+                            await CommitCopiedShardToTargetAsync(source.Location.Path, targetShard, cancellationToken);
                             wroteShard = true;
                             if (!oldLocations.Contains(ShardLocationKey(targetShard)))
                             {
@@ -861,9 +864,9 @@ public sealed partial class XlFsStore
                 }
                 finally
                 {
-                    if (source.DeleteOnDispose)
+                    if (source.Location is TempShardFile temp)
                     {
-                        DeleteFileQuietly(source.Path);
+                        DeleteFileQuietly(temp.Path);
                     }
                 }
             }
@@ -910,8 +913,8 @@ public sealed partial class XlFsStore
                     contentLength),
                 topology);
             var nodesById = topology.Nodes.ToDictionary(node => node.NodeId, StringComparer.Ordinal);
-            var selectedDisks = new HashSet<string>(StringComparer.Ordinal);
-            var targets = new List<ShardWriteTarget>(replicaCount);
+            HashSet<string> selectedDisks = [with(comparer: StringComparer.Ordinal)];
+            List<ShardWriteTarget> targets = [with(capacity: replicaCount)];
             foreach (var replica in plan.Replicas.OrderBy(replica => replica.ReplicaIndex))
             {
                 if (!selectedDisks.Add(replica.DiskId))
@@ -919,7 +922,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks.FirstOrDefault(disk => string.Equals(disk.DiskId, replica.DiskId, StringComparison.Ordinal));
+                var localDisk = _disks[replica.DiskId];
                 if (localDisk is not null)
                 {
                     if (!localDisk.Online)
@@ -927,7 +930,7 @@ public sealed partial class XlFsStore
                         return null;
                     }
 
-                    targets.Add(new ShardWriteTarget(replica.DiskId, localDisk, null));
+                    targets.Add(new LocalShardTarget(replica.DiskId, localDisk));
                     continue;
                 }
 
@@ -946,7 +949,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                targets.Add(new ShardWriteTarget(replica.DiskId, null, node));
+                targets.Add(new RemoteShardTarget(replica.DiskId, node));
             }
 
             return targets.Count == replicaCount ? targets : null;
@@ -986,14 +989,14 @@ public sealed partial class XlFsStore
 
         try
         {
-            await CommitCopiedShardToTargetAsync(source.Path, targetShard, cancellationToken);
+            await CommitCopiedShardToTargetAsync(source.Location.Path, targetShard, cancellationToken);
             return true;
         }
         finally
         {
-            if (source.DeleteOnDispose)
+            if (source.Location is TempShardFile temp)
             {
-                DeleteFileQuietly(source.Path);
+                DeleteFileQuietly(temp.Path);
             }
         }
     }
@@ -1002,30 +1005,34 @@ public sealed partial class XlFsStore
         XlShardManifest shard,
         CancellationToken cancellationToken)
     {
-        var resolved = await TryResolveReadableShardPathAsync(shard, cancellationToken);
-        if (resolved.Path is null || resolved.ChecksumMismatch)
+        ShardFileLocation location;
+        switch (await TryResolveReadableShardPathAsync(shard, cancellationToken))
         {
-            if (resolved.DeleteOnDispose && resolved.Path is not null)
-            {
-                DeleteFileQuietly(resolved.Path);
-            }
-
-            return null;
+            case LocalShardPath local:
+                location = new LocalShardFile(local.Path);
+                break;
+            case TempShardPath temp:
+                location = new TempShardFile(temp.Path);
+                break;
+            case MissingShardPath:
+            case CorruptShardPath:
+            case null:
+                return null;
         }
 
-        var file = new FileInfo(resolved.Path);
+        var file = new FileInfo(location.Path);
         if (file.Length != shard.Size
-            || !string.Equals(await ComputeFileSha256Async(resolved.Path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
+            || !string.Equals(await ComputeFileSha256Async(location.Path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
         {
-            if (resolved.DeleteOnDispose)
+            if (location is TempShardFile temp)
             {
-                DeleteFileQuietly(resolved.Path);
+                DeleteFileQuietly(temp.Path);
             }
 
             return null;
         }
 
-        return new ResolvedRebalanceShard(shard, resolved.Path, resolved.DeleteOnDispose);
+        return new ResolvedRebalanceShard(shard, location);
     }
 
     private async Task CommitCopiedShardToTargetAsync(
@@ -1040,7 +1047,7 @@ public sealed partial class XlFsStore
             throw new MeansException(MeansErrorCodes.InvalidRequest, "Rebalance source shard failed verification.", 503);
         }
 
-        var disk = _disks.FirstOrDefault(item => item.DiskId == targetShard.DiskId);
+        var disk = _disks[targetShard.DiskId];
         if (disk is not null)
         {
             var targetPath = Path.Combine(disk.RootPath, targetShard.RelativePath);
@@ -1156,7 +1163,7 @@ public sealed partial class XlFsStore
         var oldRemoteDiskIds = oldManifest.Parts
             .SelectMany(part => part.Shards)
             .Select(shard => shard.DiskId)
-            .Where(diskId => _disks.All(disk => !string.Equals(disk.DiskId, diskId, StringComparison.Ordinal)))
+            .Where(diskId => _disks[diskId] is null)
             .Distinct(StringComparer.Ordinal)
             .ToArray();
         foreach (var diskId in oldRemoteDiskIds)
@@ -1210,7 +1217,7 @@ public sealed partial class XlFsStore
                 continue;
             }
 
-            var disk = _disks.FirstOrDefault(item => string.Equals(item.DiskId, diskId, StringComparison.Ordinal));
+            var disk = _disks[diskId];
             if (disk is not null)
             {
                 DeleteFileQuietly(Path.Combine(disk.RootPath, manifestRelativePath));
@@ -1267,7 +1274,7 @@ public sealed partial class XlFsStore
     {
         try
         {
-            var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+            var disk = _disks[shard.DiskId];
             if (disk is not null)
             {
                 DeleteFileQuietly(Path.Combine(disk.RootPath, shard.RelativePath));
@@ -1341,21 +1348,23 @@ public sealed partial class XlFsStore
 
             foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
             {
-                var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
-                if (probe.Status == ShardProbeStatus.Missing)
+                switch (await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken))
                 {
-                    missing++;
-                    await QueueHealAsync(ToObjectInfo(record), "ShardMissing", cancellationToken);
-                    queued++;
-                    continue;
-                }
-
-                checkedReplicas++;
-                if (probe.Status == ShardProbeStatus.Corrupt)
-                {
-                    corrupt++;
-                    await QueueHealAsync(ToObjectInfo(record), "ShardChecksumMismatch", cancellationToken);
-                    queued++;
+                    case ShardMissing:
+                    case null:
+                        missing++;
+                        await QueueHealAsync(ToObjectInfo(record), "ShardMissing", cancellationToken);
+                        queued++;
+                        break;
+                    case ShardCorrupt:
+                        checkedReplicas++;
+                        corrupt++;
+                        await QueueHealAsync(ToObjectInfo(record), "ShardChecksumMismatch", cancellationToken);
+                        queued++;
+                        break;
+                    case ShardAvailable:
+                        checkedReplicas++;
+                        break;
                 }
             }
         }
@@ -1368,39 +1377,39 @@ public sealed partial class XlFsStore
         bool verifyChecksum,
         CancellationToken cancellationToken)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+        var disk = _disks[shard.DiskId];
         if (disk is not null)
         {
             var path = Path.Combine(disk.RootPath, shard.RelativePath);
             if (!File.Exists(path))
             {
-                return new ShardProbeResult(ShardProbeStatus.Missing);
+                return new ShardMissing();
             }
 
             var file = new FileInfo(path);
             if (file.Length != shard.Size)
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
             if (verifyChecksum
                 && !string.Equals(await ComputeFileSha256Async(path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
-            return new ShardProbeResult(ShardProbeStatus.Available);
+            return new ShardAvailable();
         }
 
         if (!_shardTransport.Enabled)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
 
         var node = await TryFindRemoteNodeForDiskAsync(shard.DiskId, cancellationToken);
         if (node is null)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
 
         try
@@ -1408,20 +1417,20 @@ public sealed partial class XlFsStore
             var stat = await _shardTransport.StatShardAsync(node, shard.DiskId, shard.RelativePath, cancellationToken);
             if (stat.Length != shard.Size)
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
             if (verifyChecksum
                 && !string.Equals(stat.ChecksumSha256, shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
-            return new ShardProbeResult(ShardProbeStatus.Available);
+            return new ShardAvailable();
         }
         catch (MeansException ex) when (ex.StatusCode == 404)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
     }
 
@@ -1528,12 +1537,11 @@ public sealed partial class XlFsStore
             return false;
         }
 
-        if (IsReedSolomonErasure(manifest))
+        return XlStorageLayout.From(manifest) switch
         {
-            return await RepairReedSolomonObjectShardsAsync(record, manifest, cancellationToken);
-        }
-
-        return await RepairFullCopyObjectShardsAsync(record, manifest, cancellationToken);
+            ReedSolomonLayout => await RepairReedSolomonObjectShardsAsync(record, manifest, cancellationToken),
+            FullCopyLayout => await RepairFullCopyObjectShardsAsync(record, manifest, cancellationToken)
+        };
     }
 
     private async Task<bool> RepairFullCopyObjectShardsAsync(
@@ -1542,7 +1550,7 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         var changed = false;
-        var updatedParts = new List<XlPartManifest>(manifest.Parts.Count);
+        List<XlPartManifest> updatedParts = [with(capacity: manifest.Parts.Count)];
         foreach (var part in manifest.Parts)
         {
             var source = await TryResolveFullCopyRebalanceSourceAsync(part, cancellationToken);
@@ -1559,12 +1567,12 @@ public sealed partial class XlFsStore
                 foreach (var shard in part.Shards)
                 {
                     var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
-                    if (probe.Status == ShardProbeStatus.Available)
+                    if (probe is ShardAvailable)
                     {
                         continue;
                     }
 
-                    await CommitCopiedShardToTargetAsync(source.Path, shard, cancellationToken);
+                    await CommitCopiedShardToTargetAsync(source.Location.Path, shard, cancellationToken);
                     changed = true;
                 }
 
@@ -1589,7 +1597,7 @@ public sealed partial class XlFsStore
                         RepairedPartRelativePath(record.BucketName, record.ObjectId, part.Name, target.SetIndex),
                         part.Size,
                         part.ChecksumSha256);
-                    await CommitCopiedShardToTargetAsync(source.Path, shard, cancellationToken);
+                    await CommitCopiedShardToTargetAsync(source.Location.Path, shard, cancellationToken);
                     shards[target.DiskId] = shard;
                     changed = true;
                 }
@@ -1598,7 +1606,7 @@ public sealed partial class XlFsStore
                 foreach (var shard in shards.Values)
                 {
                     var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
-                    if (probe.Status == ShardProbeStatus.Available)
+                    if (probe is ShardAvailable)
                     {
                         available++;
                     }
@@ -1613,9 +1621,9 @@ public sealed partial class XlFsStore
             }
             finally
             {
-                if (source.DeleteOnDispose)
+                if (source.Location is TempShardFile temp)
                 {
-                    DeleteFileQuietly(source.Path);
+                    DeleteFileQuietly(temp.Path);
                 }
             }
         }
@@ -1656,7 +1664,7 @@ public sealed partial class XlFsStore
             foreach (var shard in part.Shards.OrderBy(shard => shard.SetIndex))
             {
                 var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
-                if (probe.Status == ShardProbeStatus.Available)
+                if (probe is ShardAvailable)
                 {
                     continue;
                 }
@@ -1687,7 +1695,7 @@ public sealed partial class XlFsStore
         foreach (var replica in SelectManifestReplicaTargets(manifest, jsonBytes.Length, checksum))
         {
             var probe = await ProbeManifestReplicaAsync(replica, cancellationToken);
-            if (probe.Status != ShardProbeStatus.Available)
+            if (probe is not ShardAvailable)
             {
                 unavailable++;
             }
@@ -1700,34 +1708,34 @@ public sealed partial class XlFsStore
         XlShardManifest replica,
         CancellationToken cancellationToken)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == replica.DiskId);
+        var disk = _disks[replica.DiskId];
         if (disk is not null)
         {
             var path = Path.Combine(disk.RootPath, replica.RelativePath);
             if (!File.Exists(path))
             {
-                return new ShardProbeResult(ShardProbeStatus.Missing);
+                return new ShardMissing();
             }
 
             var file = new FileInfo(path);
             if (file.Length != replica.Size
                 || !string.Equals(await ComputeFileSha256Async(path, cancellationToken), replica.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
-            return new ShardProbeResult(ShardProbeStatus.Available);
+            return new ShardAvailable();
         }
 
         if (!_shardTransport.Enabled)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
 
         var node = await TryFindRemoteNodeForDiskAsync(replica.DiskId, cancellationToken);
         if (node is null)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
 
         try
@@ -1740,14 +1748,14 @@ public sealed partial class XlFsStore
             if (stat.Length != replica.Size
                 || !string.Equals(stat.ChecksumSha256, replica.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
             {
-                return new ShardProbeResult(ShardProbeStatus.Corrupt);
+                return new ShardCorrupt();
             }
 
-            return new ShardProbeResult(ShardProbeStatus.Available);
+            return new ShardAvailable();
         }
         catch (MeansException ex) when (ex.StatusCode == 404)
         {
-            return new ShardProbeResult(ShardProbeStatus.Missing);
+            return new ShardMissing();
         }
     }
 
@@ -1771,7 +1779,7 @@ public sealed partial class XlFsStore
                     checksumSha256);
             })
             .ToList();
-        if (targets.All(shard => _disks.All(disk => !string.Equals(disk.DiskId, shard.DiskId, StringComparison.Ordinal)))
+        if (targets.All(shard => _disks[shard.DiskId] is null)
             && _disks.FirstOrDefault(disk => disk.Online) is { } localDisk)
         {
             targets.Add(new XlShardManifest(
@@ -1799,7 +1807,7 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         var allShards = part.Shards.ToDictionary(shard => shard.SetIndex);
-        var tempPaths = new List<string>();
+        List<string> tempPaths = [];
         string? repairedPath = null;
         try
         {
@@ -1890,7 +1898,7 @@ public sealed partial class XlFsStore
         List<string> tempPaths,
         CancellationToken cancellationToken)
     {
-        var available = new List<ResolvedErasureShard>(erasure.DataShards);
+        List<ResolvedErasureShard> available = [with(capacity: erasure.DataShards)];
         for (var shardIndex = 0; shardIndex < erasure.DataShards + erasure.ParityShards; shardIndex++)
         {
             if (available.Count == erasure.DataShards)
@@ -1910,9 +1918,9 @@ public sealed partial class XlFsStore
                 continue;
             }
 
-            if (resolved.DeleteOnDispose)
+            if (resolved.Location is TempShardFile temp)
             {
-                tempPaths.Add(resolved.Path);
+                tempPaths.Add(temp.Path);
             }
 
             available.Add(resolved);
@@ -1927,7 +1935,7 @@ public sealed partial class XlFsStore
         List<string> tempPaths,
         CancellationToken cancellationToken)
     {
-        var dataShards = new List<ResolvedErasureShard>(erasure.DataShards);
+        List<ResolvedErasureShard> dataShards = [with(capacity: erasure.DataShards)];
         for (var dataIndex = 0; dataIndex < erasure.DataShards; dataIndex++)
         {
             if (!allShards.TryGetValue(dataIndex, out var shard))
@@ -1941,9 +1949,9 @@ public sealed partial class XlFsStore
                 return null;
             }
 
-            if (resolved.DeleteOnDispose)
+            if (resolved.Location is TempShardFile temp)
             {
-                tempPaths.Add(resolved.Path);
+                tempPaths.Add(temp.Path);
             }
 
             dataShards.Add(resolved);
@@ -1958,28 +1966,37 @@ public sealed partial class XlFsStore
         CancellationToken cancellationToken)
     {
         var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
-        if (probe.Status != ShardProbeStatus.Available)
+        if (probe is not ShardAvailable)
         {
             return null;
         }
 
-        var resolved = await TryResolveReadableShardPathAsync(shard, cancellationToken);
-        if (resolved.Path is null || resolved.ChecksumMismatch)
+        ShardFileLocation location;
+        switch (await TryResolveReadableShardPathAsync(shard, cancellationToken))
         {
-            return null;
+            case LocalShardPath local:
+                location = new LocalShardFile(local.Path);
+                break;
+            case TempShardPath temp:
+                location = new TempShardFile(temp.Path);
+                break;
+            case MissingShardPath:
+            case CorruptShardPath:
+            case null:
+                return null;
         }
 
-        if (!string.Equals(await ComputeFileSha256Async(resolved.Path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
+        if (!string.Equals(await ComputeFileSha256Async(location.Path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
         {
-            if (resolved.DeleteOnDispose)
+            if (location is TempShardFile temp)
             {
-                DeleteFileQuietly(resolved.Path);
+                DeleteFileQuietly(temp.Path);
             }
 
             return null;
         }
 
-        return new ResolvedErasureShard(shardIndex, resolved.Path, resolved.DeleteOnDispose);
+        return new ResolvedErasureShard(shardIndex, location);
     }
 
     private async Task WriteParityShardAsync(
@@ -1991,13 +2008,13 @@ public sealed partial class XlFsStore
     {
         var outputBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(ErasureBufferSize);
         var readBuffer = System.Buffers.ArrayPool<byte>.Shared.Rent(ErasureBufferSize);
-        var streams = new List<FileStream>(dataShards.Count);
+        List<FileStream> streams = [with(capacity: dataShards.Count)];
         try
         {
             foreach (var shard in dataShards.OrderBy(shard => shard.ShardIndex))
             {
                 streams.Add(new FileStream(
-                    shard.Path,
+                    shard.Location.Path,
                     FileMode.Open,
                     FileAccess.Read,
                     FileShare.Read,
@@ -2042,7 +2059,7 @@ public sealed partial class XlFsStore
 
     private string RepairedShardTempPath(XlShardManifest shard)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+        var disk = _disks[shard.DiskId];
         var tempRoot = disk is not null
             ? Path.Combine(disk.RootPath, ".means.sys", "tmp", "repair")
             : Path.GetDirectoryName(TempPath("repair.tmp"))!;
@@ -2054,7 +2071,7 @@ public sealed partial class XlFsStore
         string repairedPath,
         CancellationToken cancellationToken)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+        var disk = _disks[shard.DiskId];
         if (disk is not null)
         {
             var targetPath = Path.Combine(disk.RootPath, shard.RelativePath);
@@ -2095,7 +2112,7 @@ public sealed partial class XlFsStore
 
     private async Task<HashSet<string>> ReadReferencedStoragePathsAsync(CancellationToken cancellationToken)
     {
-        var paths = new HashSet<string>(StoragePathComparer);
+        HashSet<string> paths = [with(comparer: StoragePathComparer)];
         foreach (var row in await Db.ScanAllPrefixAsync("v:", cancellationToken))
         {
             var record = Deserialize<XlObjectRecord>(row.Value);
@@ -2113,7 +2130,7 @@ public sealed partial class XlFsStore
             var part = Deserialize<XlMultipartPartRecord>(row.Value);
             foreach (var shard in part.Shards)
             {
-                var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+                var disk = _disks[shard.DiskId];
                 if (disk is not null)
                 {
                     paths.Add(NormalizeStoragePath(Path.Combine(disk.RootPath, shard.RelativePath)));
@@ -2142,7 +2159,7 @@ public sealed partial class XlFsStore
 
             foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
             {
-                var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+                var disk = _disks[shard.DiskId];
                 if (disk is not null)
                 {
                     paths.Add(NormalizeStoragePath(Path.Combine(disk.RootPath, shard.RelativePath)));
@@ -2305,14 +2322,63 @@ public sealed partial class XlFsStore
         return value > 0 && (value & (value - 1)) == 0;
     }
 
-    private enum ShardProbeStatus
+    private readonly record struct ShardAvailable;
+
+    private readonly record struct ShardMissing;
+
+    private readonly record struct ShardCorrupt;
+
+    [Union]
+    private readonly struct ShardProbeResult : IUnion
     {
-        Available,
-        Missing,
-        Corrupt
+        private readonly byte _tag;
+
+        public ShardProbeResult(ShardAvailable value)
+        {
+            _ = value;
+            _tag = 1;
+        }
+
+        public ShardProbeResult(ShardMissing value)
+        {
+            _ = value;
+            _tag = 2;
+        }
+
+        public ShardProbeResult(ShardCorrupt value)
+        {
+            _ = value;
+            _tag = 3;
+        }
+
+        public object? Value => _tag switch
+        {
+            1 => new ShardAvailable(),
+            2 => new ShardMissing(),
+            3 => new ShardCorrupt(),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out ShardAvailable value)
+        {
+            value = default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out ShardMissing value)
+        {
+            value = default;
+            return _tag == 2;
+        }
+
+        public bool TryGetValue(out ShardCorrupt value)
+        {
+            value = default;
+            return _tag == 3;
+        }
     }
 
-    private sealed record ResolvedRebalanceShard(XlShardManifest Shard, string Path, bool DeleteOnDispose);
-
-    private sealed record ShardProbeResult(ShardProbeStatus Status);
+    private sealed record ResolvedRebalanceShard(XlShardManifest Shard, ShardFileLocation Location);
 }

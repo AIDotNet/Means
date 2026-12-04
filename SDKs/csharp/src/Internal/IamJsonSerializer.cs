@@ -131,20 +131,22 @@ internal static class IamJsonSerializer
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return new List<IamUser>();
+            return [];
         }
 
         using var document = JsonDocument.Parse(json);
         var arrayElement = ExtractArray(document.RootElement, "users", "items");
-        var result = new List<IamUser>();
-        if (arrayElement.ValueKind == JsonValueKind.Array)
+        if (arrayElement.ValueKind != JsonValueKind.Array)
         {
-            foreach (var item in arrayElement.EnumerateArray())
+            return [];
+        }
+
+        List<IamUser> result = [with(capacity: arrayElement.GetArrayLength())];
+        foreach (var item in arrayElement.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object)
             {
-                if (item.ValueKind == JsonValueKind.Object)
-                {
-                    result.Add(ReadIamUser(item));
-                }
+                result.Add(ReadIamUser(item));
             }
         }
 
@@ -173,20 +175,22 @@ internal static class IamJsonSerializer
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return new List<IamRole>();
+            return [];
         }
 
         using var document = JsonDocument.Parse(json);
         var arrayElement = ExtractArray(document.RootElement, "roles", "items");
-        var result = new List<IamRole>();
-        if (arrayElement.ValueKind == JsonValueKind.Array)
+        if (arrayElement.ValueKind != JsonValueKind.Array)
         {
-            foreach (var item in arrayElement.EnumerateArray())
+            return [];
+        }
+
+        List<IamRole> result = [with(capacity: arrayElement.GetArrayLength())];
+        foreach (var item in arrayElement.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object)
             {
-                if (item.ValueKind == JsonValueKind.Object)
-                {
-                    result.Add(ReadIamRole(item));
-                }
+                result.Add(ReadIamRole(item));
             }
         }
 
@@ -215,20 +219,22 @@ internal static class IamJsonSerializer
     {
         if (string.IsNullOrWhiteSpace(json))
         {
-            return new List<IamPolicy>();
+            return [];
         }
 
         using var document = JsonDocument.Parse(json);
         var arrayElement = ExtractArray(document.RootElement, "policies", "items");
-        var result = new List<IamPolicy>();
-        if (arrayElement.ValueKind == JsonValueKind.Array)
+        if (arrayElement.ValueKind != JsonValueKind.Array)
         {
-            foreach (var item in arrayElement.EnumerateArray())
+            return [];
+        }
+
+        List<IamPolicy> result = [with(capacity: arrayElement.GetArrayLength())];
+        foreach (var item in arrayElement.EnumerateArray())
+        {
+            if (item.ValueKind == JsonValueKind.Object)
             {
-                if (item.ValueKind == JsonValueKind.Object)
-                {
-                    result.Add(ReadIamPolicy(item));
-                }
+                result.Add(ReadIamPolicy(item));
             }
         }
 
@@ -274,18 +280,18 @@ internal static class IamJsonSerializer
 
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
-        var hasNewKey = TryGetPropertyIgnoreCase(root, "newKey", out var newKey) && newKey.ValueKind == JsonValueKind.Object;
+        JsonElement? newKey = root["newKey"] is { ValueKind: JsonValueKind.Object } keyElement ? keyElement : null;
         return new RotateAccessKeyResult
         {
             AccessKey = ReadString(root, "accessKey")
                 ?? ReadString(root, "newAccessKey")
                 ?? ReadString(root, "accessKeyId")
-                ?? (hasNewKey ? ReadString(newKey, "accessKey") ?? ReadString(newKey, "accessKeyId") : null)
+                ?? (newKey is { } keyObj ? ReadString(keyObj, "accessKey") ?? ReadString(keyObj, "accessKeyId") : null)
                 ?? "",
             SecretKey = ReadString(root, "secretKey")
                 ?? ReadString(root, "newSecretKey")
                 ?? ReadString(root, "secretAccessKey")
-                ?? (hasNewKey ? ReadString(newKey, "secretKey") ?? ReadString(newKey, "secretAccessKey") : null)
+                ?? (newKey is { } secretObj ? ReadString(secretObj, "secretKey") ?? ReadString(secretObj, "secretAccessKey") : null)
                 ?? "",
             PreviousAccessKey = ReadString(root, "previousAccessKey")
                 ?? ReadString(root, "oldAccessKey")
@@ -293,7 +299,7 @@ internal static class IamJsonSerializer
             GracePeriodExpiresAt = ReadDate(root, "gracePeriodExpiresAt") ?? ReadDate(root, "oldKeyExpiresAt"),
             CreatedAt = ReadDate(root, "createdAt")
                 ?? ReadDate(root, "rotatedAt")
-                ?? (hasNewKey ? ReadDate(newKey, "createdAt") : null)
+                ?? (newKey is { } createdObj ? ReadDate(createdObj, "createdAt") : null)
         };
     }
 
@@ -305,8 +311,8 @@ internal static class IamJsonSerializer
             TenantId = ReadString(element, "tenantId"),
             Arn = ReadString(element, "arn"),
             Enabled = ReadBool(element, "enabled") ?? true,
-            Policies = ReadStringList(element, "policies") ?? ReadStringList(element, "attachedPolicies") ?? new List<string>(),
-            Groups = ReadStringList(element, "groups") ?? new List<string>(),
+            Policies = ReadStringList(element, "policies") ?? ReadStringList(element, "attachedPolicies") ?? [],
+            Groups = ReadStringList(element, "groups") ?? [],
             CreatedAt = ReadDate(element, "createdAt"),
             UpdatedAt = ReadDate(element, "updatedAt")
         };
@@ -323,7 +329,7 @@ internal static class IamJsonSerializer
                 ?? ReadStringOrRawJson(element, "assumeRolePolicyJson")
                 ?? ReadStringOrRawJson(element, "trustPolicyJson")
                 ?? ReadStringOrRawJson(element, "trustPolicy"),
-            Policies = ReadStringList(element, "policies") ?? ReadStringList(element, "attachedPolicies") ?? new List<string>(),
+            Policies = ReadStringList(element, "policies") ?? ReadStringList(element, "attachedPolicies") ?? [],
             MaxSessionDurationSeconds = ReadInt(element, "maxSessionDurationSeconds") ?? ReadInt(element, "maxSessionDuration"),
             Description = ReadString(element, "description"),
             CreatedAt = ReadDate(element, "createdAt"),
@@ -366,17 +372,14 @@ internal static class IamJsonSerializer
             return root;
         }
 
-        if (root.ValueKind == JsonValueKind.Object)
+        if (root[primaryProperty] is { ValueKind: JsonValueKind.Array } primary)
         {
-            if (TryGetPropertyIgnoreCase(root, primaryProperty, out var primary) && primary.ValueKind == JsonValueKind.Array)
-            {
-                return primary;
-            }
+            return primary;
+        }
 
-            if (TryGetPropertyIgnoreCase(root, secondaryProperty, out var secondary) && secondary.ValueKind == JsonValueKind.Array)
-            {
-                return secondary;
-            }
+        if (root[secondaryProperty] is { ValueKind: JsonValueKind.Array } secondary)
+        {
+            return secondary;
         }
 
         return default;
@@ -384,69 +387,31 @@ internal static class IamJsonSerializer
 
     private static JsonElement UnwrapObject(JsonElement root, string wrapperProperty)
     {
-        if (root.ValueKind == JsonValueKind.Object
-            && TryGetPropertyIgnoreCase(root, wrapperProperty, out var wrapped)
-            && wrapped.ValueKind == JsonValueKind.Object)
-        {
-            return wrapped;
-        }
-
-        return root;
-    }
-
-    private static bool TryGetPropertyIgnoreCase(JsonElement element, string name, out JsonElement value)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var property in element.EnumerateObject())
-            {
-                if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase))
-                {
-                    value = property.Value;
-                    return true;
-                }
-            }
-        }
-
-        value = default;
-        return false;
+        return root[wrapperProperty] is { ValueKind: JsonValueKind.Object } wrapped
+            ? wrapped
+            : root;
     }
 
     private static string? ReadString(JsonElement element, string name)
     {
-        return TryGetPropertyIgnoreCase(element, name, out var value) && value.ValueKind == JsonValueKind.String
+        return element[name] is { ValueKind: JsonValueKind.String } value
             ? value.GetString()
             : null;
     }
 
     private static string? ReadStringOrRawJson(JsonElement element, string name)
     {
-        if (!TryGetPropertyIgnoreCase(element, name, out var value))
+        return element[name] switch
         {
-            return null;
-        }
-
-        if (value.ValueKind == JsonValueKind.String)
-        {
-            return value.GetString();
-        }
-
-        if (value.ValueKind == JsonValueKind.Object || value.ValueKind == JsonValueKind.Array)
-        {
-            return value.GetRawText();
-        }
-
-        return null;
+            { ValueKind: JsonValueKind.String } value => value.GetString(),
+            { ValueKind: JsonValueKind.Object or JsonValueKind.Array } value => value.GetRawText(),
+            _ => null
+        };
     }
 
     private static bool? ReadBool(JsonElement element, string name)
     {
-        if (!TryGetPropertyIgnoreCase(element, name, out var value))
-        {
-            return null;
-        }
-
-        return value.ValueKind switch
+        return element[name]?.ValueKind switch
         {
             JsonValueKind.True => true,
             JsonValueKind.False => false,
@@ -456,12 +421,7 @@ internal static class IamJsonSerializer
 
     private static int? ReadInt(JsonElement element, string name)
     {
-        if (!TryGetPropertyIgnoreCase(element, name, out var value))
-        {
-            return null;
-        }
-
-        return value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var parsed)
+        return element[name] is { ValueKind: JsonValueKind.Number } value && value.TryGetInt32(out var parsed)
             ? parsed
             : null;
     }
@@ -485,12 +445,12 @@ internal static class IamJsonSerializer
 
     private static List<string>? ReadStringList(JsonElement element, string name)
     {
-        if (!TryGetPropertyIgnoreCase(element, name, out var value) || value.ValueKind != JsonValueKind.Array)
+        if (element[name] is not { ValueKind: JsonValueKind.Array } value)
         {
             return null;
         }
 
-        var list = new List<string>();
+        List<string> list = [with(capacity: value.GetArrayLength())];
         foreach (var item in value.EnumerateArray())
         {
             if (item.ValueKind == JsonValueKind.String)

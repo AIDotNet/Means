@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Security.Claims;
 using System.Text.Json;
@@ -141,14 +142,18 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
         // Reject locked-out sources before doing any credential work so brute-force attempts cannot
         // use response timing to learn whether a user name exists.
-        var status = attempts.Check(clientIp, userName, now, configured);
-        if (!status.IsAllowed)
+        if (attempts.Check(clientIp, userName, now, configured) is LoginAttemptLockedOut lockedOut)
         {
-            return TooManyAttempts(context, status.RetryAfter);
+            return TooManyAttempts(context, lockedOut.RetryAfter);
         }
 
-        AuthenticatedConsoleUser? authenticated = null;
-        if (!ConsoleCredentials.TryAuthenticate(configured, userName, password, out authenticated))
+        AuthenticatedConsoleUser? authenticated = ConsoleCredentials.Authenticate(configured, userName, password) switch
+        {
+            AuthenticatedConsoleUser matchedUser => matchedUser,
+            InvalidConsoleCredentials => null
+        };
+
+        if (authenticated is null)
         {
             var iamUser = await iamStore.AuthenticateConsoleUserAsync(userName, password, cancellationToken);
             if (iamUser is { ConsoleRole: not null } && !string.IsNullOrWhiteSpace(iamUser.ConsolePasswordHash))
@@ -164,7 +169,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
         if (authenticated is null)
         {
-            status = attempts.RecordFailure(clientIp, userName, now, configured);
+            var failureStatus = attempts.RecordFailure(clientIp, userName, now, configured);
             await AppendAuditAsync(
                 consoleStore,
                 ConsoleCredentials.NormalizeActor(userName),
@@ -175,9 +180,11 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
                 cancellationToken);
             await ApplyFailedLoginDelayAsync(configured, cancellationToken);
 
-            return status.IsAllowed
-                ? Results.Unauthorized()
-                : TooManyAttempts(context, status.RetryAfter);
+            return failureStatus switch
+            {
+                LoginAttemptAllowed => Results.Unauthorized(),
+                LoginAttemptLockedOut failedLockout => TooManyAttempts(context, failedLockout.RetryAfter)
+            };
         }
 
         attempts.RecordSuccess(clientIp, userName);
@@ -621,11 +628,9 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             throw new MeansException(MeansErrorCodes.InvalidArgument, "SseAlgorithm is required.", 400);
         }
 
-        var normalizedAlgorithm = ServerSideEncryptionAlgorithms.Normalize(request.SseAlgorithm);
-        var kmsKeyId = string.IsNullOrWhiteSpace(request.KmsMasterKeyId) ? null : request.KmsMasterKeyId.Trim();
-        ServerSideEncryptionAlgorithms.Validate(normalizedAlgorithm, kmsKeyId);
+        var spec = IServerSideEncryptionProvider.ParseSpec(request.SseAlgorithm, request.KmsMasterKeyId);
 
-        var configuration = new BucketEncryptionConfiguration(normalizedAlgorithm, kmsKeyId, request.BucketKeyEnabled);
+        var configuration = new BucketEncryptionConfiguration(spec.Algorithm, spec.KmsKeyId, request.BucketKeyEnabled);
         await encryptionStore.PutBucketEncryptionAsync(bucketName, configuration, cancellationToken);
         await AppendAuditAsync(
             consoleStore,
@@ -633,7 +638,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             "bucket.encryption.put",
             bucketName,
             "success",
-            kmsKeyId is null ? normalizedAlgorithm : $"{normalizedAlgorithm} ({kmsKeyId})",
+            spec.KmsKeyId is null ? spec.Algorithm : $"{spec.Algorithm} ({spec.KmsKeyId})",
             cancellationToken);
         return Results.Ok(new BucketEncryptionConsoleResponse(
             true,
@@ -1672,7 +1677,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         IReadOnlyList<ConsoleHourlyMetric> metrics)
     {
         var byHour = metrics.ToDictionary(metric => TruncateToHour(metric.HourUtc), metric => metric);
-        var hourly = new List<DashboardHourlyMetricResponse>(hours);
+        List<DashboardHourlyMetricResponse> hourly = [with(capacity: hours)];
         for (var index = 0; index < hours; index++)
         {
             var hour = startUtc.AddHours(index);
@@ -1747,8 +1752,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
     private static IReadOnlyDictionary<string, string> NormalizeResponseHeaders(IReadOnlyDictionary<string, string>? headers)
     {
-        var normalized = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in headers ?? new Dictionary<string, string>())
+        SortedDictionary<string, string> normalized = [with(StringComparer.OrdinalIgnoreCase)];
+        foreach (var item in headers ?? ReadOnlyDictionary<string, string>.Empty)
         {
             var name = CanonicalResponseHeaderName(item.Key);
             if (name is null)
@@ -1768,8 +1773,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
 
     private static IReadOnlyDictionary<string, string> NormalizeMetadata(IReadOnlyDictionary<string, string>? metadata)
     {
-        var normalized = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var item in metadata ?? new Dictionary<string, string>())
+        SortedDictionary<string, string> normalized = [with(StringComparer.OrdinalIgnoreCase)];
+        foreach (var item in metadata ?? ReadOnlyDictionary<string, string>.Empty)
         {
             var name = item.Key.Trim();
             if (name.StartsWith("x-amz-meta-", StringComparison.OrdinalIgnoreCase))

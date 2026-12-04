@@ -47,7 +47,7 @@ internal static class PrometheusMetricsFormatter
     public static string Format(ClusterDiagnostics diagnostics)
     {
         var builder = new StringBuilder();
-        var headers = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> headers = [with(StringComparer.Ordinal)];
         WriteGauge(builder, headers, "means_storage_buckets", "Current bucket count.", diagnostics.Summary.BucketCount);
         WriteGauge(builder, headers, "means_storage_objects", "Current object count.", diagnostics.Summary.ObjectCount);
         WriteGauge(builder, headers, "means_storage_object_bytes", "Current logical object bytes.", diagnostics.Summary.TotalObjectBytes);

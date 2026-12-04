@@ -20,7 +20,7 @@ public sealed partial class XlFsStore
     public async Task DeleteBucketQuotaAsync(string bucketName, CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(bucketName, cancellationToken);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.BucketQuota(bucketName), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.BucketQuota(bucketName))], cancellationToken);
     }
 
     public async Task<QuotaUsage> GetBucketUsageAsync(string bucketName, CancellationToken cancellationToken)
@@ -48,7 +48,7 @@ public sealed partial class XlFsStore
     {
         await EnsureInitializedAsync(cancellationToken);
         var normalizedTenantId = NormalizeTenantId(tenantId);
-        await Db.PutBatchAsync([new LogDbMutation(Keys.TenantQuota(normalizedTenantId), null, true)], cancellationToken);
+        await Db.PutBatchAsync([new LogDbDelete(Keys.TenantQuota(normalizedTenantId))], cancellationToken);
     }
 
     public async Task<QuotaUsage> GetTenantUsageAsync(string tenantId, CancellationToken cancellationToken)
@@ -63,7 +63,7 @@ public sealed partial class XlFsStore
         await EnsureBucketAsync(bucketName, cancellationToken);
         if (string.IsNullOrWhiteSpace(tenantId))
         {
-            await Db.PutBatchAsync([new LogDbMutation(Keys.BucketTenant(bucketName), null, true)], cancellationToken);
+            await Db.PutBatchAsync([new LogDbDelete(Keys.BucketTenant(bucketName))], cancellationToken);
             return;
         }
 
@@ -167,6 +167,13 @@ public sealed partial class XlFsStore
         string? tenantId,
         CancellationToken cancellationToken)
     {
+        // Fast path: when neither this bucket nor any tenant has a quota configured,
+        // avoid an O(N) full-bucket object/version scan on every write.
+        if (!Db.ContainsKey(Keys.BucketQuota(bucketName)) && !Db.HasPrefix("tenants/"))
+        {
+            return;
+        }
+
         var replacingExistingLive = !isVersioned && existingCurrent is not null && !existingCurrent.IsDeleteMarker;
         var deltaBytes = replacingExistingLive ? newObjectBytes - existingCurrent!.ContentLength : newObjectBytes;
         var deltaObjects = replacingExistingLive ? 0L : 1L;
@@ -199,7 +206,7 @@ public sealed partial class XlFsStore
     {
         long usedBytes = 0;
         long usedObjects = 0;
-        var seenObjectIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenObjectIds = [with(comparer: StringComparer.Ordinal)];
 
         var versionRows = await Db.ScanAllPrefixAsync(Keys.VersionPrefix(bucketName), cancellationToken);
         foreach (var row in versionRows)
@@ -315,8 +322,8 @@ public sealed partial class XlFsStore
         string? explicitTenantId,
         CancellationToken cancellationToken)
     {
-        var tenants = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<string> tenants = [];
+        HashSet<string> seen = [with(comparer: StringComparer.OrdinalIgnoreCase)];
 
         void AddCandidate(string? value)
         {

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using System.Xml.Linq;
+using Means.Internal;
 
 namespace Means;
 
@@ -50,8 +51,8 @@ public sealed class MeansError : Exception
             ? null
             : await response.Content.ReadAsStringAsync().ConfigureAwait(false);
 
-        var requestId = HeaderValue(response, "x-amz-request-id");
-        var hostId = HeaderValue(response, "x-amz-id-2");
+        var requestId = response[IMeansResponse.RequestIdHeaderName];
+        var hostId = response["x-amz-id-2"];
         var code = response.StatusCode.ToString();
         var message = response.ReasonPhrase ?? $"HTTP {(int)response.StatusCode}";
         string? resource = null;
@@ -67,23 +68,23 @@ public sealed class MeansError : Exception
                     var root = document.Root;
                     if (root is not null && string.Equals(root.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase))
                     {
-                        code = ElementValue(root, "Code") ?? code;
-                        message = ElementValue(root, "Message") ?? message;
-                        requestId = ElementValue(root, "RequestId") ?? requestId;
-                        hostId = ElementValue(root, "HostId") ?? hostId;
-                        resource = ElementValue(root, "Resource");
+                        code = root["Code"]?.Value ?? code;
+                        message = root["Message"]?.Value ?? message;
+                        requestId = root["RequestId"]?.Value ?? requestId;
+                        hostId = root["HostId"]?.Value ?? hostId;
+                        resource = root["Resource"]?.Value;
                     }
                     else if (root is not null && string.Equals(root.Name.LocalName, "ErrorResponse", StringComparison.OrdinalIgnoreCase))
                     {
-                        var errorElement = root.Elements().FirstOrDefault(element => string.Equals(element.Name.LocalName, "Error", StringComparison.OrdinalIgnoreCase));
+                        var errorElement = root["Error"];
                         if (errorElement is not null)
                         {
-                            code = ElementValue(errorElement, "Code") ?? code;
-                            message = ElementValue(errorElement, "Message") ?? message;
-                            resource = ElementValue(errorElement, "Resource");
+                            code = errorElement["Code"]?.Value ?? code;
+                            message = errorElement["Message"]?.Value ?? message;
+                            resource = errorElement["Resource"]?.Value;
                         }
 
-                        requestId = ElementValue(root, "RequestId") ?? requestId;
+                        requestId = root["RequestId"]?.Value ?? requestId;
                     }
                 }
                 catch (Exception)
@@ -97,10 +98,10 @@ public sealed class MeansError : Exception
                 {
                     using var json = JsonDocument.Parse(body);
                     var root = json.RootElement;
-                    code = JsonString(root, "code") ?? JsonString(root, "error") ?? code;
-                    message = JsonString(root, "message") ?? JsonString(root, "error") ?? message;
-                    requestId = JsonString(root, "requestId") ?? requestId;
-                    resource = JsonString(root, "resource");
+                    code = NonWhiteSpace(root["code"]) ?? NonWhiteSpace(root["error"]) ?? code;
+                    message = NonWhiteSpace(root["message"]) ?? NonWhiteSpace(root["error"]) ?? message;
+                    requestId = NonWhiteSpace(root["requestId"]) ?? requestId;
+                    resource = NonWhiteSpace(root["resource"]);
                 }
                 catch (Exception)
                 {
@@ -114,45 +115,12 @@ public sealed class MeansError : Exception
         }
 
         return new MeansError(code, message, response.StatusCode, requestId, resource, hostId, body);
-    }
 
-    private static string? JsonString(JsonElement root, string propertyName)
-    {
-        if (root.ValueKind != JsonValueKind.Object)
-        {
-            return null;
-        }
-
-        foreach (var property in root.EnumerateObject())
-        {
-            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
-                && property.Value.ValueKind == JsonValueKind.String)
-            {
-                var value = property.Value.GetString();
-                if (!string.IsNullOrWhiteSpace(value))
-                {
-                    return value;
-                }
-            }
-        }
-
-        return null;
-    }
-
-    private static string? ElementValue(XElement root, string name)
-    {
-        return root.Elements().FirstOrDefault(element => element.Name.LocalName == name)?.Value;
-    }
-
-    private static string? HeaderValue(HttpResponseMessage response, string name)
-    {
-        if (response.Headers.TryGetValues(name, out var values))
-        {
-            return values.FirstOrDefault();
-        }
-
-        return response.Content.Headers.TryGetValues(name, out values)
-            ? values.FirstOrDefault()
-            : null;
+        static string? NonWhiteSpace(JsonElement? element) =>
+            element is { ValueKind: JsonValueKind.String } value
+            && value.GetString() is { } text
+            && !string.IsNullOrWhiteSpace(text)
+                ? text
+                : null;
     }
 }

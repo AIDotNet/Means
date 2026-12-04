@@ -16,7 +16,6 @@ public sealed class ChunkedAesGcmEncryptionProvider : IServerSideEncryptionProvi
     public const int DefaultChunkSizeBytes = 64 * 1024;
     public const int MinimumChunkSizeBytes = 4 * 1024;
     public const int MaximumChunkSizeBytes = 4 * 1024 * 1024;
-    internal const int KeySizeBytes = 32;
     internal const int NonceSizeBytes = 12;
     internal const int TagSizeBytes = 16;
     private const byte ChunkAadVersion = 1;
@@ -36,23 +35,21 @@ public sealed class ChunkedAesGcmEncryptionProvider : IServerSideEncryptionProvi
     public async Task<EncryptedStreamResult> EncryptAsync(
         Stream plaintext,
         Stream ciphertextOutput,
-        string algorithm,
-        string? kmsKeyId,
+        ServerSideEncryptionSpec encryption,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(plaintext);
         ArgumentNullException.ThrowIfNull(ciphertextOutput);
 
-        var normalizedAlgorithm = ServerSideEncryptionAlgorithms.Normalize(algorithm);
-        ServerSideEncryptionAlgorithms.Validate(normalizedAlgorithm, kmsKeyId);
+        var (normalizedAlgorithm, requestedKeyId, isKms) = encryption switch
+        {
+            Aes256Encryption => (IServerSideEncryptionProvider.Aes256, (string?)null, false),
+            AwsKmsEncryption kms => (IServerSideEncryptionProvider.AwsKms, kms.KmsKeyId, true),
+            null => throw new MeansException(MeansErrorCodes.InvalidArgument, "An encryption specification is required.", 400)
+        };
 
-        var requestedKeyId = string.Equals(normalizedAlgorithm, ServerSideEncryptionAlgorithms.AwsKms, StringComparison.Ordinal)
-            ? kmsKeyId
-            : null;
         var (resolvedKeyId, dek, encryptedDek) = await _kmsKeyProvider.GenerateDataKeyAsync(requestedKeyId, cancellationToken);
-        var effectiveKmsKeyId = string.Equals(normalizedAlgorithm, ServerSideEncryptionAlgorithms.AwsKms, StringComparison.Ordinal)
-            ? resolvedKeyId
-            : null;
+        var effectiveKmsKeyId = isKms ? resolvedKeyId : null;
 
         var baseNonce = RandomNumberGenerator.GetBytes(NonceSizeBytes);
         var currentBuffer = ArrayPool<byte>.Shared.Rent(_chunkSizeBytes);
@@ -168,9 +165,11 @@ public sealed class ChunkedAesGcmEncryptionProvider : IServerSideEncryptionProvi
             throw new CryptographicException("Object encryption metadata contains invalid nonce or tag length.");
         }
 
-        var kmsKeyId = string.Equals(metadata.Algorithm, ServerSideEncryptionAlgorithms.AwsKms, StringComparison.Ordinal)
-            ? metadata.KmsKeyId
-            : null;
+        var kmsKeyId = metadata.ToSpec() switch
+        {
+            Aes256Encryption => null,
+            AwsKmsEncryption kms => kms.KmsKeyId
+        };
         var dek = await _kmsKeyProvider.DecryptDataKeyAsync(kmsKeyId, encryptedDek, cancellationToken);
         try
         {

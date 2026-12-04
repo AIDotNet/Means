@@ -30,11 +30,10 @@ public sealed class ServerSideEncryptionTests
         var result = await provider.EncryptAsync(
             input,
             cipher,
-            ServerSideEncryptionAlgorithms.Aes256,
-            kmsKeyId: null,
+            new Aes256Encryption(),
             CancellationToken.None);
 
-        Assert.Equal(ServerSideEncryptionAlgorithms.Aes256, result.Metadata.Algorithm);
+        Assert.Equal(IServerSideEncryptionProvider.Aes256, result.Metadata.Algorithm);
         Assert.Null(result.Metadata.KmsKeyId);
         Assert.Equal(plaintextSize, result.Metadata.PlaintextLength);
         Assert.Equal(cipher.Length, result.Metadata.CiphertextLength);
@@ -68,11 +67,10 @@ public sealed class ServerSideEncryptionTests
         var encrypted = await provider.EncryptAsync(
             new MemoryStream(plaintext),
             cipher,
-            ServerSideEncryptionAlgorithms.AwsKms,
-            "alias/test-key",
+            new AwsKmsEncryption("alias/test-key"),
             CancellationToken.None);
 
-        Assert.Equal(ServerSideEncryptionAlgorithms.AwsKms, encrypted.Metadata.Algorithm);
+        Assert.Equal(IServerSideEncryptionProvider.AwsKms, encrypted.Metadata.Algorithm);
         Assert.Equal("alias/test-key", encrypted.Metadata.KmsKeyId);
 
         cipher.Position = 0;
@@ -147,8 +145,7 @@ public sealed class ServerSideEncryptionTests
         var encrypted = await provider.EncryptAsync(
             new MemoryStream(plaintext),
             cipherStream,
-            ServerSideEncryptionAlgorithms.Aes256,
-            null,
+            new Aes256Encryption(),
             CancellationToken.None);
         var validCiphertext = cipherStream.ToArray();
 
@@ -230,7 +227,7 @@ public sealed class ServerSideEncryptionTests
 
         // Wrong master key provider rejected.
         var (defaultKeyId, defaultDek, defaultEncryptedDek) = await kmsA.GenerateDataKeyAsync(null, CancellationToken.None);
-        Assert.Equal(LocalKmsKeyProvider.DefaultMasterKeyId, defaultKeyId);
+        Assert.Equal(IKmsKeyProvider.DefaultMasterKeyId, defaultKeyId);
         Assert.Equal(defaultDek, await kmsA.DecryptDataKeyAsync(null, defaultEncryptedDek, CancellationToken.None));
         await Assert.ThrowsAnyAsync<CryptographicException>(() =>
             kmsB.DecryptDataKeyAsync(null, defaultEncryptedDek, CancellationToken.None));
@@ -286,11 +283,11 @@ public sealed class ServerSideEncryptionTests
             // Configure default SSE-S3 encryption.
             await store.PutBucketEncryptionAsync(
                 "secure-bucket",
-                new BucketEncryptionConfiguration(ServerSideEncryptionAlgorithms.Aes256),
+                new BucketEncryptionConfiguration(IServerSideEncryptionProvider.Aes256),
                 CancellationToken.None);
             var storedConfig = await store.GetBucketEncryptionAsync("secure-bucket", CancellationToken.None);
             Assert.NotNull(storedConfig);
-            Assert.Equal(ServerSideEncryptionAlgorithms.Aes256, storedConfig.SseAlgorithm);
+            Assert.Equal(IServerSideEncryptionProvider.Aes256, storedConfig.SseAlgorithm);
 
             const string secret = "SUPER-SECRET-CUSTOMER-DATA-DO-NOT-STORE-IN-PLAINTEXT-9876543210";
             var secretBytes = Encoding.UTF8.GetBytes(secret);
@@ -305,7 +302,7 @@ public sealed class ServerSideEncryptionTests
                     null),
                 CancellationToken.None);
 
-            Assert.Equal(ServerSideEncryptionAlgorithms.Aes256, putInfo.ServerSideEncryption);
+            Assert.Equal(IServerSideEncryptionProvider.Aes256, putInfo.ServerSideEncryption);
             Assert.Null(putInfo.KmsKeyId);
             Assert.Equal(secretBytes.Length, putInfo.ContentLength);
 
@@ -322,7 +319,7 @@ public sealed class ServerSideEncryptionTests
             await using (var data = await store.GetObjectAsync("secure-bucket", "confidential.txt", CancellationToken.None))
             {
                 Assert.Null(data.ContentPath);
-                Assert.Equal(ServerSideEncryptionAlgorithms.Aes256, data.Info.ServerSideEncryption);
+                Assert.Equal(IServerSideEncryptionProvider.Aes256, data.Info.ServerSideEncryption);
                 using var reader = new StreamReader(data.Content, Encoding.UTF8);
                 Assert.Equal(secret, await reader.ReadToEndAsync());
             }
@@ -395,11 +392,11 @@ public sealed class ServerSideEncryptionTests
                     new Dictionary<string, string>(),
                     null,
                     null,
-                    ServerSideEncryption: ServerSideEncryptionAlgorithms.AwsKms,
+                    ServerSideEncryption: IServerSideEncryptionProvider.AwsKms,
                     KmsKeyId: "alias/ec-key"),
                 CancellationToken.None);
 
-            Assert.Equal(ServerSideEncryptionAlgorithms.AwsKms, info.ServerSideEncryption);
+            Assert.Equal(IServerSideEncryptionProvider.AwsKms, info.ServerSideEncryption);
             Assert.Equal("alias/ec-key", info.KmsKeyId);
             Assert.Equal(payload.Length, info.ContentLength);
 
@@ -437,13 +434,13 @@ public sealed class ServerSideEncryptionTests
     [Fact]
     public void S3XmlRoundTripsBucketEncryptionAndValidatesErrors()
     {
-        var aesConfig = new BucketEncryptionConfiguration(ServerSideEncryptionAlgorithms.Aes256, null, false);
+        var aesConfig = new BucketEncryptionConfiguration(IServerSideEncryptionProvider.Aes256, null, false);
         var aesXml = S3Xml.BucketEncryption(aesConfig);
         var parsedAes = S3Xml.ParseBucketEncryption(aesXml);
         Assert.Equal(aesConfig, parsedAes);
 
         var kmsConfig = new BucketEncryptionConfiguration(
-            ServerSideEncryptionAlgorithms.AwsKms,
+            IServerSideEncryptionProvider.AwsKms,
             "arn:aws:kms:us-east-1:123456789012:key/demo-key",
             true);
         var kmsXml = S3Xml.BucketEncryption(kmsConfig);

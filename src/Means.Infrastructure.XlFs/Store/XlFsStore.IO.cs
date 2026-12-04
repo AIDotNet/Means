@@ -1,5 +1,10 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -10,10 +15,360 @@ namespace Means.Infrastructure.XlFs;
 public sealed partial class XlFsStore
 {
     private const int XlStreamBufferSize = 1024 * 1024;
-    private const string FullCopyAlgorithm = "full-copy-v1";
-    private const string ReedSolomonAlgorithm = "reed-solomon-v1";
+    private const int InMemoryObjectThresholdBytes = 2 * 1024 * 1024;
     private static readonly byte[] GfExp = CreateGfTables().Exp;
     private static readonly byte[] GfLog = CreateGfTables().Log;
+    private static readonly byte[] GfMulFlatTable = CreateGfMulFlatTable();
+    private static readonly Vector128<byte>[] GfMulLowTables = CreateGfNibbleTables(high: false);
+    private static readonly Vector128<byte>[] GfMulHighTables = CreateGfNibbleTables(high: true);
+
+    private static int AdaptiveBufferSize(long length)
+    {
+        return length <= 0 ? 4096 : (int)Math.Clamp(length, 4096, XlStreamBufferSize);
+    }
+
+    private async Task<XlErasureWriteResult?> TryWriteErasureCodedShardsFromMemoryAsync(
+        string bucketName,
+        string objectId,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken)
+    {
+        var dataShards = Math.Max(1, _options.ErasureDataShards);
+        var parityShards = Math.Max(0, _options.ErasureParityShards);
+        var totalShards = dataShards + parityShards;
+        if (dataShards <= 1 || parityShards <= 0)
+        {
+            return null;
+        }
+
+        var contentLength = payload.Length;
+        var shardLength = (int)CalculateErasureShardLength(contentLength, dataShards);
+        var targets = await TryPlanErasureShardTargetsAsync(
+                bucketName,
+                objectId,
+                totalShards,
+                shardLength,
+                cancellationToken)
+            ?? PlanLocalErasureShardTargets(bucketName, objectId, totalShards);
+        if (targets.Count < totalShards)
+        {
+            return null;
+        }
+
+        var shardBuffers = new byte[totalShards][];
+        var prepared = new PreparedShard?[totalShards];
+        try
+        {
+            var sourceSpan = payload.Span;
+            var sourceOffset = 0;
+            for (var dataIndex = 0; dataIndex < dataShards; dataIndex++)
+            {
+                if (shardLength == 0)
+                {
+                    shardBuffers[dataIndex] = [];
+                    continue;
+                }
+
+                var buf = ArrayPool<byte>.Shared.Rent(shardLength);
+                shardBuffers[dataIndex] = buf;
+                var remaining = contentLength - sourceOffset;
+                var toCopy = Math.Min(shardLength, Math.Max(0, remaining));
+                if (toCopy > 0)
+                {
+                    sourceSpan.Slice(sourceOffset, toCopy).CopyTo(buf.AsSpan(0, toCopy));
+                    sourceOffset += toCopy;
+                }
+
+                if (toCopy < shardLength)
+                {
+                    buf.AsSpan(toCopy, shardLength - toCopy).Clear();
+                }
+            }
+
+            for (var parityIndex = 0; parityIndex < parityShards; parityIndex++)
+            {
+                var shardIdx = dataShards + parityIndex;
+                if (shardLength == 0)
+                {
+                    shardBuffers[shardIdx] = [];
+                    continue;
+                }
+
+                var parityBuf = ArrayPool<byte>.Shared.Rent(shardLength);
+                shardBuffers[shardIdx] = parityBuf;
+                parityBuf.AsSpan(0, shardLength).Clear();
+                for (var dataIndex = 0; dataIndex < dataShards; dataIndex++)
+                {
+                    XorMultiply(
+                        parityBuf.AsSpan(0, shardLength),
+                        shardBuffers[dataIndex].AsSpan(0, shardLength),
+                        ParityCoefficient(parityIndex, dataIndex));
+                }
+            }
+
+            var writeIndices = Enumerable.Range(0, totalShards);
+            await Parallel.ForEachAsync(
+                writeIndices,
+                new ParallelOptions
+                {
+                    CancellationToken = cancellationToken,
+                    MaxDegreeOfParallelism = ShardTransferMaxConcurrency
+                },
+                async (shardIndex, token) =>
+                {
+                    var target = targets[shardIndex];
+                    var relative = ObjectShardRelativePath(bucketName, objectId, shardIndex);
+                    var data = shardBuffers[shardIndex].AsMemory(0, shardLength);
+                    var checksum = ComputeSha256Hex(data.Span);
+                    var manifest = new XlShardManifest(target.DiskId, shardIndex, relative, shardLength, checksum);
+                    switch (target)
+                    {
+                        case LocalShardTarget local:
+                        {
+                            var localPath = Path.Combine(local.Disk.RootPath, relative);
+                            try
+                            {
+                                Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+                                await WriteAllBytesCreateNewAsync(localPath, data, token);
+                                prepared[shardIndex] = new PreparedShard(target, manifest, localPath);
+                            }
+                            catch
+                            {
+                                DeleteFileQuietly(localPath);
+                                throw;
+                            }
+
+                            break;
+                        }
+                        case RemoteShardTarget remote:
+                        {
+                            var ps = new PreparedShard(target, manifest, string.Empty);
+                            try
+                            {
+                                using var stream = new MemoryStream(shardBuffers[shardIndex], 0, shardLength, writable: false);
+                                await _shardTransport.WriteShardAsync(
+                                    remote.Node,
+                                    remote.DiskId,
+                                    relative,
+                                    stream,
+                                    shardLength,
+                                    checksum,
+                                    token);
+                                ps.RemoteUploaded = true;
+                            }
+                            catch when (!token.IsCancellationRequested)
+                            {
+                            }
+
+                            prepared[shardIndex] = ps;
+                            break;
+                        }
+                        case null:
+                            throw new InvalidOperationException("ShardWriteTarget has no value.");
+                    }
+                });
+
+            var preparedList = prepared.Where(static s => s is not null).Cast<PreparedShard>().ToList();
+            var committedShards = preparedList.Where(IsPreparedShardCommitted).ToArray();
+            if (committedShards.Length < ErasureWriteQuorum(dataShards, parityShards)
+                || !CanRecoverErasureData(dataShards, committedShards.Select(shard => shard.Manifest.SetIndex)))
+            {
+                await DeletePreparedShardsQuietlyAsync(preparedList, cancellationToken);
+                throw new MeansException(MeansErrorCodes.SlowDown, "Insufficient EC shard write quorum.", 503);
+            }
+
+            var created = preparedList
+                .Select(shard => shard.Manifest)
+                .OrderBy(shard => shard.SetIndex)
+                .ToArray();
+
+            return new XlErasureWriteResult(
+                new XlErasureInfo(
+                    XlStorageLayout.ReedSolomonAlgorithm,
+                    dataShards,
+                    parityShards,
+                    ErasureCellSizeBytes,
+                    ErasureWriteQuorum(dataShards, parityShards),
+                    dataShards),
+                created,
+                preparedList.Count(shard => !IsPreparedShardCommitted(shard)));
+        }
+        catch
+        {
+            var toDelete = prepared.Where(static s => s is not null).Cast<PreparedShard>().ToList();
+            if (toDelete.Count > 0)
+            {
+                await DeletePreparedShardsQuietlyAsync(toDelete, CancellationToken.None);
+            }
+
+            throw;
+        }
+        finally
+        {
+            for (var i = 0; i < shardBuffers.Length; i++)
+            {
+                if (shardBuffers[i] is { Length: > 0 } rented)
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+    }
+
+    private async Task<IReadOnlyList<XlShardManifest>> WriteFullCopyShardsFromMemoryAsync(
+        string bucketName,
+        string objectKey,
+        string? versionId,
+        ReadOnlyMemory<byte> payload,
+        Func<int, string> relativePathFactory,
+        string checksum,
+        string quorumErrorMessage,
+        CancellationToken cancellationToken)
+    {
+        var length = payload.Length;
+        var targets = await TryPlanFullCopyTargetsAsync(
+                bucketName,
+                objectKey,
+                versionId,
+                length,
+                cancellationToken)
+            ?? PlanLocalFullCopyTargets();
+        if (targets.Count < WriteQuorum)
+        {
+            throw new MeansException(MeansErrorCodes.SlowDown, quorumErrorMessage, 503);
+        }
+
+        var shards = new ConcurrentBag<XlShardManifest>();
+        await Parallel.ForEachAsync(
+            targets,
+            new ParallelOptions
+            {
+                CancellationToken = cancellationToken,
+                MaxDegreeOfParallelism = ShardTransferMaxConcurrency
+            },
+            async (target, token) =>
+            {
+                var relative = relativePathFactory(target.SetIndex);
+                var shard = new XlShardManifest(target.DiskId, target.SetIndex, relative, length, checksum);
+                try
+                {
+                    switch (target)
+                    {
+                        case LocalFullCopyTarget local:
+                        {
+                            var path = Path.Combine(local.Disk.RootPath, relative);
+                            try
+                            {
+                                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                                await WriteAllBytesCreateNewAsync(path, payload, token);
+                            }
+                            catch
+                            {
+                                DeleteFileQuietly(path);
+                                throw;
+                            }
+
+                            break;
+                        }
+                        case RemoteFullCopyTarget remote:
+                        {
+                            if (MemoryMarshal.TryGetArray(payload, out var segment) && segment.Array is not null)
+                            {
+                                using var source = new MemoryStream(segment.Array, segment.Offset, segment.Count, writable: false);
+                                await _shardTransport.WriteShardAsync(
+                                    remote.Node,
+                                    remote.DiskId,
+                                    relative,
+                                    source,
+                                    length,
+                                    checksum,
+                                    token);
+                            }
+                            else
+                            {
+                                using var source = new MemoryStream(payload.ToArray(), writable: false);
+                                await _shardTransport.WriteShardAsync(
+                                    remote.Node,
+                                    remote.DiskId,
+                                    relative,
+                                    source,
+                                    length,
+                                    checksum,
+                                    token);
+                            }
+
+                            break;
+                        }
+                        case null:
+                            throw new InvalidOperationException("FullCopyWriteTarget has no value.");
+                    }
+
+                    shards.Add(shard);
+                }
+                catch when (!token.IsCancellationRequested)
+                {
+                }
+            });
+
+        var committed = shards.OrderBy(shard => shard.SetIndex).ToArray();
+        if (committed.Length >= WriteQuorum)
+        {
+            return committed;
+        }
+
+        await DeleteShardCopiesQuietlyAsync(committed, CancellationToken.None);
+        throw new MeansException(MeansErrorCodes.SlowDown, quorumErrorMessage, 503);
+    }
+
+    private static string ComputeSha256Hex(ReadOnlySpan<byte> data)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(data, hash);
+        return Convert.ToHexStringLower(hash);
+    }
+
+    private static async Task WriteAllBytesCreateNewAsync(string path, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
+    {
+        using var handle = File.OpenHandle(
+            path,
+            FileMode.CreateNew,
+            FileAccess.Write,
+            FileShare.None,
+            FileOptions.Asynchronous | FileOptions.SequentialScan,
+            preallocationSize: data.Length);
+        if (data.Length > 0)
+        {
+            await RandomAccess.WriteAsync(handle, data, 0, cancellationToken);
+        }
+    }
+
+    private static async Task<bool> ReadExactFromFileAsync(string path, Memory<byte> destination, CancellationToken cancellationToken)
+    {
+        if (destination.Length == 0)
+        {
+            return true;
+        }
+
+        using var handle = File.OpenHandle(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        long offset = 0;
+        while (offset < destination.Length)
+        {
+            var read = await RandomAccess.ReadAsync(handle, destination[(int)offset..], offset, cancellationToken);
+            if (read <= 0)
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return true;
+    }
 
     private async Task<XlErasureWriteResult?> TryWriteErasureCodedShardsAsync(
         string bucketName,
@@ -43,7 +398,7 @@ public sealed partial class XlFsStore
             return null;
         }
 
-        var prepared = new List<PreparedShard>(totalShards);
+        List<PreparedShard> prepared = [with(capacity: totalShards)];
         try
         {
             await WriteErasureDataShardsAsync(
@@ -91,7 +446,7 @@ public sealed partial class XlFsStore
 
         return new XlErasureWriteResult(
             new XlErasureInfo(
-                ReedSolomonAlgorithm,
+                XlStorageLayout.ReedSolomonAlgorithm,
                 dataShards,
                 parityShards,
                 ErasureCellSizeBytes,
@@ -123,9 +478,12 @@ public sealed partial class XlFsStore
             {
                 var target = targets[shardIndex];
                 var relative = ObjectShardRelativePath(bucketName, objectId, shardIndex);
-                var localPath = target.LocalDisk is { } disk
-                    ? Path.Combine(disk.RootPath, relative)
-                    : RemoteShardStagingPath(objectId, shardIndex);
+                var localPath = target switch
+                {
+                    LocalShardTarget local => Path.Combine(local.Disk.RootPath, relative),
+                    RemoteShardTarget => RemoteShardStagingPath(objectId, shardIndex),
+                    null => throw new InvalidOperationException("ShardWriteTarget has no value.")
+                };
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
@@ -171,8 +529,7 @@ public sealed partial class XlFsStore
                             relative,
                             shardLength,
                             Convert.ToHexString(sha256.Hash ?? []).ToLowerInvariant()),
-                        localPath,
-                        target.LocalDisk is null));
+                        localPath));
                 }
                 catch
                 {
@@ -200,10 +557,10 @@ public sealed partial class XlFsStore
         var bufferSize = ErasureBufferSize;
         var parityBuffers = targets.Select(_ => ArrayPool<byte>.Shared.Rent(bufferSize)).ToArray();
         var readBuffer = ArrayPool<byte>.Shared.Rent(bufferSize);
-        var dataStreams = new List<FileStream>(dataShards.Count);
-        var parityStreams = new List<FileStream>(targets.Count);
-        var parityHashes = new List<SHA256>(targets.Count);
-        var parityPrepared = new List<PreparedShard>(targets.Count);
+        List<FileStream> dataStreams = [with(capacity: dataShards.Count)];
+        List<FileStream> parityStreams = [with(capacity: targets.Count)];
+        List<SHA256> parityHashes = [with(capacity: targets.Count)];
+        List<PreparedShard> parityPrepared = [with(capacity: targets.Count)];
         var completed = false;
         try
         {
@@ -223,9 +580,12 @@ public sealed partial class XlFsStore
                 var target = targets[parityIndex];
                 var shardIndex = dataShards.Count + parityIndex;
                 var relative = ObjectShardRelativePath(bucketName, objectId, shardIndex);
-                var localPath = target.LocalDisk is { } disk
-                    ? Path.Combine(disk.RootPath, relative)
-                    : RemoteShardStagingPath(objectId, shardIndex);
+                var localPath = target switch
+                {
+                    LocalShardTarget local => Path.Combine(local.Disk.RootPath, relative),
+                    RemoteShardTarget => RemoteShardStagingPath(objectId, shardIndex),
+                    null => throw new InvalidOperationException("ShardWriteTarget has no value.")
+                };
                 Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
                 parityStreams.Add(new FileStream(localPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan));
                 parityHashes.Add(SHA256.Create());
@@ -237,9 +597,8 @@ public sealed partial class XlFsStore
                         relative,
                         shardLength,
                         string.Empty),
-                    localPath,
-                    target.LocalDisk is null));
-                }
+                    localPath));
+            }
 
             var remaining = shardLength;
             while (remaining > 0)
@@ -337,8 +696,8 @@ public sealed partial class XlFsStore
                     shardLength),
                 topology);
             var nodesById = topology.Nodes.ToDictionary(node => node.NodeId, StringComparer.Ordinal);
-            var selectedDisks = new HashSet<string>(StringComparer.Ordinal);
-            var targets = new List<ShardWriteTarget>(totalShards);
+            HashSet<string> selectedDisks = [with(comparer: StringComparer.Ordinal)];
+            List<ShardWriteTarget> targets = [with(capacity: totalShards)];
             foreach (var replica in plan.Replicas.OrderBy(replica => replica.ReplicaIndex))
             {
                 if (!selectedDisks.Add(replica.DiskId))
@@ -346,7 +705,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks.FirstOrDefault(disk => string.Equals(disk.DiskId, replica.DiskId, StringComparison.Ordinal));
+                var localDisk = _disks[replica.DiskId];
                 if (localDisk is not null)
                 {
                     if (!localDisk.Online)
@@ -354,7 +713,7 @@ public sealed partial class XlFsStore
                         return null;
                     }
 
-                    targets.Add(new ShardWriteTarget(replica.DiskId, localDisk, null));
+                    targets.Add(new LocalShardTarget(replica.DiskId, localDisk));
                     continue;
                 }
 
@@ -373,7 +732,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                targets.Add(new ShardWriteTarget(replica.DiskId, null, node));
+                targets.Add(new RemoteShardTarget(replica.DiskId, node));
             }
 
             return targets.Count == totalShards ? targets : null;
@@ -394,7 +753,7 @@ public sealed partial class XlFsStore
             .OrderBy(disk => ErasureDiskScore(bucketName, objectId, disk), StringComparer.Ordinal)
             .ThenBy(disk => disk.SetIndex)
             .Take(totalShards)
-            .Select(disk => new ShardWriteTarget(disk.DiskId, disk, null))
+            .Select(disk => (ShardWriteTarget)new LocalShardTarget(disk.DiskId, disk))
             .ToArray();
     }
 
@@ -402,9 +761,15 @@ public sealed partial class XlFsStore
         IReadOnlyList<PreparedShard> prepared,
         CancellationToken cancellationToken)
     {
-        var remoteShards = prepared
-            .Where(shard => shard.Target.RemoteNode is not null)
-            .ToArray();
+        List<(PreparedShard Shard, RemoteShardTarget Remote)> remoteShards = [with(capacity: prepared.Count)];
+        foreach (var shard in prepared)
+        {
+            if (shard.Target is RemoteShardTarget remote)
+            {
+                remoteShards.Add((shard, remote));
+            }
+        }
+
         await Parallel.ForEachAsync(
             remoteShards,
             new ParallelOptions
@@ -412,8 +777,9 @@ public sealed partial class XlFsStore
                 CancellationToken = cancellationToken,
                 MaxDegreeOfParallelism = ShardTransferMaxConcurrency
             },
-            async (shard, token) =>
+            async (item, token) =>
             {
+                var (shard, remote) = item;
                 try
                 {
                     await using var content = new FileStream(
@@ -424,8 +790,8 @@ public sealed partial class XlFsStore
                         XlStreamBufferSize,
                         FileOptions.Asynchronous | FileOptions.SequentialScan);
                     await _shardTransport.WriteShardAsync(
-                        shard.Target.RemoteNode!,
-                        shard.Target.DiskId,
+                        remote.Node,
+                        remote.DiskId,
                         shard.Manifest.RelativePath,
                         content,
                         shard.Manifest.Size,
@@ -446,25 +812,25 @@ public sealed partial class XlFsStore
         foreach (var shard in prepared)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (shard.Target.LocalDisk is not null)
+            switch (shard.Target)
             {
-                DeleteFileQuietly(shard.LocalPath);
-                continue;
-            }
+                case LocalShardTarget:
+                    DeleteFileQuietly(shard.LocalPath);
+                    break;
+                case RemoteShardTarget remote when shard.RemoteUploaded:
+                    try
+                    {
+                        await _shardTransport.DeleteShardAsync(
+                            remote.Node,
+                            remote.DiskId,
+                            shard.Manifest.RelativePath,
+                            CancellationToken.None);
+                    }
+                    catch
+                    {
+                    }
 
-            if (shard.RemoteUploaded && shard.Target.RemoteNode is not null)
-            {
-                try
-                {
-                    await _shardTransport.DeleteShardAsync(
-                        shard.Target.RemoteNode,
-                        shard.Target.DiskId,
-                        shard.Manifest.RelativePath,
-                        CancellationToken.None);
-                }
-                catch
-                {
-                }
+                    break;
             }
         }
     }
@@ -514,38 +880,41 @@ public sealed partial class XlFsStore
                 var shard = new XlShardManifest(target.DiskId, target.SetIndex, relative, length, checksum);
                 try
                 {
-                    if (target.LocalDisk is { } disk)
+                    switch (target)
                     {
-                        var path = Path.Combine(disk.RootPath, relative);
-                        try
+                        case LocalFullCopyTarget local:
                         {
-                            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                            await source.CopyToAsync(output, XlStreamBufferSize, token);
-                        }
-                        catch
-                        {
-                            DeleteFileQuietly(path);
-                            throw;
-                        }
-                    }
-                    else
-                    {
-                        if (target.RemoteNode is null)
-                        {
-                            throw new MeansException(MeansErrorCodes.InvalidRequest, "Remote full-copy target is not online.", 503);
-                        }
+                            var path = Path.Combine(local.Disk.RootPath, relative);
+                            try
+                            {
+                                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                                await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                                await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                                await source.CopyToAsync(output, XlStreamBufferSize, token);
+                            }
+                            catch
+                            {
+                                DeleteFileQuietly(path);
+                                throw;
+                            }
 
-                        await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                        await _shardTransport.WriteShardAsync(
-                            target.RemoteNode,
-                            target.DiskId,
-                            relative,
-                            source,
-                            length,
-                            checksum,
-                            token);
+                            break;
+                        }
+                        case RemoteFullCopyTarget remote:
+                        {
+                            await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                            await _shardTransport.WriteShardAsync(
+                                remote.Node,
+                                remote.DiskId,
+                                relative,
+                                source,
+                                length,
+                                checksum,
+                                token);
+                            break;
+                        }
+                        case null:
+                            throw new InvalidOperationException("FullCopyWriteTarget has no value.");
                     }
 
                     shards.Add(shard);
@@ -615,8 +984,8 @@ public sealed partial class XlFsStore
                     contentLength),
                 topology);
             var nodesById = topology.Nodes.ToDictionary(node => node.NodeId, StringComparer.Ordinal);
-            var selectedDisks = new HashSet<string>(StringComparer.Ordinal);
-            var targets = new List<FullCopyWriteTarget>(desiredReplicas);
+            HashSet<string> selectedDisks = [with(comparer: StringComparer.Ordinal)];
+            List<FullCopyWriteTarget> targets = [with(capacity: desiredReplicas)];
             foreach (var replica in plan.Replicas.OrderBy(replica => replica.ReplicaIndex))
             {
                 if (!selectedDisks.Add(replica.DiskId))
@@ -624,7 +993,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks.FirstOrDefault(disk => string.Equals(disk.DiskId, replica.DiskId, StringComparison.Ordinal));
+                var localDisk = _disks[replica.DiskId];
                 if (localDisk is not null)
                 {
                     if (!localDisk.Online)
@@ -632,7 +1001,7 @@ public sealed partial class XlFsStore
                         return null;
                     }
 
-                    targets.Add(new FullCopyWriteTarget(replica.DiskId, replica.ReplicaIndex, localDisk, null));
+                    targets.Add(new LocalFullCopyTarget(replica.DiskId, replica.ReplicaIndex, localDisk));
                     continue;
                 }
 
@@ -650,7 +1019,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                targets.Add(new FullCopyWriteTarget(replica.DiskId, replica.ReplicaIndex, null, node));
+                targets.Add(new RemoteFullCopyTarget(replica.DiskId, replica.ReplicaIndex, node));
             }
 
             return targets.Count == desiredReplicas ? targets : null;
@@ -665,7 +1034,7 @@ public sealed partial class XlFsStore
     {
         return _disks
             .Where(disk => disk.Online)
-            .Select(disk => new FullCopyWriteTarget(disk.DiskId, disk.SetIndex, disk, null))
+            .Select(disk => (FullCopyWriteTarget)new LocalFullCopyTarget(disk.DiskId, disk.SetIndex, disk))
             .ToArray();
     }
 
@@ -674,6 +1043,13 @@ public sealed partial class XlFsStore
         XlObjectManifest manifest,
         CancellationToken cancellationToken)
     {
+        // Fast path: when all data shards are local and healthy, serve directly from memory (<= 2 MiB)
+        // or via a zero-temp-file composite shard stream (> 2 MiB), completely eliminating .ec.read.tmp I/O.
+        if (await TryOpenHealthyLocalErasureObjectAsync(manifest, cancellationToken) is { } directStream)
+        {
+            return directStream;
+        }
+
         Directory.CreateDirectory(Path.GetDirectoryName(TempPath("probe.tmp"))!);
         var tempPath = TempPath(Guid.NewGuid().ToString("N") + ".ec.read.tmp");
         try
@@ -692,7 +1068,7 @@ public sealed partial class XlFsStore
                 FileMode.Open,
                 FileAccess.Read,
                 FileShare.Read,
-                XlStreamBufferSize,
+                AdaptiveBufferSize(info.ContentLength),
                 FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose);
         }
         catch
@@ -700,6 +1076,170 @@ public sealed partial class XlFsStore
             DeleteFileQuietly(tempPath);
             throw;
         }
+    }
+
+    private async Task<Stream?> TryOpenHealthyLocalErasureObjectAsync(
+        XlObjectManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        var dataShards = manifest.Erasure.DataShards;
+        if (dataShards <= 0 || manifest.Parts.Count == 0)
+        {
+            return null;
+        }
+
+        var orderedParts = manifest.Parts.Count == 1
+            ? manifest.Parts
+            : manifest.Parts.OrderBy(part => part.PartNumber).ToArray();
+        long totalStoredBytes = 0;
+        foreach (var part in orderedParts)
+        {
+            totalStoredBytes += part.Size;
+        }
+
+        if (totalStoredBytes == 0)
+        {
+            foreach (var part in orderedParts)
+            {
+                for (var dataIndex = 0; dataIndex < dataShards; dataIndex++)
+                {
+                    XlShardManifest? shard = null;
+                    foreach (var candidate in part.Shards)
+                    {
+                        if (candidate.SetIndex == dataIndex)
+                        {
+                            shard = candidate;
+                            break;
+                        }
+                    }
+
+                    if (shard is null || _disks[shard.DiskId] is not { } disk)
+                    {
+                        return null;
+                    }
+
+                    var fileInfo = new FileInfo(Path.Combine(disk.RootPath, shard.RelativePath));
+                    if (!fileInfo.Exists || fileInfo.Length != shard.Size)
+                    {
+                        return null;
+                    }
+                }
+            }
+
+            return new MemoryStream([], 0, 0, writable: false, publiclyVisible: true);
+        }
+
+        List<(XlShardManifest Shard, string LocalPath, long ShardLength, long BytesToCopy)> resolvedShards =
+            [with(capacity: orderedParts.Count * dataShards)];
+
+        foreach (var part in orderedParts)
+        {
+            var shardLength = CalculateErasureShardLength(part.Size, dataShards);
+            var remainingPartBytes = part.Size;
+            // Find data shards 0 .. dataShards - 1 directly without allocating a dictionary.
+            for (var dataIndex = 0; dataIndex < dataShards; dataIndex++)
+            {
+                XlShardManifest? shard = null;
+                foreach (var candidate in part.Shards)
+                {
+                    if (candidate.SetIndex == dataIndex)
+                    {
+                        shard = candidate;
+                        break;
+                    }
+                }
+
+                if (shard is null)
+                {
+                    return null;
+                }
+
+                var disk = _disks[shard.DiskId];
+                if (disk is null)
+                {
+                    return null;
+                }
+
+                var path = Path.Combine(disk.RootPath, shard.RelativePath);
+                var fileInfo = new FileInfo(path);
+                if (!fileInfo.Exists || fileInfo.Length != shard.Size)
+                {
+                    return null;
+                }
+
+                var bytesToCopy = Math.Min(shardLength, remainingPartBytes);
+                remainingPartBytes -= bytesToCopy;
+                resolvedShards.Add((shard, path, shardLength, bytesToCopy));
+            }
+        }
+
+        if (totalStoredBytes <= InMemoryObjectThresholdBytes)
+        {
+            var output = new byte[totalStoredBytes];
+            var outputOffset = 0;
+            foreach (var (shard, localPath, shardLength, bytesToCopy) in resolvedShards)
+            {
+                if (_options.VerifyChecksumOnRead)
+                {
+                    var shardLen = (int)shardLength;
+                    var verifyBuffer = shardLen > 0 ? ArrayPool<byte>.Shared.Rent(shardLen) : [];
+                    try
+                    {
+                        if (!await ReadExactFromFileAsync(localPath, verifyBuffer.AsMemory(0, shardLen), cancellationToken))
+                        {
+                            return null;
+                        }
+
+                        var actualHash = ComputeSha256Hex(verifyBuffer.AsSpan(0, shardLen));
+                        if (!string.Equals(actualHash, shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return null;
+                        }
+
+                        if (bytesToCopy > 0)
+                        {
+                            verifyBuffer.AsSpan(0, (int)bytesToCopy).CopyTo(output.AsSpan(outputOffset, (int)bytesToCopy));
+                            outputOffset += (int)bytesToCopy;
+                        }
+                    }
+                    finally
+                    {
+                        if (verifyBuffer.Length > 0)
+                        {
+                            ArrayPool<byte>.Shared.Return(verifyBuffer);
+                        }
+                    }
+                }
+                else if (bytesToCopy > 0)
+                {
+                    if (!await ReadExactFromFileAsync(localPath, output.AsMemory(outputOffset, (int)bytesToCopy), cancellationToken))
+                    {
+                        return null;
+                    }
+
+                    outputOffset += (int)bytesToCopy;
+                }
+            }
+
+            return new MemoryStream(output, 0, output.Length, writable: false, publiclyVisible: true);
+        }
+
+        List<ShardReadSegment> segments = [with(capacity: resolvedShards.Count)];
+        foreach (var (shard, localPath, _, bytesToCopy) in resolvedShards)
+        {
+            if (_options.VerifyChecksumOnRead
+                && !string.Equals(await ComputeFileSha256Async(localPath, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            if (bytesToCopy > 0)
+            {
+                segments.Add(new ShardReadSegment(localPath, bytesToCopy));
+            }
+        }
+
+        return new XlCompositeReadStream(segments);
     }
 
     private async Task<Stream> OpenEncryptedErasureCodedMultipartObjectAsync(
@@ -816,7 +1356,7 @@ public sealed partial class XlFsStore
         var shardLength = CalculateErasureShardLength(part.Size, dataShards);
         var allShards = part.Shards.ToDictionary(shard => shard.SetIndex);
         var dataShardPaths = new string?[dataShards];
-        var temporaryShardPaths = new List<string>();
+        List<string> temporaryShardPaths = [];
         var detectedLoss = false;
         try
         {
@@ -828,25 +1368,21 @@ public sealed partial class XlFsStore
                     continue;
                 }
 
-                var resolved = await TryResolveReadableShardPathAsync(shard, cancellationToken);
-                if (resolved.DeleteOnDispose && resolved.Path is not null)
+                switch (await TryResolveReadableShardPathAsync(shard, cancellationToken))
                 {
-                    temporaryShardPaths.Add(resolved.Path);
+                    case LocalShardPath local:
+                        dataShardPaths[dataIndex] = local.Path;
+                        break;
+                    case TempShardPath temp:
+                        temporaryShardPaths.Add(temp.Path);
+                        dataShardPaths[dataIndex] = temp.Path;
+                        break;
+                    case CorruptShardPath:
+                    case MissingShardPath:
+                    case null:
+                        detectedLoss = true;
+                        break;
                 }
-
-                if (resolved.ChecksumMismatch)
-                {
-                    detectedLoss = true;
-                    continue;
-                }
-
-                if (resolved.Path is null)
-                {
-                    detectedLoss = true;
-                    continue;
-                }
-
-                dataShardPaths[dataIndex] = resolved.Path;
             }
 
             IReadOnlyList<ResolvedErasureShard> availableShards;
@@ -854,15 +1390,20 @@ public sealed partial class XlFsStore
             if (dataShardPaths.All(path => path is not null))
             {
                 availableShards = dataShardPaths
-                    .Select((path, index) => new ResolvedErasureShard(index, path!, false))
+                    .Select((path, index) => new ResolvedErasureShard(index, new LocalShardFile(path!)))
                     .ToArray();
             }
             else
             {
                 availableShards = await SelectAvailableErasureShardsAsync(manifest.Erasure, allShards, cancellationToken);
-                temporaryShardPaths.AddRange(availableShards
-                    .Where(shard => shard.DeleteOnDispose)
-                    .Select(shard => shard.Path));
+                foreach (var availableShard in availableShards)
+                {
+                    if (availableShard.Location is TempShardFile temp)
+                    {
+                        temporaryShardPaths.Add(temp.Path);
+                    }
+                }
+
                 if (availableShards.Count < dataShards)
                 {
                     await QueueHealAsync(info, "ErasureReadQuorumLost", cancellationToken);
@@ -914,7 +1455,7 @@ public sealed partial class XlFsStore
         IReadOnlyDictionary<int, XlShardManifest> allShards,
         CancellationToken cancellationToken)
     {
-        var available = new List<ResolvedErasureShard>(erasure.DataShards);
+        List<ResolvedErasureShard> available = [with(capacity: erasure.DataShards)];
         for (var shardIndex = 0; shardIndex < erasure.DataShards + erasure.ParityShards; shardIndex++)
         {
             if (available.Count == erasure.DataShards)
@@ -927,13 +1468,19 @@ public sealed partial class XlFsStore
                 continue;
             }
 
-            var resolved = await TryResolveReadableShardPathAsync(shard, cancellationToken);
-            if (resolved.Path is null || resolved.ChecksumMismatch)
+            switch (await TryResolveReadableShardPathAsync(shard, cancellationToken))
             {
-                continue;
+                case LocalShardPath local:
+                    available.Add(new ResolvedErasureShard(shardIndex, new LocalShardFile(local.Path)));
+                    break;
+                case TempShardPath temp:
+                    available.Add(new ResolvedErasureShard(shardIndex, new TempShardFile(temp.Path)));
+                    break;
+                case MissingShardPath:
+                case CorruptShardPath:
+                case null:
+                    break;
             }
-
-            available.Add(new ResolvedErasureShard(shardIndex, resolved.Path, resolved.DeleteOnDispose));
         }
 
         return available;
@@ -979,12 +1526,12 @@ public sealed partial class XlFsStore
     {
         var outputBuffer = ArrayPool<byte>.Shared.Rent(ErasureBufferSize);
         var readBuffers = availableShards.Select(_ => ArrayPool<byte>.Shared.Rent(ErasureBufferSize)).ToArray();
-        var streams = new List<FileStream>(availableShards.Count);
+        List<FileStream> streams = [with(capacity: availableShards.Count)];
         try
         {
             foreach (var shard in availableShards)
             {
-                streams.Add(new FileStream(shard.Path, FileMode.Open, FileAccess.Read, FileShare.Read, ErasureBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan));
+                streams.Add(new FileStream(shard.Location.Path, FileMode.Open, FileAccess.Read, FileShare.Read, ErasureBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan));
             }
 
             var remainingShard = shardLength;
@@ -1029,16 +1576,17 @@ public sealed partial class XlFsStore
         string objectId,
         XlObjectManifest manifest,
         IReadOnlyList<XlShardManifest> shards,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool isNewObject = false)
     {
-        var json = JsonSerializer.Serialize(manifest, XlJsonContext.Default.XlObjectManifest);
-        var jsonBytes = Encoding.UTF8.GetBytes(json);
-        var checksum = Convert.ToHexString(SHA256.HashData(jsonBytes)).ToLowerInvariant();
+        _manifestCache.TryRemove(objectId, out _);
+        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(manifest, XlJsonContext.Default.XlObjectManifest);
+        var checksum = ComputeSha256Hex(jsonBytes);
         var manifestTargets = shards
             .GroupBy(shard => shard.DiskId, StringComparer.Ordinal)
             .Select(group => group.OrderBy(shard => shard.SetIndex).First())
             .ToList();
-        if (manifestTargets.All(shard => _disks.All(disk => !string.Equals(disk.DiskId, shard.DiskId, StringComparison.Ordinal)))
+        if (manifestTargets.All(shard => _disks[shard.DiskId] is null)
             && _disks.FirstOrDefault(disk => disk.Online) is { } localDisk)
         {
             manifestTargets.Add(new XlShardManifest(
@@ -1049,6 +1597,7 @@ public sealed partial class XlFsStore
                 checksum));
         }
 
+        var manifestRelativePath = ObjectManifestRelativePath(bucketName, objectId);
         var writtenCopies = new ConcurrentBag<XlShardManifest>();
         await Parallel.ForEachAsync(
             manifestTargets,
@@ -1061,14 +1610,22 @@ public sealed partial class XlFsStore
             {
                 try
                 {
-                    var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+                    var disk = _disks[shard.DiskId];
                     if (disk is not null)
                     {
-                        var manifestPath = Path.Combine(disk.RootPath, ObjectManifestRelativePath(bucketName, objectId));
+                        var manifestPath = Path.Combine(disk.RootPath, manifestRelativePath);
                         Directory.CreateDirectory(Path.GetDirectoryName(manifestPath)!);
-                        var tempManifestPath = manifestPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                        await File.WriteAllBytesAsync(tempManifestPath, jsonBytes, token);
-                        File.Move(tempManifestPath, manifestPath, overwrite: true);
+                        if (isNewObject)
+                        {
+                            await WriteAllBytesCreateNewAsync(manifestPath, jsonBytes, token);
+                        }
+                        else
+                        {
+                            var tempManifestPath = manifestPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                            await File.WriteAllBytesAsync(tempManifestPath, jsonBytes, token);
+                            File.Move(tempManifestPath, manifestPath, overwrite: true);
+                        }
+
                         writtenCopies.Add(shard);
                         return;
                     }
@@ -1084,7 +1641,7 @@ public sealed partial class XlFsStore
                     await _shardTransport.WriteManifestAsync(
                         node,
                         shard.DiskId,
-                        ObjectManifestRelativePath(bucketName, objectId),
+                        manifestRelativePath,
                         content,
                         jsonBytes.Length,
                         checksum,
@@ -1103,11 +1660,6 @@ public sealed partial class XlFsStore
         }
     }
 
-    private static bool IsReedSolomonErasure(XlObjectManifest manifest)
-    {
-        return string.Equals(manifest.Erasure.Algorithm, ReedSolomonAlgorithm, StringComparison.Ordinal);
-    }
-
     private int ErasureCellSizeBytes => 128 * 1024;
 
     private static int ErasureBufferSize => 1024 * 1024;
@@ -1123,7 +1675,7 @@ public sealed partial class XlFsStore
             .Distinct()
             .OrderBy(index => index)
             .Take(dataShards)
-            .Select(index => new ResolvedErasureShard(index, string.Empty, false))
+            .Select(index => new ResolvedErasureShard(index, new LocalShardFile(string.Empty)))
             .ToArray();
         if (available.Length < dataShards)
         {
@@ -1143,7 +1695,7 @@ public sealed partial class XlFsStore
 
     private static bool IsPreparedShardCommitted(PreparedShard shard)
     {
-        return shard.Target.LocalDisk is not null || shard.RemoteUploaded;
+        return shard.Target is LocalShardTarget || shard.RemoteUploaded;
     }
 
     private static long CalculateErasureShardLength(long contentLength, int dataShards)
@@ -1167,18 +1719,6 @@ public sealed partial class XlFsStore
         return TempPath(objectId + ".shard." + shardIndex.ToString("D2") + "." + Guid.NewGuid().ToString("N") + ".tmp");
     }
 
-    private void DeleteShardFilesQuietly(IReadOnlyList<XlShardManifest> shards)
-    {
-        foreach (var shard in shards)
-        {
-            var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
-            if (disk is not null)
-            {
-                DeleteFileQuietly(Path.Combine(disk.RootPath, shard.RelativePath));
-            }
-        }
-    }
-
     private async Task DeleteShardCopiesQuietlyAsync(
         IReadOnlyList<XlShardManifest> shards,
         CancellationToken cancellationToken)
@@ -1187,7 +1727,7 @@ public sealed partial class XlFsStore
         {
             try
             {
-                var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+                var disk = _disks[shard.DiskId];
                 if (disk is not null)
                 {
                     DeleteFileQuietly(Path.Combine(disk.RootPath, shard.RelativePath));
@@ -1325,25 +1865,111 @@ public sealed partial class XlFsStore
 
     private static void XorMultiply(byte[] target, byte[] source, byte coefficient, int length)
     {
-        if (coefficient == 0)
+        XorMultiply(target.AsSpan(0, length), source.AsSpan(0, length), coefficient);
+    }
+
+    private static void XorMultiply(Span<byte> target, ReadOnlySpan<byte> source, byte coefficient)
+    {
+        var length = target.Length;
+        if (coefficient == 0 || length == 0)
         {
             return;
         }
 
+        ref var dstRef = ref MemoryMarshal.GetReference(target);
+        ref var srcRef = ref MemoryMarshal.GetReference(source);
+        var index = 0;
+
         if (coefficient == 1)
         {
-            for (var index = 0; index < length; index++)
+            if (Vector128.IsHardwareAccelerated && length >= Vector128<byte>.Count)
             {
-                target[index] ^= source[index];
+                var limit = length - Vector128<byte>.Count;
+                for (; index <= limit; index += Vector128<byte>.Count)
+                {
+                    var srcVec = Vector128.LoadUnsafe(ref srcRef, (nuint)index);
+                    var dstVec = Vector128.LoadUnsafe(ref dstRef, (nuint)index);
+                    Vector128.StoreUnsafe(dstVec ^ srcVec, ref dstRef, (nuint)index);
+                }
+            }
+
+            for (; index < length; index++)
+            {
+                Unsafe.Add(ref dstRef, index) ^= Unsafe.Add(ref srcRef, index);
             }
 
             return;
         }
 
-        for (var index = 0; index < length; index++)
+        if (AdvSimd.Arm64.IsSupported && length >= Vector128<byte>.Count)
         {
-            target[index] ^= GfMultiply(source[index], coefficient);
+            var lowTable = GfMulLowTables[coefficient];
+            var highTable = GfMulHighTables[coefficient];
+            var lowMask = Vector128.Create((byte)0x0F);
+            var limit = length - Vector128<byte>.Count;
+            for (; index <= limit; index += Vector128<byte>.Count)
+            {
+                var srcVec = Vector128.LoadUnsafe(ref srcRef, (nuint)index);
+                var dstVec = Vector128.LoadUnsafe(ref dstRef, (nuint)index);
+                var lo = AdvSimd.Arm64.VectorTableLookup(lowTable, srcVec & lowMask);
+                var hi = AdvSimd.Arm64.VectorTableLookup(highTable, AdvSimd.ShiftRightLogical(srcVec, 4));
+                Vector128.StoreUnsafe(dstVec ^ lo ^ hi, ref dstRef, (nuint)index);
+            }
         }
+        else if (Ssse3.IsSupported && length >= Vector128<byte>.Count)
+        {
+            var lowTable = GfMulLowTables[coefficient];
+            var highTable = GfMulHighTables[coefficient];
+            var lowMask = Vector128.Create((byte)0x0F);
+            var limit = length - Vector128<byte>.Count;
+            for (; index <= limit; index += Vector128<byte>.Count)
+            {
+                var srcVec = Vector128.LoadUnsafe(ref srcRef, (nuint)index);
+                var dstVec = Vector128.LoadUnsafe(ref dstRef, (nuint)index);
+                var lo = Ssse3.Shuffle(lowTable, srcVec & lowMask);
+                var hi = Ssse3.Shuffle(highTable, Sse2.ShiftRightLogical(srcVec.AsUInt16(), 4).AsByte() & lowMask);
+                Vector128.StoreUnsafe(dstVec ^ lo ^ hi, ref dstRef, (nuint)index);
+            }
+        }
+
+        ref var mulRowRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(GfMulFlatTable), coefficient * 256);
+        for (; index < length; index++)
+        {
+            Unsafe.Add(ref dstRef, index) ^= Unsafe.Add(ref mulRowRef, Unsafe.Add(ref srcRef, index));
+        }
+    }
+
+    private static byte[] CreateGfMulFlatTable()
+    {
+        var table = new byte[256 * 256];
+        for (var coeff = 1; coeff < 256; coeff++)
+        {
+            var rowOffset = coeff * 256;
+            for (var val = 1; val < 256; val++)
+            {
+                table[rowOffset + val] = GfExp[GfLog[val] + GfLog[coeff]];
+            }
+        }
+
+        return table;
+    }
+
+    private static Vector128<byte>[] CreateGfNibbleTables(bool high)
+    {
+        var tables = new Vector128<byte>[256];
+        Span<byte> lane = stackalloc byte[16];
+        for (var coeff = 0; coeff < 256; coeff++)
+        {
+            for (var nibble = 0; nibble < 16; nibble++)
+            {
+                var value = (byte)(high ? (nibble << 4) : nibble);
+                lane[nibble] = GfMultiply(value, (byte)coeff);
+            }
+
+            tables[coeff] = Vector128.Create(lane);
+        }
+
+        return tables;
     }
 
     private static byte GfMultiply(byte left, byte right)
@@ -1394,55 +2020,62 @@ public sealed partial class XlFsStore
         XlShardManifest shard,
         CancellationToken cancellationToken)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+        var disk = _disks[shard.DiskId];
         if (disk is null)
         {
-            var remote = await TryDownloadRemoteShardToTempPathAsync(shard, cancellationToken);
-            if (remote.Path is null)
+            return await TryDownloadRemoteShardToTempPathAsync(shard, cancellationToken) switch
             {
-                return new ShardOpenResult(null, null, remote.ChecksumMismatch);
-            }
-
-            return new ShardOpenResult(
-                new FileStream(
-                    remote.Path,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    XlStreamBufferSize,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose),
-                remote.Path,
-                false);
+                TempShardPath temp => new OpenedShard(
+                    new FileStream(
+                        temp.Path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        XlStreamBufferSize,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan | FileOptions.DeleteOnClose),
+                    temp.Path),
+                LocalShardPath local => new OpenedShard(
+                    new FileStream(
+                        local.Path,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.Read,
+                        XlStreamBufferSize,
+                        FileOptions.Asynchronous | FileOptions.SequentialScan),
+                    local.Path),
+                CorruptShardPath => new CorruptShard(null),
+                MissingShardPath => new MissingShard(null),
+                null => new MissingShard(null)
+            };
         }
 
         var path = Path.Combine(disk.RootPath, shard.RelativePath);
         if (!File.Exists(path))
         {
-            return new ShardOpenResult(null, path, false);
+            return new MissingShard(path);
         }
 
         if (new FileInfo(path).Length != shard.Size)
         {
-            return new ShardOpenResult(null, path, true);
+            return new CorruptShard(path);
         }
 
         if (_options.VerifyChecksumOnRead
             && !string.Equals(await ComputeFileSha256Async(path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
         {
-            return new ShardOpenResult(null, path, true);
+            return new CorruptShard(path);
         }
 
-        return new ShardOpenResult(
-            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan),
-            path,
-            false);
+        return new OpenedShard(
+            new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, AdaptiveBufferSize(shard.Size), FileOptions.Asynchronous | FileOptions.SequentialScan),
+            path);
     }
 
     private async Task<ShardPathResult> TryResolveReadableShardPathAsync(
         XlShardManifest shard,
         CancellationToken cancellationToken)
     {
-        var disk = _disks.FirstOrDefault(item => item.DiskId == shard.DiskId);
+        var disk = _disks[shard.DiskId];
         if (disk is null)
         {
             return await TryDownloadRemoteShardToTempPathAsync(shard, cancellationToken);
@@ -1451,21 +2084,21 @@ public sealed partial class XlFsStore
         var path = Path.Combine(disk.RootPath, shard.RelativePath);
         if (!File.Exists(path))
         {
-            return new ShardPathResult(null, false, false);
+            return new MissingShardPath();
         }
 
         if (new FileInfo(path).Length != shard.Size)
         {
-            return new ShardPathResult(null, true, false);
+            return new CorruptShardPath();
         }
 
         if (_options.VerifyChecksumOnRead
             && !string.Equals(await ComputeFileSha256Async(path, cancellationToken), shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase))
         {
-            return new ShardPathResult(null, true, false);
+            return new CorruptShardPath();
         }
 
-        return new ShardPathResult(path, false, false);
+        return new LocalShardPath(path);
     }
 
     private async Task<ShardPathResult> TryDownloadRemoteShardToTempPathAsync(
@@ -1474,13 +2107,13 @@ public sealed partial class XlFsStore
     {
         if (!_shardTransport.Enabled)
         {
-            return new ShardPathResult(null, false, false);
+            return new MissingShardPath();
         }
 
         var node = await TryFindRemoteNodeForDiskAsync(shard.DiskId, cancellationToken);
         if (node is null)
         {
-            return new ShardPathResult(null, false, false);
+            return new MissingShardPath();
         }
 
         var tempPath = TempPath("remote-read." + Guid.NewGuid().ToString("N") + ".tmp");
@@ -1497,15 +2130,15 @@ public sealed partial class XlFsStore
                     && !string.Equals(checksum, shard.ChecksumSha256, StringComparison.OrdinalIgnoreCase)))
             {
                 DeleteFileQuietly(tempPath);
-                return new ShardPathResult(null, true, false);
+                return new CorruptShardPath();
             }
 
-            return new ShardPathResult(tempPath, false, true);
+            return new TempShardPath(tempPath);
         }
         catch (MeansException)
         {
             DeleteFileQuietly(tempPath);
-            return new ShardPathResult(null, false, false);
+            return new MissingShardPath();
         }
         catch
         {
@@ -1563,21 +2196,306 @@ public sealed partial class XlFsStore
         return (length, Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant());
     }
 
-    private sealed record ShardOpenResult(Stream? Stream, string? Path, bool ChecksumMismatch);
+    private readonly record struct OpenedShard(Stream Stream, string Path);
 
-    private sealed record ShardPathResult(string? Path, bool ChecksumMismatch, bool DeleteOnDispose);
+    private readonly record struct MissingShard(string? Path);
+
+    private readonly record struct CorruptShard(string? Path);
+
+    [Union]
+    private readonly struct ShardOpenResult : IUnion
+    {
+        private readonly byte _tag;
+        private readonly Stream? _stream;
+        private readonly string? _path;
+
+        public ShardOpenResult(OpenedShard opened)
+        {
+            _tag = 1;
+            _stream = opened.Stream;
+            _path = opened.Path;
+        }
+
+        public ShardOpenResult(MissingShard missing)
+        {
+            _tag = 2;
+            _stream = null;
+            _path = missing.Path;
+        }
+
+        public ShardOpenResult(CorruptShard corrupt)
+        {
+            _tag = 3;
+            _stream = null;
+            _path = corrupt.Path;
+        }
+
+        public object? Value => _tag switch
+        {
+            1 => new OpenedShard(_stream!, _path!),
+            2 => new MissingShard(_path),
+            3 => new CorruptShard(_path),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out OpenedShard value)
+        {
+            value = _tag == 1 ? new OpenedShard(_stream!, _path!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out MissingShard value)
+        {
+            value = _tag == 2 ? new MissingShard(_path) : default;
+            return _tag == 2;
+        }
+
+        public bool TryGetValue(out CorruptShard value)
+        {
+            value = _tag == 3 ? new CorruptShard(_path) : default;
+            return _tag == 3;
+        }
+    }
+
+    private readonly record struct LocalShardPath(string Path);
+
+    private readonly record struct TempShardPath(string Path);
+
+    private readonly record struct MissingShardPath;
+
+    private readonly record struct CorruptShardPath;
+
+    [Union]
+    private readonly struct ShardPathResult : IUnion
+    {
+        private readonly byte _tag;
+        private readonly string? _path;
+
+        public ShardPathResult(LocalShardPath local)
+        {
+            _tag = 1;
+            _path = local.Path;
+        }
+
+        public ShardPathResult(TempShardPath temp)
+        {
+            _tag = 2;
+            _path = temp.Path;
+        }
+
+        public ShardPathResult(MissingShardPath missing)
+        {
+            _ = missing;
+            _tag = 3;
+            _path = null;
+        }
+
+        public ShardPathResult(CorruptShardPath corrupt)
+        {
+            _ = corrupt;
+            _tag = 4;
+            _path = null;
+        }
+
+        public object? Value => _tag switch
+        {
+            1 => new LocalShardPath(_path!),
+            2 => new TempShardPath(_path!),
+            3 => new MissingShardPath(),
+            4 => new CorruptShardPath(),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out LocalShardPath value)
+        {
+            value = _tag == 1 ? new LocalShardPath(_path!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out TempShardPath value)
+        {
+            value = _tag == 2 ? new TempShardPath(_path!) : default;
+            return _tag == 2;
+        }
+
+        public bool TryGetValue(out MissingShardPath value)
+        {
+            value = default;
+            return _tag == 3;
+        }
+
+        public bool TryGetValue(out CorruptShardPath value)
+        {
+            value = default;
+            return _tag == 4;
+        }
+    }
 
     private sealed record ShardReadSegment(string Path, long Length);
 
-    private sealed record ShardWriteTarget(string DiskId, XlDisk? LocalDisk, ClusterNodeInfo? RemoteNode);
+    private readonly record struct LocalShardTarget(string DiskId, XlDisk Disk);
 
-    private sealed record FullCopyWriteTarget(string DiskId, int SetIndex, XlDisk? LocalDisk, ClusterNodeInfo? RemoteNode);
+    private readonly record struct RemoteShardTarget(string DiskId, ClusterNodeInfo Node);
+
+    [Union]
+    private readonly struct ShardWriteTarget : IUnion
+    {
+        private readonly byte _tag;
+        private readonly string? _diskId;
+        private readonly XlDisk? _localDisk;
+        private readonly ClusterNodeInfo? _remoteNode;
+
+        public ShardWriteTarget(LocalShardTarget local)
+        {
+            _tag = 1;
+            _diskId = local.DiskId;
+            _localDisk = local.Disk;
+            _remoteNode = null;
+        }
+
+        public ShardWriteTarget(RemoteShardTarget remote)
+        {
+            _tag = 2;
+            _diskId = remote.DiskId;
+            _localDisk = null;
+            _remoteNode = remote.Node;
+        }
+
+        public string DiskId => _diskId ?? string.Empty;
+
+        public object? Value => _tag switch
+        {
+            1 => new LocalShardTarget(_diskId!, _localDisk!),
+            2 => new RemoteShardTarget(_diskId!, _remoteNode!),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out LocalShardTarget value)
+        {
+            value = _tag == 1 ? new LocalShardTarget(_diskId!, _localDisk!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out RemoteShardTarget value)
+        {
+            value = _tag == 2 ? new RemoteShardTarget(_diskId!, _remoteNode!) : default;
+            return _tag == 2;
+        }
+    }
+
+    private readonly record struct LocalFullCopyTarget(string DiskId, int SetIndex, XlDisk Disk);
+
+    private readonly record struct RemoteFullCopyTarget(string DiskId, int SetIndex, ClusterNodeInfo Node);
+
+    [Union]
+    private readonly struct FullCopyWriteTarget : IUnion
+    {
+        private readonly byte _tag;
+        private readonly string? _diskId;
+        private readonly int _setIndex;
+        private readonly XlDisk? _localDisk;
+        private readonly ClusterNodeInfo? _remoteNode;
+
+        public FullCopyWriteTarget(LocalFullCopyTarget local)
+        {
+            _tag = 1;
+            _diskId = local.DiskId;
+            _setIndex = local.SetIndex;
+            _localDisk = local.Disk;
+            _remoteNode = null;
+        }
+
+        public FullCopyWriteTarget(RemoteFullCopyTarget remote)
+        {
+            _tag = 2;
+            _diskId = remote.DiskId;
+            _setIndex = remote.SetIndex;
+            _localDisk = null;
+            _remoteNode = remote.Node;
+        }
+
+        public string DiskId => _diskId ?? string.Empty;
+
+        public int SetIndex => _setIndex;
+
+        public object? Value => _tag switch
+        {
+            1 => new LocalFullCopyTarget(_diskId!, _setIndex, _localDisk!),
+            2 => new RemoteFullCopyTarget(_diskId!, _setIndex, _remoteNode!),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out LocalFullCopyTarget value)
+        {
+            value = _tag == 1 ? new LocalFullCopyTarget(_diskId!, _setIndex, _localDisk!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out RemoteFullCopyTarget value)
+        {
+            value = _tag == 2 ? new RemoteFullCopyTarget(_diskId!, _setIndex, _remoteNode!) : default;
+            return _tag == 2;
+        }
+    }
+
+    private readonly record struct LocalShardFile(string Path);
+
+    private readonly record struct TempShardFile(string Path);
+
+    [Union]
+    private readonly struct ShardFileLocation : IUnion
+    {
+        private readonly byte _tag;
+        private readonly string? _path;
+
+        public ShardFileLocation(LocalShardFile local)
+        {
+            _tag = 1;
+            _path = local.Path;
+        }
+
+        public ShardFileLocation(TempShardFile temp)
+        {
+            _tag = 2;
+            _path = temp.Path;
+        }
+
+        public string Path => _path ?? string.Empty;
+
+        public object? Value => _tag switch
+        {
+            1 => new LocalShardFile(_path!),
+            2 => new TempShardFile(_path!),
+            _ => null
+        };
+
+        public bool HasValue => _tag != 0;
+
+        public bool TryGetValue(out LocalShardFile value)
+        {
+            value = _tag == 1 ? new LocalShardFile(_path!) : default;
+            return _tag == 1;
+        }
+
+        public bool TryGetValue(out TempShardFile value)
+        {
+            value = _tag == 2 ? new TempShardFile(_path!) : default;
+            return _tag == 2;
+        }
+    }
 
     private sealed class PreparedShard(
         ShardWriteTarget target,
         XlShardManifest manifest,
-        string localPath,
-        bool deleteLocalAfterUpload)
+        string localPath)
     {
         public ShardWriteTarget Target { get; } = target;
 
@@ -1585,14 +2503,14 @@ public sealed partial class XlFsStore
 
         public string LocalPath { get; } = localPath;
 
-        public bool DeleteLocalAfterUpload { get; } = deleteLocalAfterUpload;
+        public bool DeleteLocalAfterUpload => Target is RemoteShardTarget;
 
         public bool RemoteUploaded { get; set; }
     }
 
     private sealed record XlErasureWriteResult(XlErasureInfo Erasure, IReadOnlyList<XlShardManifest> Shards, int FailedShardCount);
 
-    private sealed record ResolvedErasureShard(int ShardIndex, string Path, bool DeleteOnDispose);
+    private sealed record ResolvedErasureShard(int ShardIndex, ShardFileLocation Location);
 
     private sealed class XlCompositeReadStream : Stream
     {
@@ -1746,7 +2664,7 @@ public sealed partial class XlFsStore
             }
 
             var segment = _segments[_segmentIndex];
-            _current = new FileStream(segment.Path, FileMode.Open, FileAccess.Read, FileShare.Read, XlStreamBufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            _current = new FileStream(segment.Path, FileMode.Open, FileAccess.Read, FileShare.Read, AdaptiveBufferSize(segment.Length), FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (_segmentOffset > 0)
             {
                 _current.Seek(_segmentOffset, SeekOrigin.Begin);

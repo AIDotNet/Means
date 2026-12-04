@@ -16,12 +16,12 @@ public sealed class EncryptionOptions
     /// <summary>
     /// Default KMS key ID used for <c>aws:kms</c> requests that omit <c>x-amz-server-side-encryption-aws-kms-key-id</c>.
     /// </summary>
-    public string DefaultKmsKeyId { get; set; } = LocalKmsKeyProvider.DefaultMasterKeyId;
+    public string DefaultKmsKeyId { get; set; } = IKmsKeyProvider.DefaultMasterKeyId;
 
     /// <summary>
     /// Optional named KMS keys mapping key ID (or ARN/alias) to Base64-encoded 32-byte key material.
     /// </summary>
-    public Dictionary<string, string> KmsKeys { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, string> KmsKeys { get; set; } = [with(StringComparer.Ordinal)];
 
     /// <summary>
     /// Plaintext chunk size in bytes used by chunked AES-256-GCM streaming encryption (default 64 KiB).
