@@ -1,7 +1,7 @@
 {
   "name": "means-typescript-sdks",
   "private": true,
-  "version": "1.0.0001",
+  "version": "1.0.2000",
   "description": "TypeScript SDK workspace for Means object storage.",
   "license": "MIT",
   "workspaces": [

@@ -1,6 +1,6 @@
 {
   "name": "@means/sdk-node",
-  "version": "1.0.0001",
+  "version": "1.0.2000",
   "description": "Node.js TypeScript SDK extension for Means object storage with SigV4 signing.",
   "license": "MIT",
   "type": "commonjs",
@@ -24,7 +24,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@means/sdk": "1.0.0001"
+    "@means/sdk": "1.0.2000"
   },
   "scripts": {
     "build": "node ../../scripts/build-package.mjs .",

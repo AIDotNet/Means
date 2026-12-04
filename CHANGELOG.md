@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 1.0.2000 - 2026-12-05
+
+### Platform & Language
+
+- Upgraded the server, core libraries, test projects, Docker build image, and GitHub Actions workflows from .NET 10 to .NET 11, adopting C# 15 language features across the data plane.
+- Updated English and Chinese architecture documentation for the `net11.0` host runtime.
+
+### S3 Protocol & Request Handling
+
+- Reworked S3 request classification into a closed operation hierarchy, unifying routing, listing metrics, structured request logging, and operation-specific pattern matching.
+- Modernized SigV4 canonical-request and authorization-header processing, upload body framing, checksum calculation, and streaming request handling.
+- Improved S3 XML serialization and parsing with lower-allocation buffer sizing, XML element scanning, escaping, and typed encryption-spec parsing.
+- Added S3 request context extensions and simplified endpoint response writing and authorization flow.
+
+### Storage Engine & Data Protection
+
+- Added an explicit XlFs storage-layout model and expanded MeansLogDb with batched mutation types, typed JSON caching, key/prefix existence probes, and typed prefix scans.
+- Refactored object I/O, multipart upload, cluster shard maintenance, encryption, replication, placement, quota, and storage-class internals around stronger domain types and exhaustive pattern matching.
+- Added a shared object-write request abstraction and updated encryption/KMS, placement, and replication contracts for more consistent behavior across storage paths.
+
+### SDK & Operations
+
+- Added `IMeansResponse` HTTP metadata support and shared response-population/error extension helpers to the C# SDK.
+- Modernized C# SDK XML parsing, IAM JSON serialization, signing, models, and error handling.
+- Simplified background-task, cluster transport, rate-limit, login-tracking, and concurrency-limit implementations, with matching unit and integration test updates.
+
 ## 1.0.0001 - 2026-12-03
 
 ### Security & Access Control

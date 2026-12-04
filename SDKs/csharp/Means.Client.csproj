@@ -5,7 +5,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <VersionPrefix>1.0.0001</VersionPrefix>
+    <VersionPrefix>1.0.2000</VersionPrefix>
     <GeneratePackageOnBuild Condition="'$(Configuration)' == 'Release'">true</GeneratePackageOnBuild>
     <PackageId>Means.Client</PackageId>
     <Title>Means C# SDK</Title>
