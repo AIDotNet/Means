@@ -10,6 +10,10 @@ on:
         description: Release version to build, for example 1.0.2000
         required: true
         type: string
+      push_latest:
+        description: Also update the latest tag
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -25,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      push_latest: ${{ steps.version.outputs.push_latest }}
       dockerhub_enabled: ${{ steps.dockerhub.outputs.enabled }}
     steps:
       - name: Resolve release version
@@ -43,7 +48,13 @@ jobs:
             exit 1
           fi
 
+          push_latest=true
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] && [ "${{ inputs.push_latest }}" = "false" ]; then
+            push_latest=false
+          fi
+
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "push_latest=$push_latest" >> "$GITHUB_OUTPUT"
 
       - name: Check Docker Hub credentials
         id: dockerhub
@@ -144,9 +155,13 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          latest_args=()
+          if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
+            latest_args=(-t ghcr.io/aidodotnet/means:latest)
+          fi
           docker buildx imagetools create \
             -t "ghcr.io/aidodotnet/means:${VERSION}" \
-            -t ghcr.io/aidodotnet/means:latest \
+            "${latest_args[@]}" \
             "ghcr.io/aidodotnet/means:${VERSION}-amd64" \
             "ghcr.io/aidodotnet/means:${VERSION}-arm64"
           docker buildx imagetools inspect "ghcr.io/aidodotnet/means:${VERSION}"
@@ -156,9 +171,13 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          latest_args=()
+          if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
+            latest_args=(-t hejiale010426/means:latest)
+          fi
           docker buildx imagetools create \
             -t "hejiale010426/means:${VERSION}" \
-            -t hejiale010426/means:latest \
+            "${latest_args[@]}" \
             "hejiale010426/means:${VERSION}-amd64" \
             "hejiale010426/means:${VERSION}-arm64"
           docker buildx imagetools inspect "hejiale010426/means:${VERSION}"
@@ -170,12 +189,16 @@ jobs:
             echo "### Docker release"
             echo
             echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}"
-            echo "- ghcr.io/aidodotnet/means:latest"
+            if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
+              echo "- ghcr.io/aidodotnet/means:latest"
+            fi
             echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}-amd64"
             echo "- ghcr.io/aidodotnet/means:${{ needs.prepare.outputs.version }}-arm64"
             if [ "${{ needs.prepare.outputs.dockerhub_enabled }}" = "true" ]; then
               echo "- hejiale010426/means:${{ needs.prepare.outputs.version }}"
-              echo "- hejiale010426/means:latest"
+              if [ "${{ needs.prepare.outputs.push_latest }}" = "true" ]; then
+                echo "- hejiale010426/means:latest"
+              fi
             else
               echo
               echo "Docker Hub publishing was skipped because DOCKERHUB_USERNAME or DOCKERHUB_TOKEN is not configured."
