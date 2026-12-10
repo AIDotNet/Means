@@ -12,4 +12,13 @@ public interface IClusterStore
     Task HeartbeatNodeAsync(ClusterNodeHeartbeat heartbeat, CancellationToken cancellationToken);
 
     Task<ClusterTopology> GetClusterTopologyAsync(DateTimeOffset offlineBeforeUtc, CancellationToken cancellationToken);
+
+    Task SetPoolStateAsync(string poolId, string state, PoolDrainProgress? drainProgress, CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
+    Task<string> GetPoolStateAsync(string poolId, CancellationToken cancellationToken)
+        => Task.FromResult(StoragePoolStates.Active);
+
+    Task<PoolDrainProgress?> GetPoolDrainProgressAsync(string poolId, CancellationToken cancellationToken)
+        => Task.FromResult<PoolDrainProgress?>(null);
 }

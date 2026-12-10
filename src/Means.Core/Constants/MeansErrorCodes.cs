@@ -14,6 +14,7 @@ public static class MeansErrorCodes
     public const string EntityAlreadyExists = "EntityAlreadyExists";
     public const string ExpiredToken = "ExpiredToken";
     public const string IncompleteBody = "IncompleteBody";
+    public const string InternalError = "InternalError";
     public const string InvalidArgument = "InvalidArgument";
     public const string InvalidBucketState = "InvalidBucketState";
     public const string InvalidDigest = "InvalidDigest";

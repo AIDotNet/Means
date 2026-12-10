@@ -10,6 +10,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
     private readonly IStorageMaintenanceOperations _store;
     private readonly IClusterStore _clusterStore;
     private readonly ReplicationWorkerService _replicationWorker;
+    private readonly PoolDrainMigrationService _poolDrainMigration;
     private readonly IOptions<XlFsOptions> _storageOptions;
     private readonly IOptions<ClusterOptions> _clusterOptions;
     private readonly IBackgroundTaskRegistry _registry;
@@ -20,6 +21,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         IStorageMaintenanceOperations store,
         IClusterStore clusterStore,
         ReplicationWorkerService replicationWorker,
+        PoolDrainMigrationService poolDrainMigration,
         IOptions<XlFsOptions> storageOptions,
         IOptions<ClusterOptions> clusterOptions,
         IBackgroundTaskRegistry registry,
@@ -28,6 +30,7 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         _store = store;
         _clusterStore = clusterStore;
         _replicationWorker = replicationWorker;
+        _poolDrainMigration = poolDrainMigration;
         _storageOptions = storageOptions;
         _clusterOptions = clusterOptions;
         _registry = registry;
@@ -121,6 +124,9 @@ public sealed class BackgroundTaskManager : IBackgroundTaskManager
         yield return new ManagedBackgroundTask(
             BackgroundTaskDescriptors.ReplicationWorker(storage.ReplicationIntervalSeconds),
             RunReplicationWorkerAsync);
+        yield return new ManagedBackgroundTask(
+            PoolDrainMigrationService.CreateTaskDescriptor(),
+            async token => await _poolDrainMigration.RunDrainPassAsync(token));
     }
 
     private async Task<string?> RefreshClusterNodeAsync(CancellationToken cancellationToken)

@@ -26,6 +26,8 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     private readonly ConcurrentDictionary<string, CachedJsonEntry> _parsedCache = new(StringComparer.Ordinal);
     private FileStream? _wal;
 
+    internal Func<IReadOnlyList<LogDbMutation>, CancellationToken, Task<bool>>? MutationInterceptor { get; set; }
+
     private readonly record struct CachedJsonEntry(byte[] Source, object? Value);
 
     private MeansLogDb(string rootPath, string syncMode)
@@ -159,6 +161,22 @@ public sealed partial class MeansLogDb : IAsyncDisposable
     }
 
     public async Task PutBatchAsync(IReadOnlyList<LogDbMutation> mutations, CancellationToken cancellationToken)
+    {
+        if (mutations.Count == 0)
+        {
+            return;
+        }
+
+        var interceptor = MutationInterceptor;
+        if (interceptor is not null && await interceptor(mutations, cancellationToken))
+        {
+            return;
+        }
+
+        await PutBatchRawAsync(mutations, cancellationToken);
+    }
+
+    public async Task PutBatchRawAsync(IReadOnlyList<LogDbMutation> mutations, CancellationToken cancellationToken)
     {
         if (mutations.Count == 0)
         {

@@ -5,8 +5,16 @@ namespace Means.Infrastructure.XlFs;
 
 public sealed partial class XlFsStore
 {
-    public async Task<MultipartUploadInfo> InitiateMultipartUploadAsync(
+    public Task<MultipartUploadInfo> InitiateMultipartUploadAsync(
         InitiateMultipartUploadRequest request,
+        CancellationToken cancellationToken)
+    {
+        return InitiateMultipartUploadWithExplicitIdAsync(request, explicitUploadId: null, cancellationToken);
+    }
+
+    public async Task<MultipartUploadInfo> InitiateMultipartUploadWithExplicitIdAsync(
+        InitiateMultipartUploadRequest request,
+        string? explicitUploadId,
         CancellationToken cancellationToken)
     {
         await EnsureBucketAsync(request.BucketName, cancellationToken);
@@ -24,10 +32,13 @@ public sealed partial class XlFsStore
         var storageClass = _storageClassPolicy.ValidateOrDefault(request.StorageClass);
         await ValidateExplicitObjectLockAsync(request.BucketName, request.Retention, request.LegalHold, cancellationToken);
 
+        var uploadId = string.IsNullOrWhiteSpace(explicitUploadId)
+            ? Guid.NewGuid().ToString("N")
+            : explicitUploadId.Trim();
         var upload = new XlMultipartUploadRecord(
             request.BucketName,
             request.Key,
-            Guid.NewGuid().ToString("N"),
+            uploadId,
             string.IsNullOrWhiteSpace(request.ContentType) ? "application/octet-stream" : request.ContentType,
             DateTimeOffset.UtcNow,
             NormalizeMetadata(request.Metadata),
@@ -223,6 +234,8 @@ public sealed partial class XlFsStore
             cancellationToken);
 
         var versionId = isVersioned ? objectId : string.Empty;
+        var writeClock = NextWriteClock();
+        var poolId = CurrentPoolId();
         var record = new XlObjectRecord(
             upload.BucketName,
             upload.Key,
@@ -238,7 +251,9 @@ public sealed partial class XlFsStore
             upload.CacheControl,
             upload.ContentDisposition,
             objectEncryption,
-            storageClass);
+            storageClass,
+            writeClock,
+            poolId);
         var manifest = new XlObjectManifest(
             FormatVersion,
             upload.BucketName,
@@ -257,7 +272,9 @@ public sealed partial class XlFsStore
             upload.CacheControl,
             upload.ContentDisposition,
             objectEncryption,
-            storageClass);
+            storageClass,
+            writeClock,
+            poolId);
 
         var manifestShards = manifestParts
             .SelectMany(part => part.Shards)

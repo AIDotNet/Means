@@ -20,7 +20,8 @@ public sealed record PutObjectRequest(
     ObjectLegalHold? LegalHold = null,
     string? TenantId = null,
     IReadOnlyDictionary<string, string>? Tags = null,
-    bool IsReplica = false)
+    bool IsReplica = false,
+    long? ExpectedContentLength = null)
     : ObjectWriteRequest(
         Metadata,
         ContentType,

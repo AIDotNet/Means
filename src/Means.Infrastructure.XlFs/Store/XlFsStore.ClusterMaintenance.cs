@@ -55,9 +55,12 @@ public sealed partial class XlFsStore
             registration.ClusterId,
             registration.PoolName,
             existingPool?.CreatedAt ?? registeredAt,
-            registeredAt);
+            registeredAt,
+            existingPool?.State ?? StoragePoolStates.Active,
+            existingPool?.DrainProgress,
+            existingPool?.StoragePolicy);
 
-        await Db.PutBatchAsync([
+        await Db.PutBatchRawAsync([
             new LogDbPut(Keys.ClusterInfo, Serialize(cluster)),
             new LogDbPut(Keys.ClusterPool(registration.ClusterId, registration.PoolId), Serialize(pool)),
             new LogDbPut(Keys.ClusterNode(node.NodeId), Serialize(node))
@@ -97,7 +100,7 @@ public sealed partial class XlFsStore
             LastHeartbeatAt = heartbeat.HeartbeatAt.ToUniversalTime(),
             Disks = disks
         };
-        await Db.PutJsonAsync(Keys.ClusterNode(updated.NodeId), updated, cancellationToken);
+        await Db.PutBatchRawAsync([new LogDbPut(Keys.ClusterNode(updated.NodeId), Serialize(updated))], cancellationToken);
     }
 
     public async Task<ClusterTopology> GetClusterTopologyAsync(
@@ -130,27 +133,167 @@ public sealed partial class XlFsStore
         }
 
         var poolRows = await Db.ScanPrefixAsync(Keys.ClusterPoolPrefix(cluster.ClusterId), 100_000, null, cancellationToken);
-        var poolNames = poolRows.Select(row => Deserialize<XlStoragePoolRecord>(row.Value))
-            .ToDictionary(pool => pool.PoolId, pool => pool.Name, StringComparer.Ordinal);
-        var pools = nodes.SelectMany(node => node.Disks)
+        var poolRecords = poolRows.Select(row => Deserialize<XlStoragePoolRecord>(row.Value))
+            .ToDictionary(pool => pool.PoolId, StringComparer.Ordinal);
+        var rawPools = nodes.SelectMany(node => node.Disks)
             .GroupBy(disk => disk.PoolId, StringComparer.Ordinal)
             .Select(group =>
             {
                 var online = group.Where(disk => string.Equals(disk.Status, StorageDiskStatuses.Online, StringComparison.Ordinal)).ToArray();
                 var capacity = SumDistinctCapacity(online);
-                return new StoragePoolInfo(
-                    group.Key,
-                    cluster.ClusterId,
-                    poolNames.TryGetValue(group.Key, out var name) ? name : group.Key,
-                    cluster.CreatedAt,
-                    group.Select(disk => disk.NodeId).Distinct(StringComparer.Ordinal).Count(),
-                    group.Count(),
-                    capacity.TotalBytes,
-                    capacity.AvailableBytes);
+                poolRecords.TryGetValue(group.Key, out var record);
+                var state = online.Length == 0
+                    ? StoragePoolStates.Offline
+                    : NormalizePoolState(record?.State);
+                var policy = record?.StoragePolicy;
+                var effectiveAvailable = string.Equals(state, StoragePoolStates.Active, StringComparison.Ordinal)
+                    ? capacity.AvailableBytes * (policy?.EffectiveCapacityRatio ?? 1.0)
+                    : 0.0;
+                return (
+                    PoolId: group.Key,
+                    Name: record?.Name ?? group.Key,
+                    CreatedAt: record?.CreatedAt ?? cluster.CreatedAt,
+                    NodeCount: group.Select(disk => disk.NodeId).Distinct(StringComparer.Ordinal).Count(),
+                    DiskCount: group.Count(),
+                    Capacity: capacity,
+                    State: state,
+                    Policy: policy,
+                    DrainProgress: record?.DrainProgress,
+                    EffectiveAvailable: Math.Max(0.0, effectiveAvailable));
             })
             .OrderBy(pool => pool.PoolId, StringComparer.Ordinal)
             .ToArray();
+        var totalEffectiveAvailable = rawPools.Sum(pool => pool.EffectiveAvailable);
+        var pools = rawPools.Select(pool => new StoragePoolInfo(
+                pool.PoolId,
+                cluster.ClusterId,
+                pool.Name,
+                pool.CreatedAt,
+                pool.NodeCount,
+                pool.DiskCount,
+                pool.Capacity.TotalBytes,
+                pool.Capacity.AvailableBytes,
+                pool.State,
+                pool.Policy,
+                totalEffectiveAvailable > 0 ? Math.Round(pool.EffectiveAvailable / totalEffectiveAvailable, 4) : 0,
+                pool.DrainProgress))
+            .ToArray();
         return new ClusterTopology(cluster, nodes, pools);
+    }
+
+    public async Task SetPoolStateAsync(
+        string poolId,
+        string state,
+        PoolDrainProgress? drainProgress,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(poolId))
+        {
+            throw new MeansException(MeansErrorCodes.InvalidArgument, "Pool id is required.", 400);
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+        var normalizedPoolId = poolId.Trim();
+        var normalizedState = NormalizePoolState(state);
+        var cluster = await Db.GetJsonAsync<StorageClusterInfo>(Keys.ClusterInfo, cancellationToken)
+            ?? new StorageClusterInfo("local", "Local Means Cluster", DateTimeOffset.UtcNow);
+        var existing = await Db.GetJsonAsync<XlStoragePoolRecord>(Keys.ClusterPool(cluster.ClusterId, normalizedPoolId), cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        var updated = new XlStoragePoolRecord(
+            normalizedPoolId,
+            cluster.ClusterId,
+            existing?.Name ?? normalizedPoolId,
+            existing?.CreatedAt ?? now,
+            now,
+            normalizedState,
+            drainProgress ?? (string.Equals(normalizedState, StoragePoolStates.Active, StringComparison.Ordinal) ? null : existing?.DrainProgress),
+            existing?.StoragePolicy);
+        await Db.PutJsonAsync(Keys.ClusterPool(cluster.ClusterId, normalizedPoolId), updated, cancellationToken);
+    }
+
+    public async Task SetPoolPolicyAsync(
+        string poolId,
+        string? poolName,
+        PoolStoragePolicy policy,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(poolId))
+        {
+            return;
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+        var normalizedPoolId = poolId.Trim();
+        var cluster = await Db.GetJsonAsync<StorageClusterInfo>(Keys.ClusterInfo, cancellationToken)
+            ?? new StorageClusterInfo("local", "Local Means Cluster", DateTimeOffset.UtcNow);
+        var existing = await Db.GetJsonAsync<XlStoragePoolRecord>(Keys.ClusterPool(cluster.ClusterId, normalizedPoolId), cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        var updated = new XlStoragePoolRecord(
+            normalizedPoolId,
+            cluster.ClusterId,
+            string.IsNullOrWhiteSpace(poolName) ? (existing?.Name ?? normalizedPoolId) : poolName.Trim(),
+            existing?.CreatedAt ?? now,
+            now,
+            existing?.State ?? StoragePoolStates.Active,
+            existing?.DrainProgress,
+            policy);
+        await Db.PutBatchRawAsync([new LogDbPut(Keys.ClusterPool(cluster.ClusterId, normalizedPoolId), Serialize(updated))], cancellationToken);
+    }
+
+    public async Task<string> GetPoolStateAsync(string poolId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(poolId))
+        {
+            return StoragePoolStates.Active;
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+        var cluster = await Db.GetJsonAsync<StorageClusterInfo>(Keys.ClusterInfo, cancellationToken);
+        if (cluster is null)
+        {
+            return StoragePoolStates.Active;
+        }
+
+        var existing = await Db.GetJsonAsync<XlStoragePoolRecord>(Keys.ClusterPool(cluster.ClusterId, poolId.Trim()), cancellationToken);
+        return NormalizePoolState(existing?.State);
+    }
+
+    public async Task<PoolDrainProgress?> GetPoolDrainProgressAsync(string poolId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(poolId))
+        {
+            return null;
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+        var cluster = await Db.GetJsonAsync<StorageClusterInfo>(Keys.ClusterInfo, cancellationToken);
+        if (cluster is null)
+        {
+            return null;
+        }
+
+        var existing = await Db.GetJsonAsync<XlStoragePoolRecord>(Keys.ClusterPool(cluster.ClusterId, poolId.Trim()), cancellationToken);
+        return existing?.DrainProgress;
+    }
+
+    private static string NormalizePoolState(string? state)
+    {
+        if (string.Equals(state, StoragePoolStates.Draining, StringComparison.OrdinalIgnoreCase))
+        {
+            return StoragePoolStates.Draining;
+        }
+
+        if (string.Equals(state, StoragePoolStates.Drained, StringComparison.OrdinalIgnoreCase))
+        {
+            return StoragePoolStates.Drained;
+        }
+
+        if (string.Equals(state, StoragePoolStates.Offline, StringComparison.OrdinalIgnoreCase))
+        {
+            return StoragePoolStates.Offline;
+        }
+
+        return StoragePoolStates.Active;
     }
 
     public async Task<IReadOnlyList<ErasureCodingProfile>> ListErasureCodingProfilesAsync(CancellationToken cancellationToken)

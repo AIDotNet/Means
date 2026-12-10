@@ -16,12 +16,14 @@ public static class MetricsEndpointRouteBuilderExtensions
 
     private static async Task<IResult> MetricsAsync(
         IConsoleStore consoleStore,
+        Means.Infrastructure.XlFs.XlFsStore localStore,
         IBackgroundTaskManager backgroundTasks,
         IOptions<ClusterOptions> clusterOptions,
         CancellationToken cancellationToken)
     {
         var configuredCluster = clusterOptions.Value;
         var diagnostics = await consoleStore.GetClusterDiagnosticsAsync(ClusterOfflineBefore(configuredCluster), cancellationToken);
+        var controlRevision = await localStore.GetControlRevisionAsync(cancellationToken);
         diagnostics = diagnostics with
         {
             InternalTransport = new ClusterInternalTransportDiagnostics(
@@ -32,7 +34,7 @@ public static class MetricsEndpointRouteBuilderExtensions
                 Math.Clamp(configuredCluster.ShardRpcPooledConnectionLifetimeSeconds, 30, 86_400)),
             BackgroundTasks = backgroundTasks.ListTasks()
         };
-        var text = PrometheusMetricsFormatter.Format(diagnostics);
+        var text = PrometheusMetricsFormatter.Format(diagnostics, controlRevision);
         return Results.Text(text, "text/plain; version=0.0.4; charset=utf-8");
     }
 
@@ -44,7 +46,7 @@ public static class MetricsEndpointRouteBuilderExtensions
 
 internal static class PrometheusMetricsFormatter
 {
-    public static string Format(ClusterDiagnostics diagnostics)
+    public static string Format(ClusterDiagnostics diagnostics, long controlRevision = 0)
     {
         var builder = new StringBuilder();
         HashSet<string> headers = [with(StringComparer.Ordinal)];
@@ -59,6 +61,18 @@ internal static class PrometheusMetricsFormatter
         WriteGauge(builder, headers, "means_cluster_disks", "Cluster disk count by status.", "status", "online", diagnostics.Summary.OnlineDiskCount);
         WriteGauge(builder, headers, "means_cluster_disks", "Cluster disk count by status.", "status", "offline", diagnostics.Summary.OfflineDiskCount);
         WriteGauge(builder, headers, "means_cluster_pools", "Current storage pool count.", diagnostics.Summary.PoolCount);
+        WriteGauge(builder, headers, "means_cluster_control_revision", "Current replicated control-plane revision.", controlRevision);
+        foreach (var pool in diagnostics.Topology.Pools)
+        {
+            WriteGauge(builder, headers, "means_cluster_pool_total_bytes", "Total capacity bytes for a storage pool.", "pool", pool.PoolId, pool.TotalBytes);
+            WriteGauge(builder, headers, "means_cluster_pool_available_bytes", "Available capacity bytes for a storage pool.", "pool", pool.PoolId, pool.AvailableBytes);
+            WriteGauge(builder, headers, "means_cluster_pool_write_weight", "Proportionate free-space write weight for a storage pool.", "pool", pool.PoolId, pool.WriteWeight);
+            WriteGauge(builder, headers, "means_cluster_pool_draining", "Whether a storage pool is currently draining (1=Draining, 0=otherwise).", "pool", pool.PoolId, string.Equals(pool.State, StoragePoolStates.Draining, StringComparison.Ordinal) ? 1 : 0);
+            if (pool.DrainProgress is not null)
+            {
+                WriteGauge(builder, headers, "means_cluster_drain_remaining_objects", "Remaining objects to migrate out of a draining pool.", "pool", pool.PoolId, pool.DrainProgress.RemainingObjects);
+            }
+        }
         WriteGauge(builder, headers, "means_object_replica_desired", "Configured desired replica count per object.", diagnostics.ObjectReplicas.DesiredReplicaCount);
         WriteGauge(builder, headers, "means_object_replica_records", "Object replica record count by state.", "state", "total", diagnostics.ObjectReplicas.ReplicaRecordCount);
         WriteGauge(builder, headers, "means_object_replica_records", "Object replica record count by state.", "state", "committed", diagnostics.ObjectReplicas.CommittedReplicaRecordCount);
@@ -143,6 +157,26 @@ internal static class PrometheusMetricsFormatter
         builder
             .Append(name)
             .Append(' ')
+            .AppendLine(value.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static void WriteGauge(
+        StringBuilder builder,
+        HashSet<string> headers,
+        string name,
+        string help,
+        string labelName,
+        string labelValue,
+        double value)
+    {
+        WriteHeader(builder, headers, name, help);
+        builder
+            .Append(name)
+            .Append('{')
+            .Append(labelName)
+            .Append("=\"")
+            .Append(labelValue.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal))
+            .Append("\"} ")
             .AppendLine(value.ToString(CultureInfo.InvariantCulture));
     }
 

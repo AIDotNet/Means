@@ -35,6 +35,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         readOnly.MapGet("/overview", OverviewAsync);
         readOnly.MapGet("/dashboard-stats", DashboardStatsAsync);
         readOnly.MapGet("/cluster", ClusterAsync);
+        readOnly.MapGet("/cluster/pools/{poolId}/drain-status", GetPoolDrainStatusAsync);
         readOnly.MapGet("/diagnostics", DiagnosticsAsync);
         readOnly.MapGet("/background-tasks", BackgroundTasksAsync);
         readOnly.MapGet("/ec-profiles", ListErasureCodingProfilesAsync);
@@ -57,6 +58,9 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         // Operator routes: Admin, Operator
         var operatorGroup = api.MapGroup("").RequireAuthorization(ConsolePolicyNames.Operator);
         operatorGroup.MapPost("/background-tasks/{taskId}/run", RunBackgroundTaskAsync);
+        operatorGroup.MapPost("/cluster/pools/{poolId}/drain", DrainPoolAsync);
+        operatorGroup.MapPost("/cluster/pools/{poolId}/resume", ResumePoolAsync);
+        operatorGroup.MapPost("/cluster/rebalance", RebalancePoolsAsync);
         operatorGroup.MapPost("/buckets", CreateBucketAsync);
         operatorGroup.MapDelete("/buckets/{bucketName}", DeleteBucketAsync);
         operatorGroup.MapPut("/buckets/{bucketName}/settings", UpdateBucketSettingsAsync);
@@ -232,20 +236,29 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
     private static async Task<IResult> OverviewAsync(
         HttpContext context,
         IConsoleStore consoleStore,
+        ClusterPeerStateRegistry peerStates,
         IOptions<XlFsOptions> storageOptions,
         IOptions<S3AddressingOptions> addressingOptions,
+        IOptions<ClusterOptions> clusterOptions,
         CancellationToken cancellationToken)
     {
         var metrics = await consoleStore.GetStorageMetricsAsync(cancellationToken);
-        var buckets = await consoleStore.ListBucketUsageAsync(cancellationToken);
+        var localBuckets = await consoleStore.ListBucketUsageAsync(cancellationToken);
+        var buckets = AggregateClusterBucketUsage(localBuckets, peerStates, clusterOptions.Value);
+        var totalObjects = clusterOptions.Value.IsMultiPoolEnabled
+            ? buckets.Sum(bucket => bucket.ObjectCount)
+            : metrics.ObjectCount;
+        var totalBytes = clusterOptions.Value.IsMultiPoolEnabled
+            ? buckets.Sum(bucket => bucket.TotalBytes)
+            : metrics.TotalBytes;
         var storage = storageOptions.Value;
         var addressing = addressingOptions.Value;
         var version = MeansVersion.Current;
         await AppendAuditAsync(consoleStore, Actor(context), "overview.read", "console", "success", null, cancellationToken);
         return Results.Ok(new OverviewResponse(
             metrics.BucketCount,
-            metrics.ObjectCount,
-            metrics.TotalBytes,
+            totalObjects,
+            totalBytes,
             ResolveMetadataPath(storage),
             ResolvePath(storage.ObjectsPath),
             addressing.ServiceHost,
@@ -259,6 +272,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         int? hours,
         IConsoleStore consoleStore,
         IClusterStore clusterStore,
+        ClusterPeerStateRegistry peerStates,
         IOptions<XlFsOptions> storageOptions,
         IOptions<S3AddressingOptions> addressingOptions,
         IOptions<ClusterOptions> clusterOptions,
@@ -269,7 +283,14 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var startUtc = endUtc.AddHours(-requestedHours);
 
         var metrics = await consoleStore.GetStorageMetricsAsync(cancellationToken);
-        var bucketUsage = await consoleStore.ListBucketUsageAsync(cancellationToken);
+        var localBucketUsage = await consoleStore.ListBucketUsageAsync(cancellationToken);
+        var bucketUsage = AggregateClusterBucketUsage(localBucketUsage, peerStates, clusterOptions.Value);
+        var aggregatedObjects = clusterOptions.Value.IsMultiPoolEnabled
+            ? bucketUsage.Sum(bucket => bucket.ObjectCount)
+            : metrics.ObjectCount;
+        var aggregatedBytes = clusterOptions.Value.IsMultiPoolEnabled
+            ? bucketUsage.Sum(bucket => bucket.TotalBytes)
+            : metrics.TotalBytes;
         var hourlyMetrics = await consoleStore.ListHourlyMetricsAsync(startUtc, endUtc, cancellationToken);
         var bucketActivity = await consoleStore.ListBucketActivityAsync(startUtc, endUtc, 5, cancellationToken);
 
@@ -277,7 +298,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var addressing = addressingOptions.Value;
         var metadataPath = ResolveMetadataPath(storage);
         var objectsPath = ResolvePath(storage.ObjectsPath);
-        var capacity = GetCapacity(objectsPath, metrics.TotalBytes);
+        var capacity = GetCapacity(objectsPath, aggregatedBytes);
         var pathStatuses = new[]
         {
             GetPathStatus("LogDb Metadata", metadataPath, isFilePath: false),
@@ -290,7 +311,7 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var clusterDisks = topology.Nodes.SelectMany(node => node.Disks).ToArray();
         var clusterOnlineDrives = clusterDisks.Count(disk => disk.Status == StorageDiskStatuses.Online);
         var clusterOfflineDrives = clusterDisks.Length - clusterOnlineDrives;
-        var poolResponses = BuildDashboardPools(topology, capacity, metrics.TotalBytes, pathStatuses.Length, onlineDrives);
+        var poolResponses = BuildDashboardPools(topology, capacity, aggregatedBytes, pathStatuses.Length, onlineDrives);
         var paddedHourly = PadHourlyMetrics(startUtc, requestedHours, hourlyMetrics);
         var usageByBucket = bucketUsage.ToDictionary(bucket => bucket.BucketName, StringComparer.Ordinal);
         var recentBuckets = BuildRecentBuckets(bucketActivity, bucketUsage, usageByBucket);
@@ -301,8 +322,8 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
             capacity,
             new DashboardSummaryResponse(
                 metrics.BucketCount,
-                metrics.ObjectCount,
-                metrics.TotalBytes,
+                aggregatedObjects,
+                aggregatedBytes,
                 paddedHourly.Sum(point => point.RequestCount),
                 paddedHourly.Sum(point => point.ErrorCount),
                 version),
@@ -332,6 +353,50 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         var topology = await clusterStore.GetClusterTopologyAsync(ClusterOfflineBefore(clusterOptions.Value), cancellationToken);
         await AppendAuditAsync(consoleStore, Actor(context), "cluster.read", topology.Cluster.ClusterId, "success", null, cancellationToken);
         return Results.Ok(topology);
+    }
+
+    private static async Task<IResult> GetPoolDrainStatusAsync(
+        string poolId,
+        PoolDrainMigrationService drainService,
+        CancellationToken cancellationToken)
+    {
+        var status = await drainService.GetDrainStatusAsync(poolId, cancellationToken);
+        return Results.Ok(status);
+    }
+
+    private static async Task<IResult> DrainPoolAsync(
+        HttpContext context,
+        string poolId,
+        PoolDrainMigrationService drainService,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var status = await drainService.StartDrainPoolAsync(poolId, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "cluster.pool.drain", poolId, "success", null, cancellationToken);
+        return Results.Ok(status);
+    }
+
+    private static async Task<IResult> ResumePoolAsync(
+        HttpContext context,
+        string poolId,
+        PoolDrainMigrationService drainService,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var status = await drainService.ResumePoolAsync(poolId, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "cluster.pool.resume", poolId, "success", null, cancellationToken);
+        return Results.Ok(status);
+    }
+
+    private static async Task<IResult> RebalancePoolsAsync(
+        HttpContext context,
+        PoolDrainMigrationService drainService,
+        IConsoleStore consoleStore,
+        CancellationToken cancellationToken)
+    {
+        var summary = await drainService.RebalanceAcrossPoolsAsync(maxObjects: 100, cancellationToken);
+        await AppendAuditAsync(consoleStore, Actor(context), "cluster.rebalance", summary, "success", null, cancellationToken);
+        return Results.Ok(new PoolDrainStatusResponse("cluster", summary, null));
     }
 
     private static async Task<IResult> DiagnosticsAsync(
@@ -453,9 +518,58 @@ public static class ConsoleApiEndpointRouteBuilderExtensions
         return Results.NoContent();
     }
 
-    private static async Task<IResult> BucketsAsync(IConsoleStore consoleStore, CancellationToken cancellationToken)
+    private static async Task<IResult> BucketsAsync(
+        IConsoleStore consoleStore,
+        ClusterPeerStateRegistry peerStates,
+        IOptions<ClusterOptions> clusterOptions,
+        CancellationToken cancellationToken)
     {
-        return Results.Ok(await consoleStore.ListBucketUsageAsync(cancellationToken));
+        var local = await consoleStore.ListBucketUsageAsync(cancellationToken);
+        return Results.Ok(AggregateClusterBucketUsage(local, peerStates, clusterOptions.Value));
+    }
+
+    private static IReadOnlyList<BucketUsageInfo> AggregateClusterBucketUsage(
+        IReadOnlyList<BucketUsageInfo> localBuckets,
+        ClusterPeerStateRegistry peerStates,
+        ClusterOptions clusterOptions)
+    {
+        if (!clusterOptions.IsMultiPoolEnabled)
+        {
+            return localBuckets;
+        }
+
+        var selfNodeId = clusterOptions.ResolveSelfNodeId();
+        var offlineBefore = ClusterOfflineBefore(clusterOptions);
+        var merged = localBuckets.ToDictionary(
+            bucket => bucket.BucketName,
+            bucket => bucket,
+            StringComparer.Ordinal);
+        foreach (var peer in peerStates.GetAll())
+        {
+            if (string.Equals(peer.NodeId, selfNodeId, StringComparison.Ordinal)
+                || peer.UpdatedAtUtc < offlineBefore)
+            {
+                continue;
+            }
+
+            foreach (var remoteBucket in peer.BucketUsages)
+            {
+                if (merged.TryGetValue(remoteBucket.BucketName, out var existing))
+                {
+                    merged[remoteBucket.BucketName] = existing with
+                    {
+                        ObjectCount = existing.ObjectCount + remoteBucket.ObjectCount,
+                        TotalBytes = existing.TotalBytes + remoteBucket.TotalBytes
+                    };
+                }
+                else
+                {
+                    merged[remoteBucket.BucketName] = remoteBucket;
+                }
+            }
+        }
+
+        return merged.Values.OrderBy(bucket => bucket.BucketName, StringComparer.Ordinal).ToArray();
     }
 
     private static async Task<IResult> CreateBucketAsync(

@@ -73,6 +73,8 @@ export function ClusterPage() {
   const [state, setState] = useState<ClusterPageState | null>(null)
   const [loading, setLoading] = useState(true)
   const [runningTaskId, setRunningTaskId] = useState<string | null>(null)
+  const [busyPoolId, setBusyPoolId] = useState<string | null>(null)
+  const [rebalancingPools, setRebalancingPools] = useState(false)
   const [refreshToken, setRefreshToken] = useState(0)
 
   const load = async (showLoading: boolean) => {
@@ -129,6 +131,45 @@ export function ClusterPage() {
       toast.error(error instanceof Error ? error.message : t("cluster.tasks.runFailed"))
     } finally {
       setRunningTaskId(null)
+    }
+  }
+
+  const handleDrainPool = async (poolId: string) => {
+    setBusyPoolId(poolId)
+    try {
+      await api.drainPool(poolId)
+      toast.success(`Pool ${poolId} marked as Draining`)
+      await load(false)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : `Failed to drain pool ${poolId}`)
+    } finally {
+      setBusyPoolId(null)
+    }
+  }
+
+  const handleResumePool = async (poolId: string) => {
+    setBusyPoolId(poolId)
+    try {
+      await api.resumePool(poolId)
+      toast.success(`Pool ${poolId} resumed to Active`)
+      await load(false)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : `Failed to resume pool ${poolId}`)
+    } finally {
+      setBusyPoolId(null)
+    }
+  }
+
+  const handleRebalancePools = async () => {
+    setRebalancingPools(true)
+    try {
+      const result = await api.rebalancePools()
+      toast.success(result.state || "Cross-pool rebalance finished")
+      await load(false)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to rebalance pools")
+    } finally {
+      setRebalancingPools(false)
     }
   }
 
@@ -227,10 +268,32 @@ export function ClusterPage() {
           </div>
         </Surface>
         <Surface>
-          <PanelTitle icon={DatabaseIcon} title={t("cluster.pools.title")} value={formatNumber(pools.length)} />
+          <div className="flex items-center justify-between gap-2">
+            <PanelTitle icon={DatabaseIcon} title={t("cluster.pools.title")} value={formatNumber(pools.length)} />
+            {pools.length > 1 && (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={rebalancingPools}
+                onClick={handleRebalancePools}
+              >
+                <RotateCwIcon className={cn("mr-1.5 h-3.5 w-3.5", rebalancingPools && "animate-spin")} />
+                Rebalance Pools
+              </Button>
+            )}
+          </div>
           <div className="mt-4 space-y-3">
             {pools.length > 0 ? (
-              pools.map((pool) => <PoolCard key={pool.poolId} pool={pool} />)
+              pools.map((pool) => (
+                <PoolCard
+                  key={pool.poolId}
+                  pool={pool}
+                  totalPoolCount={pools.length}
+                  busy={busyPoolId === pool.poolId}
+                  onDrain={() => handleDrainPool(pool.poolId)}
+                  onResume={() => handleResumePool(pool.poolId)}
+                />
+              ))
             ) : (
               <EmptyState>{t("cluster.pools.empty")}</EmptyState>
             )}
@@ -728,27 +791,80 @@ function NodeTable({ nodes, loading }: { nodes: ClusterNodeInfo[]; loading: bool
   )
 }
 
-function PoolCard({ pool }: { pool: StoragePoolInfo }) {
+function PoolCard({
+  pool,
+  totalPoolCount,
+  busy,
+  onDrain,
+  onResume,
+}: {
+  pool: StoragePoolInfo
+  totalPoolCount: number
+  busy: boolean
+  onDrain: () => void
+  onResume: () => void
+}) {
   const { t } = useTranslation()
   const usedBytes = Math.max(0, pool.totalBytes - pool.availableBytes)
   const usedPercent = pool.totalBytes > 0 ? (usedBytes / pool.totalBytes) * 100 : 0
+  const poolState = pool.state ?? "Active"
+  const weightPercent = typeof pool.writeWeight === "number" ? Math.round(pool.writeWeight * 1000) / 10 : null
+  const policyLabel = pool.storagePolicy
+    ? pool.storagePolicy.mode === "ErasureCoding"
+      ? `EC ${pool.storagePolicy.erasureDataShards}+${pool.storagePolicy.erasureParityShards}`
+      : `FullCopy ×${pool.storagePolicy.replicaCount}`
+    : null
+  const drainProgress = pool.drainProgress
 
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-border dark:bg-muted/30">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <div className="truncate text-sm font-bold">{pool.name}</div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="truncate text-sm font-bold">{pool.name}</div>
+            <Badge
+              variant={poolState === "Active" ? "secondary" : poolState === "Draining" ? "outline" : "destructive"}
+              className="text-[11px]"
+            >
+              {poolState}
+            </Badge>
+            {policyLabel && (
+              <Badge variant="outline" className="font-mono text-[11px]">
+                {policyLabel}
+              </Badge>
+            )}
+          </div>
           <div className="mt-1 text-xs text-muted-foreground">
             {t("cluster.pools.meta", { nodes: pool.nodeCount, disks: pool.diskCount })}
+            {weightPercent !== null && totalPoolCount > 1 ? ` · Write weight ${weightPercent}%` : ""}
           </div>
         </div>
-        <Badge variant="outline">{formatBytes(pool.totalBytes)}</Badge>
+        <div className="flex items-center gap-2">
+          <Badge variant="outline">{formatBytes(pool.totalBytes)}</Badge>
+          {totalPoolCount > 1 && poolState === "Active" && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onDrain}>
+              Drain
+            </Button>
+          )}
+          {totalPoolCount > 1 && (poolState === "Draining" || poolState === "Drained") && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={onResume}>
+              Resume
+            </Button>
+          )}
+        </div>
       </div>
       <Progress value={clampPercent(usedPercent)} className="mt-3 h-2 [&_[data-slot=progress-indicator]]:bg-blue-600" />
       <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
         <span>{t("cluster.pools.used", { value: formatBytes(usedBytes) })}</span>
         <span>{t("cluster.pools.available", { value: formatBytes(pool.availableBytes) })}</span>
       </div>
+      {drainProgress && (poolState === "Draining" || poolState === "Drained") && (
+        <div className="mt-2 rounded border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-200">
+          Migrated {formatNumber(drainProgress.migratedObjects)} objects ({formatBytes(drainProgress.migratedBytes)}) · Remaining{" "}
+          {formatNumber(drainProgress.remainingObjects)}
+          {drainProgress.failedObjects > 0 ? ` · Failed ${formatNumber(drainProgress.failedObjects)}` : ""}
+        </div>
+      )}
     </div>
   )
 }

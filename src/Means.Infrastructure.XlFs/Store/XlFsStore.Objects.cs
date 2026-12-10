@@ -799,7 +799,8 @@ public sealed partial class XlFsStore
                 && await IsProtectedVersionRecordAsync(existingBeforeMarker, cancellationToken);
             var markerId = Guid.NewGuid().ToString("N");
             var now = DateTimeOffset.UtcNow;
-            var marker = new XlObjectRecord(bucketName, key, markerId, markerId, string.Empty, 0, "application/octet-stream", now, true, new Dictionary<string, string>(), new Dictionary<string, string>(), null, null);
+            var markerClock = NextWriteClock();
+            var marker = new XlObjectRecord(bucketName, key, markerId, markerId, string.Empty, 0, "application/octet-stream", now, true, new Dictionary<string, string>(), new Dictionary<string, string>(), null, null, WriteClock: markerClock, PoolId: CurrentPoolId());
             await Db.PutBatchAsync([
                 new LogDbPut(Keys.Version(bucketName, key, markerId), Serialize(marker)),
                 new LogDbPut(Keys.CurrentObject(bucketName, key), Serialize(marker))
@@ -1184,6 +1185,8 @@ public sealed partial class XlFsStore
             ? NormalizeMetadata(tags)
             : EmptyCaseInsensitiveMetadata;
 
+        var writeClock = NextWriteClock();
+        var poolId = CurrentPoolId();
         var record = new XlObjectRecord(
             bucketName,
             key,
@@ -1199,7 +1202,9 @@ public sealed partial class XlFsStore
             cacheControl,
             contentDisposition,
             encryption,
-            storageClass);
+            storageClass,
+            writeClock,
+            poolId);
         var manifest = new XlObjectManifest(
             FormatVersion,
             bucketName,
@@ -1218,7 +1223,9 @@ public sealed partial class XlFsStore
             cacheControl,
             contentDisposition,
             encryption,
-            storageClass);
+            storageClass,
+            writeClock,
+            poolId);
         try
         {
             await WriteManifestCopiesAsync(bucketName, objectId, manifest, shards, cancellationToken, isNewObject: true);

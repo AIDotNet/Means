@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using Means.Core;
 using Means.Endpoints.Console;
 using Means.Endpoints.Iam;
+using Means.Services;
 
 namespace Means.Serialization;
 
@@ -129,6 +130,33 @@ namespace Means.Serialization;
 [JsonSerializable(typeof(StorageClusterInfo))]
 [JsonSerializable(typeof(StorageDiskInfo))]
 [JsonSerializable(typeof(StoragePoolInfo))]
+[JsonSerializable(typeof(PoolStoragePolicy))]
+[JsonSerializable(typeof(PoolDrainProgress))]
+[JsonSerializable(typeof(ClusterNodeRegistration))]
+[JsonSerializable(typeof(StorageDiskRegistration))]
+[JsonSerializable(typeof(PeerHeartbeatExchangeRequest))]
+[JsonSerializable(typeof(PeerHeartbeatExchangeResponse))]
+[JsonSerializable(typeof(ClusterControlMutationEntry))]
+[JsonSerializable(typeof(ClusterControlMutationBatch))]
+[JsonSerializable(typeof(ClusterControlMutateRequest))]
+[JsonSerializable(typeof(ClusterControlMutateResponse))]
+[JsonSerializable(typeof(ClusterControlSyncResponse))]
+[JsonSerializable(typeof(PoolObjectLocateResult))]
+[JsonSerializable(typeof(PoolPutObjectMetadata))]
+[JsonSerializable(typeof(PoolListRequest))]
+[JsonSerializable(typeof(PoolListedObjectItem))]
+[JsonSerializable(typeof(PoolListResponse))]
+[JsonSerializable(typeof(PoolMultipartInitiateRequest))]
+[JsonSerializable(typeof(PoolMultipartCompleteRequest))]
+[JsonSerializable(typeof(PoolBatchDeleteRequest))]
+[JsonSerializable(typeof(PoolCopyObjectRequest))]
+[JsonSerializable(typeof(PoolDrainStatusResponse))]
+[JsonSerializable(typeof(ClusterMetricsSummaryResponse))]
+[JsonSerializable(typeof(DeleteObjectResult))]
+[JsonSerializable(typeof(MultipartUploadInfo))]
+[JsonSerializable(typeof(MultipartPartInfo))]
+[JsonSerializable(typeof(ListPartsResult))]
+[JsonSerializable(typeof(ObjectTagSet))]
 [JsonSerializable(typeof(SystemSettings))]
 [JsonSerializable(typeof(TenantQuota))]
 [JsonSerializable(typeof(Dictionary<string, string>))]

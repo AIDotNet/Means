@@ -243,10 +243,31 @@ internal static class S3ResponseWriter
             return;
         }
 
-        content.Seek(start, SeekOrigin.Begin);
         var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(1024 * 64);
         try
         {
+            if (start > 0)
+            {
+                if (content.CanSeek)
+                {
+                    content.Seek(start, SeekOrigin.Begin);
+                }
+                else
+                {
+                    var toSkip = start;
+                    while (toSkip > 0)
+                    {
+                        var skipped = await content.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, toSkip)), cancellationToken);
+                        if (skipped == 0)
+                        {
+                            return;
+                        }
+
+                        toSkip -= skipped;
+                    }
+                }
+            }
+
             var remaining = length;
             while (remaining > 0)
             {

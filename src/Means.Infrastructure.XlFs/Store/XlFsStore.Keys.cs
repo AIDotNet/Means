@@ -22,7 +22,11 @@ public sealed partial class XlFsStore
         public const string ReplicationTaskPrefix = "replication/tasks/";
         public const string ReplicationStatusPrefix = "replication/status/";
         public const string SystemSettings = "sys:settings";
+        public const string ControlRevision = "sys:control_rev";
+        public const string ControlLogPrefix = "clog:";
         public const string ClusterInfo = "cluster:info";
+
+        public static string ControlLog(long revision) => ControlLogPrefix + revision.ToString("D20");
 
         public static string Bucket(string bucket) => "b:" + Escape(bucket);
 

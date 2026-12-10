@@ -1,8 +1,9 @@
 ﻿name: means-multinode
 
-# Current Means multi-node support is a topology/development scaffold.
-# Do not put a load balancer in front of these services until distributed metadata/RPC is implemented,
-# because each node owns an independent XlFs namespace.
+# Means Peer-to-Peer Multi-Pool Cluster (e.g. Server A 1T + Server B 2T = 3T).
+# Every node accepts S3 and Console traffic, replicates control-plane metadata
+# (buckets, IAM, policies, pool states) from the SystemPool leader, places new objects
+# proportionately by each Active pool's free space, and fans out GET/HEAD/LIST across pools.
 
 x-means-common: &means-common
   image: means:local
@@ -22,31 +23,48 @@ x-means-common: &means-common
 
     Means__Storage__ObjectsPath: "/data/objects"
     Means__Storage__Disks__0: "/data/xlfs/disk1"
-    Means__Storage__Disks__1: "/data/xlfs/disk2"
-    Means__Storage__Disks__2: "/data/xlfs/disk3"
-    Means__Storage__Disks__3: "/data/xlfs/disk4"
-    Means__Storage__DeploymentId: "${MEANS_DEPLOYMENT_ID:-means-local-multinode}"
-    Means__Storage__ErasureDataShards: "2"
-    Means__Storage__ErasureParityShards: "2"
-    Means__Storage__WriteQuorum: "3"
+    Means__Storage__DeploymentId: "${MEANS_DEPLOYMENT_ID:-means-multipool}"
+    Means__Storage__ErasureDataShards: "1"
+    Means__Storage__ErasureParityShards: "0"
+    Means__Storage__ReplicaCount: "1"
+    Means__Storage__WriteQuorum: "1"
     Means__Storage__ReadQuorum: "1"
     Means__Storage__MetaSyncMode: "${MEANS_META_SYNC_MODE:-Always}"
     Means__Storage__VerifyChecksumOnRead: "${MEANS_VERIFY_CHECKSUM_ON_READ:-false}"
-    # Bootstrap S3 credentials. Prefer host env MEANS_ACCESS_KEY / MEANS_SECRET_KEY.
-    # Compose only interpolates ${...} from the host/.env — not from sibling keys in this block.
-    # On every startup Means re-applies these values to the bootstrap access key metadata,
-    # so changing them and recreating containers takes effect without wiping volumes.
     Means__Storage__DefaultAccessKey: "${MEANS_ACCESS_KEY:-meansadmin}"
     Means__Storage__DefaultSecretKey: "${MEANS_SECRET_KEY:-meansadmin-local-secret}"
     Means__Storage__MultipartUploadCleanupAgeHours: "24"
     Means__Storage__MultipartUploadCleanupIntervalMinutes: "60"
 
-    Means__Cluster__ClusterId: "means-compose"
-    Means__Cluster__ClusterName: "Means Compose Cluster"
-    Means__Cluster__PoolId: "pool-1"
-    Means__Cluster__PoolName: "Pool 1"
+    # Shared Multi-Pool Cluster Topology (identical on all peer nodes)
+    Means__Cluster__ClusterId: "means-multipool"
+    Means__Cluster__ClusterName: "Means Multi-Pool Cluster"
+    Means__Cluster__SystemPoolId: "pool-1"
+    Means__Cluster__PlacementStrategy: "FreeSpaceWeighted"
+    Means__Cluster__PeerHeartbeatIntervalSeconds: "5"
+    Means__Cluster__OfflineAfterSeconds: "30"
     Means__Cluster__InternalAuthToken: "${MEANS_CLUSTER_INTERNAL_TOKEN:-means-cluster-local-secret}"
     Means__Cluster__MaxShardTransferBytes: "${MEANS_MAX_SHARD_TRANSFER_BYTES:-5368709120}"
+
+    # Pool 1: Server A (e.g. 1T)
+    Means__Cluster__Pools__0__PoolId: "pool-1"
+    Means__Cluster__Pools__0__Name: "Pool 1 (Node A)"
+    Means__Cluster__Pools__0__Storage__Mode: "FullCopy"
+    Means__Cluster__Pools__0__Storage__ReplicaCount: "1"
+    Means__Cluster__Pools__0__Storage__WriteQuorum: "1"
+    Means__Cluster__Pools__0__Storage__ReadQuorum: "1"
+    Means__Cluster__Pools__0__Nodes__0__NodeId: "means-node1"
+    Means__Cluster__Pools__0__Nodes__0__Endpoint: "http://means-node1:8080"
+
+    # Pool 2: Server B (e.g. 2T)
+    Means__Cluster__Pools__1__PoolId: "pool-2"
+    Means__Cluster__Pools__1__Name: "Pool 2 (Node B)"
+    Means__Cluster__Pools__1__Storage__Mode: "FullCopy"
+    Means__Cluster__Pools__1__Storage__ReplicaCount: "1"
+    Means__Cluster__Pools__1__Storage__WriteQuorum: "1"
+    Means__Cluster__Pools__1__Storage__ReadQuorum: "1"
+    Means__Cluster__Pools__1__Nodes__0__NodeId: "means-node2"
+    Means__Cluster__Pools__1__Nodes__0__Endpoint: "http://means-node2:8080"
 
     Means__RequestLimits__MaxUploadSizeBytes: "${MEANS_MAX_UPLOAD_SIZE_BYTES:-1073741824}"
     Means__RequestLimits__MaxConcurrentUploadRequests: "${MEANS_MAX_CONCURRENT_UPLOADS:-64}"
@@ -67,16 +85,15 @@ services:
       - "${MEANS_NODE1_HTTP_PORT:-5181}:8080"
     environment:
       <<: *means-common-env
-      Means__Storage__SetId: "set-node1"
+      Means__Storage__SetId: "set-pool-1"
       Means__Cluster__NodeId: "means-node1"
+      Means__Cluster__PoolId: "pool-1"
+      Means__Cluster__PoolName: "Pool 1 (Node A)"
       Means__Cluster__NodeEndpoint: "http://means-node1:8080"
-      Means__Cluster__ObjectDiskId: "means-node1-objects"
+      Means__Cluster__ObjectDiskId: "means-node1-disk1"
     volumes:
       - means-node1-objects:/data/objects
       - means-node1-disk1:/data/xlfs/disk1
-      - means-node1-disk2:/data/xlfs/disk2
-      - means-node1-disk3:/data/xlfs/disk3
-      - means-node1-disk4:/data/xlfs/disk4
 
   means-node2:
     <<: *means-common
@@ -85,48 +102,18 @@ services:
       - "${MEANS_NODE2_HTTP_PORT:-5182}:8080"
     environment:
       <<: *means-common-env
-      Means__Storage__SetId: "set-node2"
+      Means__Storage__SetId: "set-pool-2"
       Means__Cluster__NodeId: "means-node2"
+      Means__Cluster__PoolId: "pool-2"
+      Means__Cluster__PoolName: "Pool 2 (Node B)"
       Means__Cluster__NodeEndpoint: "http://means-node2:8080"
-      Means__Cluster__ObjectDiskId: "means-node2-objects"
+      Means__Cluster__ObjectDiskId: "means-node2-disk1"
     volumes:
       - means-node2-objects:/data/objects
       - means-node2-disk1:/data/xlfs/disk1
-      - means-node2-disk2:/data/xlfs/disk2
-      - means-node2-disk3:/data/xlfs/disk3
-      - means-node2-disk4:/data/xlfs/disk4
-
-  means-node3:
-    <<: *means-common
-    container_name: means-node3
-    ports:
-      - "${MEANS_NODE3_HTTP_PORT:-5183}:8080"
-    environment:
-      <<: *means-common-env
-      Means__Storage__SetId: "set-node3"
-      Means__Cluster__NodeId: "means-node3"
-      Means__Cluster__NodeEndpoint: "http://means-node3:8080"
-      Means__Cluster__ObjectDiskId: "means-node3-objects"
-    volumes:
-      - means-node3-objects:/data/objects
-      - means-node3-disk1:/data/xlfs/disk1
-      - means-node3-disk2:/data/xlfs/disk2
-      - means-node3-disk3:/data/xlfs/disk3
-      - means-node3-disk4:/data/xlfs/disk4
 
 volumes:
   means-node1-objects:
   means-node1-disk1:
-  means-node1-disk2:
-  means-node1-disk3:
-  means-node1-disk4:
   means-node2-objects:
   means-node2-disk1:
-  means-node2-disk2:
-  means-node2-disk3:
-  means-node2-disk4:
-  means-node3-objects:
-  means-node3-disk1:
-  means-node3-disk2:
-  means-node3-disk3:
-  means-node3-disk4:

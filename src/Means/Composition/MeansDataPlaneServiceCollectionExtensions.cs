@@ -64,9 +64,32 @@ public static class MeansDataPlaneServiceCollectionExtensions
 
         // XlFs is the storage backend; metadata is handled by the in-process MeansLogDb.
         services.AddSingleton<IStorageClassPolicy>(IStorageClassPolicy.Default);
+        services.AddSingleton(sp =>
+        {
+            var clusterOpts = sp.GetRequiredService<IOptions<ClusterOptions>>().Value;
+            return new HybridLogicalClock(clusterOpts.ResolveSelfNodeId());
+        });
+        services.AddSingleton<IClusterHttpClientFactory, DefaultClusterHttpClientFactory>();
+        services.AddSingleton<ClusterPeerStateRegistry>();
+        services.AddSingleton<IClusterPeerClient, HttpClusterPeerClient>();
+        services.AddSingleton(sp =>
+        {
+            var seed = configuration["Means:Cluster:PlacementSeed"] ?? "means-v1";
+            return new FreeSpaceWeightedPoolPlanner(seed);
+        });
+        services.AddSingleton<IObjectPlacementPlanner>(sp =>
+        {
+            var strategy = configuration["Means:Cluster:PlacementStrategy"];
+            var seed = configuration["Means:Cluster:PlacementSeed"] ?? "means-v1";
+            return string.Equals(strategy, "DeterministicHash", StringComparison.OrdinalIgnoreCase)
+                ? new DeterministicObjectPlacementPlanner(seed)
+                : sp.GetRequiredService<FreeSpaceWeightedPoolPlanner>();
+        });
         services.AddSingleton<XlFsStore>();
-        services.AddSingleton<IObjectStore>(services => services.GetRequiredService<XlFsStore>());
-        services.AddSingleton<IObjectLockStore>(services => services.GetRequiredService<XlFsStore>());
+        services.AddSingleton<IClusterControlPlaneCoordinator, ClusterControlPlaneCoordinator>();
+        services.AddSingleton<ClusterRoutingObjectStore>();
+        services.AddSingleton<IObjectStore>(services => services.GetRequiredService<ClusterRoutingObjectStore>());
+        services.AddSingleton<IObjectLockStore>(services => services.GetRequiredService<ClusterRoutingObjectStore>());
         services.AddSingleton<IQuotaStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IAccessKeyStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IBucketEncryptionStore>(services => services.GetRequiredService<XlFsStore>());
@@ -82,10 +105,10 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.AddSingleton<IReplicationStore>(services => services.GetRequiredService<XlFsStore>());
         services.AddSingleton<IObjectReplicationClient, HttpObjectReplicationClient>();
         services.AddSingleton<ReplicationWorkerService>();
-        services.AddSingleton<IObjectPlacementPlanner>(
-            _ => new DeterministicObjectPlacementPlanner(configuration["Means:Cluster:PlacementSeed"] ?? "means-v1"));
         services.AddSingleton<IBackgroundTaskRegistry, BackgroundTaskRegistry>();
         services.AddSingleton<IBackgroundTaskManager, BackgroundTaskManager>();
+        services.AddSingleton<LocalClusterNodeHeartbeatService>();
+        services.AddSingleton<PoolDrainMigrationService>();
         services.AddSingleton<UploadConcurrencyLimiter>();
         services.AddSingleton<ApiRateLimitStore>();
         services.AddSingleton<LoginAttemptTracker>();
@@ -94,7 +117,8 @@ public static class MeansDataPlaneServiceCollectionExtensions
         services.AddSingleton<SigV4RequestVerifier>();
         services.AddSingleton<SystemSettingsService>();
         services.AddHostedService<MetadataStoreWarmupService>();
-        services.AddHostedService<LocalClusterNodeHeartbeatService>();
+        services.AddHostedService(sp => sp.GetRequiredService<LocalClusterNodeHeartbeatService>());
+        services.AddHostedService(sp => sp.GetRequiredService<PoolDrainMigrationService>());
         services.AddHostedService<DiskHealthIsolationService>();
         services.AddHostedService<ReplicaRepairService>();
         services.AddHostedService<StorageMaintenanceService>();

@@ -12,6 +12,51 @@ public static class StorageDiskStatuses
     public const string Offline = "Offline";
 }
 
+public static class StoragePoolStates
+{
+    public const string Active = "Active";
+    public const string Draining = "Draining";
+    public const string Drained = "Drained";
+    public const string Offline = "Offline";
+}
+
+public static class PoolStorageModes
+{
+    public const string FullCopy = "FullCopy";
+    public const string ErasureCoding = "ErasureCoding";
+}
+
+public sealed record PoolStoragePolicy(
+    string Mode,
+    int ReplicaCount,
+    int ErasureDataShards,
+    int ErasureParityShards,
+    int WriteQuorum,
+    int ReadQuorum)
+{
+    public double EffectiveCapacityRatio =>
+        string.Equals(Mode, PoolStorageModes.ErasureCoding, StringComparison.OrdinalIgnoreCase)
+            && ErasureDataShards > 0
+            && ErasureDataShards + ErasureParityShards > 0
+            ? (double)ErasureDataShards / (ErasureDataShards + ErasureParityShards)
+            : 1.0 / Math.Max(1, ReplicaCount);
+
+    public int RequiredShards =>
+        string.Equals(Mode, PoolStorageModes.ErasureCoding, StringComparison.OrdinalIgnoreCase)
+            && ErasureParityShards > 0
+            ? Math.Max(1, ErasureDataShards) + ErasureParityShards
+            : Math.Max(1, Math.Max(ReplicaCount, WriteQuorum));
+}
+
+public sealed record PoolDrainProgress(
+    long MigratedObjects,
+    long FailedObjects,
+    long RemainingObjects,
+    long MigratedBytes,
+    DateTimeOffset? StartedAt,
+    DateTimeOffset? UpdatedAt,
+    string? LastError = null);
+
 public sealed record StorageClusterInfo(
     string ClusterId,
     string Name,
@@ -25,7 +70,11 @@ public sealed record StoragePoolInfo(
     int NodeCount,
     int DiskCount,
     long TotalBytes,
-    long AvailableBytes);
+    long AvailableBytes,
+    string State = StoragePoolStates.Active,
+    PoolStoragePolicy? StoragePolicy = null,
+    double WriteWeight = 0,
+    PoolDrainProgress? DrainProgress = null);
 
 public sealed record StorageDiskInfo(
     string DiskId,

@@ -6,13 +6,16 @@ using Microsoft.Extensions.Options;
 namespace Means.Services;
 
 /// <summary>
-/// Registers the current process as a storage node and refreshes its disk heartbeat.
-/// This is still a single-node heartbeat, but it establishes the control-plane contract
-/// required by later placement, repair, and rebalance workers.
+/// Registers the current process as a storage node, refreshes its disk heartbeat,
+/// and in multi-pool mode exchanges peer mesh heartbeats + control-plane revision sync
+/// with all configured cluster peers.
 /// </summary>
 public sealed class LocalClusterNodeHeartbeatService : BackgroundService
 {
-    private readonly IClusterStore _clusterStore;
+    private readonly XlFsStore _localStore;
+    private readonly IClusterPeerClient _peerClient;
+    private readonly IClusterControlPlaneCoordinator _controlPlane;
+    private readonly ClusterPeerStateRegistry _peerStates;
     private readonly IOptions<ClusterOptions> _clusterOptions;
     private readonly IOptions<XlFsOptions> _storageOptions;
     private readonly IBackgroundTaskRegistry _backgroundTasks;
@@ -20,18 +23,27 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
     private readonly BackgroundTaskDescriptor _task;
 
     public LocalClusterNodeHeartbeatService(
-        IClusterStore clusterStore,
+        XlFsStore localStore,
+        IClusterPeerClient peerClient,
+        IClusterControlPlaneCoordinator controlPlane,
+        ClusterPeerStateRegistry peerStates,
         IOptions<ClusterOptions> clusterOptions,
         IOptions<XlFsOptions> storageOptions,
         IBackgroundTaskRegistry backgroundTasks,
         ILogger<LocalClusterNodeHeartbeatService> logger)
     {
-        _clusterStore = clusterStore;
+        _localStore = localStore;
+        _peerClient = peerClient;
+        _controlPlane = controlPlane;
+        _peerStates = peerStates;
         _clusterOptions = clusterOptions;
         _storageOptions = storageOptions;
         _backgroundTasks = backgroundTasks;
         _logger = logger;
-        _task = BackgroundTaskDescriptors.ClusterHeartbeat(_clusterOptions.Value.HeartbeatIntervalSeconds);
+        var interval = clusterOptions.Value.IsMultiPoolEnabled
+            ? clusterOptions.Value.PeerHeartbeatIntervalSeconds
+            : clusterOptions.Value.HeartbeatIntervalSeconds;
+        _task = BackgroundTaskDescriptors.ClusterHeartbeat(interval);
         _backgroundTasks.Register(_task);
     }
 
@@ -39,12 +51,15 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            await RefreshNodeAsync(stoppingToken);
+            await RefreshNowAsync(stoppingToken);
 
-            var interval = TimeSpan.FromSeconds(Math.Max(5, _clusterOptions.Value.HeartbeatIntervalSeconds));
+            var options = _clusterOptions.Value;
+            var intervalSeconds = options.IsMultiPoolEnabled
+                ? Math.Max(2, options.PeerHeartbeatIntervalSeconds)
+                : Math.Max(5, options.HeartbeatIntervalSeconds);
             try
             {
-                await Task.Delay(interval, stoppingToken);
+                await Task.Delay(TimeSpan.FromSeconds(intervalSeconds), stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -53,7 +68,7 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
         }
     }
 
-    private async Task RefreshNodeAsync(CancellationToken cancellationToken)
+    public async Task RefreshNowAsync(CancellationToken cancellationToken)
     {
         try
         {
@@ -62,9 +77,9 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
                 async token =>
                 {
                     var now = DateTimeOffset.UtcNow;
-                    var registration = CreateRegistration(now);
-                    await _clusterStore.RegisterNodeAsync(registration, token);
-                    await _clusterStore.HeartbeatNodeAsync(
+                    var registration = CreateLocalRegistration(now);
+                    await _localStore.RegisterNodeAsync(registration, token);
+                    await _localStore.HeartbeatNodeAsync(
                         new ClusterNodeHeartbeat(
                             registration.NodeId,
                             registration.Disks.Select(disk => new StorageDiskHeartbeat(
@@ -76,7 +91,95 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
                                 disk.CapacityGroupId)).ToArray(),
                             now),
                         token);
-                    return $"node={registration.NodeId}; disks={registration.Disks.Count}";
+
+                    var options = _clusterOptions.Value;
+                    if (!options.IsMultiPoolEnabled)
+                    {
+                        return $"node={registration.NodeId}; disks={registration.Disks.Count}";
+                    }
+
+                    // Ensure configured pool policies are persisted locally.
+                    foreach (var poolConfig in options.Pools)
+                    {
+                        if (!string.IsNullOrWhiteSpace(poolConfig.PoolId))
+                        {
+                            await _localStore.SetPoolPolicyAsync(
+                                poolConfig.PoolId,
+                                poolConfig.Name,
+                                poolConfig.Storage.ToPolicy(),
+                                token);
+                        }
+                    }
+
+                    var (localObjCount, localUsedBytes, localUsages) = await _localStore.GetLocalUsageSummaryAsync(token);
+                    var localRev = await _localStore.GetControlRevisionAsync(token);
+                    var localPoolState = await _localStore.GetPoolStateAsync(registration.PoolId, token);
+                    var localDrainProgress = await _localStore.GetPoolDrainProgressAsync(registration.PoolId, token);
+                    _peerStates.Record(new PeerLiveMetricsSnapshot(
+                        registration.NodeId,
+                        registration.PoolId,
+                        localRev,
+                        localObjCount,
+                        localUsedBytes,
+                        localUsages,
+                        now));
+
+                    if (!_peerClient.Enabled)
+                    {
+                        return $"node={registration.NodeId}; disks={registration.Disks.Count}; peers=disabled";
+                    }
+
+                    var request = new PeerHeartbeatExchangeRequest(
+                        registration,
+                        localRev,
+                        _controlPlane.NextClock().Format(),
+                        localObjCount,
+                        localUsedBytes,
+                        localPoolState,
+                        localDrainProgress,
+                        localUsages);
+
+                    var peers = options.EnumerateAllConfiguredNodes()
+                        .Where(item => !string.Equals(item.Node.NodeId.Trim(), registration.NodeId, StringComparison.Ordinal))
+                        .ToArray();
+
+                    var onlinePeers = 0;
+                    var needControlSync = false;
+                    await Parallel.ForEachAsync(
+                        peers,
+                        new ParallelOptions { MaxDegreeOfParallelism = 8, CancellationToken = token },
+                        async (peer, ct) =>
+                        {
+                            try
+                            {
+                                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                timeoutCts.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(options.PeerRequestTimeoutSeconds, 2, 30)));
+                                var response = await _peerClient.ExchangeHeartbeatAsync(peer.Node.Endpoint, request, timeoutCts.Token);
+                                await RecordRemoteHeartbeatAsync(
+                                    response.Node,
+                                    response.ControlRevision,
+                                    response.ObjectCount,
+                                    response.UsedBytes,
+                                    response.BucketUsages ?? [],
+                                    ct);
+                                Interlocked.Increment(ref onlinePeers);
+                                if (!_controlPlane.IsSystemLeader && response.ControlRevision > localRev)
+                                {
+                                    needControlSync = true;
+                                }
+                            }
+                            catch (Exception ex) when (!ct.IsCancellationRequested)
+                            {
+                                _logger.LogDebug(ex, "Peer heartbeat to {PeerNodeId} ({Endpoint}) failed.", peer.Node.NodeId, peer.Node.Endpoint);
+                            }
+                        });
+
+                    if (!_controlPlane.IsSystemLeader && (needControlSync || localRev == 0))
+                    {
+                        await _controlPlane.SyncFromLeaderAsync(token);
+                    }
+
+                    return $"node={registration.NodeId}; disks={registration.Disks.Count}; peersOnline={onlinePeers}/{peers.Length}; rev={localRev}";
                 },
                 cancellationToken);
         }
@@ -85,28 +188,70 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to refresh local cluster node heartbeat.");
+            _logger.LogWarning(ex, "Failed to refresh cluster node heartbeat.");
         }
     }
 
-    private ClusterNodeRegistration CreateRegistration(DateTimeOffset now)
+    public async Task RecordRemoteHeartbeatAsync(
+        ClusterNodeRegistration remoteNode,
+        long remoteControlRevision,
+        long objectCount,
+        long usedBytes,
+        IReadOnlyList<BucketUsageInfo> bucketUsages,
+        CancellationToken cancellationToken)
+    {
+        await _localStore.RegisterNodeAsync(remoteNode, cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        await _localStore.HeartbeatNodeAsync(
+            new ClusterNodeHeartbeat(
+                remoteNode.NodeId,
+                remoteNode.Disks.Select(disk => new StorageDiskHeartbeat(
+                    disk.DiskId,
+                    disk.TotalBytes,
+                    disk.AvailableBytes,
+                    disk.Status,
+                    now,
+                    disk.CapacityGroupId)).ToArray(),
+                now),
+            cancellationToken);
+        _peerStates.Record(new PeerLiveMetricsSnapshot(
+            remoteNode.NodeId,
+            remoteNode.PoolId,
+            remoteControlRevision,
+            objectCount,
+            usedBytes,
+            bucketUsages,
+            now));
+    }
+
+    public ClusterNodeRegistration CreateLocalRegistration(DateTimeOffset now)
     {
         var options = _clusterOptions.Value;
-        var disks = ReadObjectDisks(options);
+        var nodeId = options.ResolveSelfNodeId();
+        var poolId = options.ResolveSelfPoolId();
+        var poolName = options.ResolveSelfPoolName();
+        var endpoint = options.ResolveSelfNodeEndpoint();
+        var configuredNode = options.Pools
+            .SelectMany(pool => pool.Nodes)
+            .FirstOrDefault(node => string.Equals(node.NodeId.Trim(), nodeId, StringComparison.Ordinal));
+        var faultDomain = Normalize(
+            !string.IsNullOrWhiteSpace(configuredNode?.FaultDomain) ? configuredNode.FaultDomain : options.FaultDomain,
+            nodeId);
+        var disks = ReadObjectDisks(options, poolId);
         return new ClusterNodeRegistration(
             Normalize(options.ClusterId, "local"),
             Normalize(options.ClusterName, "Local Means Cluster"),
-            Normalize(options.NodeId, Environment.MachineName),
+            nodeId,
             Environment.MachineName,
-            Normalize(options.NodeEndpoint, "http://localhost"),
-            Normalize(options.PoolId, "pool-1"),
-            Normalize(options.PoolName, "Pool 1"),
+            endpoint,
+            poolId,
+            poolName,
             disks,
             now,
-            Normalize(options.FaultDomain, Normalize(options.NodeId, Environment.MachineName)));
+            faultDomain);
     }
 
-    private IReadOnlyList<StorageDiskRegistration> ReadObjectDisks(ClusterOptions options)
+    private IReadOnlyList<StorageDiskRegistration> ReadObjectDisks(ClusterOptions options, string poolId)
     {
         var storage = _storageOptions.Value;
         var configuredRoots = storage.Disks
@@ -129,7 +274,7 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
                 var capacity = StoragePathCapacityReader.Read(path);
                 disks.Add(new StorageDiskRegistration(
                     ReadFormattedDiskId(path, fallbackDiskId),
-                    Normalize(options.PoolId, "pool-1"),
+                    poolId,
                     path,
                     capacity.TotalBytes,
                     capacity.AvailableBytes,
@@ -140,7 +285,7 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
             {
                 disks.Add(new StorageDiskRegistration(
                     fallbackDiskId,
-                    Normalize(options.PoolId, "pool-1"),
+                    poolId,
                     path,
                     0,
                     0,

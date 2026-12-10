@@ -30,7 +30,9 @@ public sealed record XlObjectManifest(
     string? CacheControl,
     string? ContentDisposition,
     ObjectEncryptionMetadata? Encryption = null,
-    string? StorageClass = null);
+    string? StorageClass = null,
+    string? WriteClock = null,
+    string? PoolId = null);
 
 public sealed record XlErasureInfo(
     string Algorithm,
@@ -71,7 +73,9 @@ public sealed record XlObjectRecord(
     string? CacheControl,
     string? ContentDisposition,
     ObjectEncryptionMetadata? Encryption = null,
-    string? StorageClass = null);
+    string? StorageClass = null,
+    string? WriteClock = null,
+    string? PoolId = null);
 
 public sealed record XlBucketRecord(string Name, DateTimeOffset CreatedAt, string? TenantId = null);
 
@@ -133,7 +137,10 @@ public sealed record XlStoragePoolRecord(
     string ClusterId,
     string Name,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string State = StoragePoolStates.Active,
+    PoolDrainProgress? DrainProgress = null,
+    PoolStoragePolicy? StoragePolicy = null);
 
 public sealed record XlRequestMetricAggregate(
     DateTimeOffset HourUtc,
@@ -195,6 +202,10 @@ public sealed record XlRequestMetricAggregate(
 [JsonSerializable(typeof(StorageClusterInfo))]
 [JsonSerializable(typeof(SystemSettings))]
 [JsonSerializable(typeof(TenantQuota))]
+[JsonSerializable(typeof(PoolStoragePolicy))]
+[JsonSerializable(typeof(PoolDrainProgress))]
+[JsonSerializable(typeof(ClusterControlMutationEntry))]
+[JsonSerializable(typeof(ClusterControlMutationBatch))]
 [JsonSerializable(typeof(Dictionary<string, string>))]
 [JsonSerializable(typeof(string))]
 internal sealed partial class XlJsonContext : JsonSerializerContext;

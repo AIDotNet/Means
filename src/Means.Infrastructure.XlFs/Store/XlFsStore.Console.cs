@@ -318,7 +318,7 @@ public sealed partial class XlFsStore
     {
         var stats = Db.GetStats();
         var syncMode = NormalizeMetaSyncMode(stats.SyncMode);
-        const bool sharedNamespace = false;
+        var sharedNamespace = IsSharedNamespaceEnabled;
         return new MetadataDiagnostics(
             0,
             0,

@@ -144,6 +144,31 @@ export type StorageClusterInfo = {
   createdAt: string
 }
 
+export type PoolStoragePolicy = {
+  mode: "FullCopy" | "ErasureCoding" | string
+  replicaCount: number
+  erasureDataShards: number
+  erasureParityShards: number
+  writeQuorum: number
+  readQuorum: number
+}
+
+export type PoolDrainProgress = {
+  migratedObjects: number
+  failedObjects: number
+  remainingObjects: number
+  migratedBytes: number
+  startedAt: string | null
+  updatedAt: string | null
+  lastError: string | null
+}
+
+export type PoolDrainStatusResponse = {
+  poolId: string
+  state: string
+  progress: PoolDrainProgress | null
+}
+
 export type StoragePoolInfo = {
   poolId: string
   clusterId: string
@@ -153,6 +178,10 @@ export type StoragePoolInfo = {
   diskCount: number
   totalBytes: number
   availableBytes: number
+  state?: "Active" | "Draining" | "Drained" | "Offline" | string
+  storagePolicy?: PoolStoragePolicy | null
+  writeWeight?: number
+  drainProgress?: PoolDrainProgress | null
 }
 
 export type StorageDiskInfo = {
@@ -785,6 +814,20 @@ export const api = {
   dashboardStats: (hours = 24) =>
     request<DashboardStats>(`/api/console/dashboard-stats?hours=${hours}`),
   cluster: () => request<ClusterTopology>("/api/console/cluster"),
+  poolDrainStatus: (poolId: string) =>
+    request<PoolDrainStatusResponse>(`/api/console/cluster/pools/${encodeURIComponent(poolId)}/drain-status`),
+  drainPool: (poolId: string) =>
+    request<PoolDrainStatusResponse>(`/api/console/cluster/pools/${encodeURIComponent(poolId)}/drain`, {
+      method: "POST",
+    }),
+  resumePool: (poolId: string) =>
+    request<PoolDrainStatusResponse>(`/api/console/cluster/pools/${encodeURIComponent(poolId)}/resume`, {
+      method: "POST",
+    }),
+  rebalancePools: () =>
+    request<PoolDrainStatusResponse>("/api/console/cluster/rebalance", {
+      method: "POST",
+    }),
   diagnostics: () => request<ClusterDiagnostics>("/api/console/diagnostics"),
   backgroundTasks: () => request<BackgroundTaskManagement>("/api/console/background-tasks"),
   runBackgroundTask: (taskId: string) =>

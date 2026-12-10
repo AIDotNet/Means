@@ -294,6 +294,13 @@ internal static class S3ObjectEndpoint
             S3RequestParser.GetHeader(context, "x-amz-replication-status"),
             ObjectReplicationStatuses.Replica,
             StringComparison.OrdinalIgnoreCase);
+        var expectedLength = long.TryParse(
+                S3RequestParser.GetHeader(context, "x-amz-decoded-content-length"),
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var decodedLength)
+            ? decodedLength
+            : context.Request.ContentLength;
         var info = await store.PutObjectAsync(
             new PutObjectRequest(
                 bucketName,
@@ -311,7 +318,8 @@ internal static class S3ObjectEndpoint
                 legalHold,
                 authorizer.CurrentTenantId ?? S3RequestParser.ResolveRequestTenantId(context, actor),
                 S3RequestParser.ExtractTagging(context),
-                isReplica),
+                isReplica,
+                expectedLength),
             cancellationToken);
 
         context[S3MetricKind.IngressBytes] = info.ContentLength;
@@ -564,12 +572,22 @@ internal static class S3ObjectEndpoint
     private sealed class BoundedReadStream : Stream
     {
         private readonly Stream _inner;
+        private long _skipRemaining;
         private long _remaining;
 
         public BoundedReadStream(Stream inner, long start, long length)
         {
             _inner = inner;
-            _inner.Seek(start, SeekOrigin.Begin);
+            if (start > 0 && _inner.CanSeek)
+            {
+                _inner.Seek(start, SeekOrigin.Begin);
+                _skipRemaining = 0;
+            }
+            else
+            {
+                _skipRemaining = Math.Max(0, start);
+            }
+
             _remaining = length;
         }
 
@@ -581,6 +599,29 @@ internal static class S3ObjectEndpoint
         public override void Flush() { }
         public override int Read(byte[] buffer, int offset, int count)
         {
+            if (_skipRemaining > 0)
+            {
+                var skipBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+                try
+                {
+                    while (_skipRemaining > 0)
+                    {
+                        var skipped = _inner.Read(skipBuf, 0, (int)Math.Min(skipBuf.Length, _skipRemaining));
+                        if (skipped == 0)
+                        {
+                            _remaining = 0;
+                            return 0;
+                        }
+
+                        _skipRemaining -= skipped;
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(skipBuf);
+                }
+            }
+
             if (_remaining <= 0)
             {
                 return 0;
@@ -593,6 +634,29 @@ internal static class S3ObjectEndpoint
 
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
+            if (_skipRemaining > 0)
+            {
+                var skipBuf = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+                try
+                {
+                    while (_skipRemaining > 0)
+                    {
+                        var skipped = await _inner.ReadAsync(skipBuf.AsMemory(0, (int)Math.Min(skipBuf.Length, _skipRemaining)), cancellationToken);
+                        if (skipped == 0)
+                        {
+                            _remaining = 0;
+                            return 0;
+                        }
+
+                        _skipRemaining -= skipped;
+                    }
+                }
+                finally
+                {
+                    System.Buffers.ArrayPool<byte>.Shared.Return(skipBuf);
+                }
+            }
+
             if (_remaining <= 0)
             {
                 return 0;

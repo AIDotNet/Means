@@ -967,9 +967,12 @@ public sealed partial class XlFsStore
                 .Where(node => string.Equals(node.Status, ClusterNodeStatuses.Online, StringComparison.Ordinal))
                 .SelectMany(node => node.Disks)
                 .Count(disk => string.Equals(disk.Status, StorageDiskStatuses.Online, StringComparison.Ordinal));
+            var configuredReplicaTarget = _options.ReplicaCount > 1 || WriteQuorum == 1
+                ? Math.Max(WriteQuorum, Math.Max(1, _options.ReplicaCount))
+                : Math.Max(WriteQuorum, _disks.Count(disk => disk.Online));
             var desiredReplicas = Math.Min(
                 Math.Min(onlineDiskCount, 16),
-                Math.Max(WriteQuorum, _disks.Count(disk => disk.Online)));
+                configuredReplicaTarget);
             if (desiredReplicas < WriteQuorum)
             {
                 return null;

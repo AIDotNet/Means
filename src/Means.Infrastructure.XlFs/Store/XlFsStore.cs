@@ -75,6 +75,7 @@ public sealed partial class XlFsStore : IObjectStore,
 
         _initLock.Dispose();
         _auditLock.Dispose();
+        _controlPlaneLock.Dispose();
     }
 
     public Task InitializeAsync(CancellationToken cancellationToken)
@@ -131,6 +132,11 @@ public sealed partial class XlFsStore : IObjectStore,
             await EnsureBootstrapAccessKeyAsync(cancellationToken);
             await InitializeAuditChainStateAsync(cancellationToken);
 
+            if (_clusterCoordinator?.IsMultiPoolEnabled == true)
+            {
+                _db.MutationInterceptor = InterceptControlPlaneMutationsAsync;
+            }
+
             _initialized = true;
         }
         finally
@@ -158,9 +164,8 @@ public sealed partial class XlFsStore : IObjectStore,
                 return;
             }
 
-            await Db.PutJsonAsync(
-                Keys.AccessKey(accessKey),
-                new XlAccessKeyRecord(accessKey, secretKey, true, DateTimeOffset.UtcNow),
+            await Db.PutBatchRawAsync(
+                [new LogDbPut(Keys.AccessKey(accessKey), Serialize(new XlAccessKeyRecord(accessKey, secretKey, true, DateTimeOffset.UtcNow)))],
                 cancellationToken);
             return;
         }
@@ -170,9 +175,8 @@ public sealed partial class XlFsStore : IObjectStore,
         // Preserve Enabled/Policy so console disable/delete workflows remain durable across restarts.
         if (!string.Equals(existing.SecretKey, secretKey, StringComparison.Ordinal))
         {
-            await Db.PutJsonAsync(
-                Keys.AccessKey(accessKey),
-                existing with { SecretKey = secretKey },
+            await Db.PutBatchRawAsync(
+                [new LogDbPut(Keys.AccessKey(accessKey), Serialize(existing with { SecretKey = secretKey }))],
                 cancellationToken);
         }
     }
