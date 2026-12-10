@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 1.0.2001 - 2026-12-10
+
+### Distributed Multi-Pool Storage
+
+- Added peer-to-peer multi-pool cluster support (`Means:Cluster:Pools`), enabling heterogeneous nodes and storage capacities (for example, Server A 1 TB + Server B 2 TB) to aggregate into a single shared S3 namespace with any node serving S3 and Console traffic.
+- Added `FreeSpaceWeightedPoolPlanner` to distribute writes proportionately to each active pool's effective available capacity (accounting for per-pool `FullCopy` / `ErasureCoding` overhead and write watermarks) while skipping `Draining`, `Drained`, and `Offline` pools.
+- Added dual-plane metadata separation and ordered control-plane replication (`MeansLogDb` mutation interceptor, monotonic `ControlRevision` log `clog:*`, follower-to-leader forwarding, revision gap detection with automatic leader catch-up sync, read-only anti-split-brain safeguard when the system pool leader is unreachable, and 128-bit `HlcTimestamp` causal ordering).
+- Added `ClusterRoutingObjectStore` and `/api/internal/cluster/*` pool-scoped HTTP/2 RPC endpoints (query-parameter key encoding for lossless arbitrary S3 keys, pool-id ownership validation, cross-pool Range GET and `UploadPartCopy` on non-seekable streams, delimiter pushdown with interleaved K-way merge listing, pool-encoded O(1) multipart upload routing, and in-place unversioned overwrite with stale-copy cleanup).
+- Added online pool lifecycle management (`Active` / `Draining` / `Drained` / `Offline`), `PoolDrainMigrationService` (cursor-based migration preserving Object Lock retention/legal hold with integrity verification and cross-pool rebalance), and manual `pool-drain-migration` background-task execution.
+- Fixed single-replica full-copy target planning (`TryPlanFullCopyTargetsAsync`) to honor configured `ReplicaCount`.
+
+### Console, Metrics & Operations
+
+- Added Console APIs for pool drain, resume, drain status, and cross-pool rebalance (`/api/console/cluster/pools/{poolId}/drain|resume|drain-status` and `/api/console/cluster/rebalance`), with aggregated multi-pool bucket usage in overview/dashboard/buckets responses.
+- Updated Web Console `ClusterPage` to display pool states, storage policies, proportionate write weights, drain progress, and interactive Drain / Resume / Rebalance controls.
+- Extended Prometheus `/metrics` with `means_cluster_control_revision`, `means_cluster_pool_total_bytes`, `means_cluster_pool_available_bytes`, `means_cluster_pool_write_weight`, `means_cluster_pool_draining`, and `means_cluster_drain_remaining_objects`, and updated `means_metadata_shared_namespace` to reflect multi-pool cluster state.
+- Updated `compose.multinode.yaml` to a working peer-to-peer multi-pool cluster example and documented the architecture in `docs/architecture/multi-pool-cluster-design.md`.
+- Added unit and two-node in-memory integration test suites covering free-space weighted placement, HLC ordering, control-plane replication & gap recovery, cross-pool S3 operations, Range GET, special-character keys, delimiter pagination, drain migration, and leader-outage fail-closed protection.
+
+### CI & Docker Release
+
+- Added native multi-architecture Docker release image publishing workflow (`docker-release.yml`) for `linux/amd64` and `linux/arm64`.
+- Fixed GHCR image namespace and made `latest` tag updates explicit with updated Docker release verification documentation.
+
 ## 1.0.2000 - 2026-12-05
 
 ### Platform & Language
