@@ -684,9 +684,9 @@ public sealed partial class XlFsStore
     {
         try
         {
-            var topology = await GetClusterTopologyAsync(
+            var topology = ScopeTopologyToLocalPool(await GetClusterTopologyAsync(
                 DateTimeOffset.UtcNow.Subtract(TimeSpan.FromSeconds(60)),
-                cancellationToken);
+                cancellationToken));
             var plan = _placementPlanner.PlanPlacement(
                 CreatePlacementRequest(
                     bucketName,
@@ -705,8 +705,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks[replica.DiskId];
-                if (localDisk is not null)
+                if (TryResolveLocalDiskForPlannedReplica(replica, out var localDisk) && localDisk is not null)
                 {
                     if (!localDisk.Online)
                     {
@@ -948,15 +947,18 @@ public sealed partial class XlFsStore
 
         try
         {
-            var topology = await GetClusterTopologyAsync(
+            var topology = ScopeTopologyToLocalPool(await GetClusterTopologyAsync(
                 DateTimeOffset.UtcNow.Subtract(TimeSpan.FromSeconds(60)),
-                cancellationToken);
+                cancellationToken));
+            var selfNodeId = ResolveLocalNodeId();
             var localDiskIds = _disks.Select(disk => disk.DiskId).ToHashSet(StringComparer.Ordinal);
             var onlineRemoteDiskCount = topology.Nodes
-                .Where(node => string.Equals(node.Status, ClusterNodeStatuses.Online, StringComparison.Ordinal))
+                .Where(node =>
+                    string.Equals(node.Status, ClusterNodeStatuses.Online, StringComparison.Ordinal)
+                    && (selfNodeId is null || !string.Equals(node.NodeId, selfNodeId, StringComparison.Ordinal)))
                 .SelectMany(node => node.Disks)
                 .Count(disk =>
-                    !localDiskIds.Contains(disk.DiskId)
+                    (selfNodeId is not null || !localDiskIds.Contains(disk.DiskId))
                     && string.Equals(disk.Status, StorageDiskStatuses.Online, StringComparison.Ordinal));
             if (onlineRemoteDiskCount == 0)
             {
@@ -996,8 +998,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks[replica.DiskId];
-                if (localDisk is not null)
+                if (TryResolveLocalDiskForPlannedReplica(replica, out var localDisk) && localDisk is not null)
                 {
                     if (!localDisk.Online)
                     {
@@ -2159,11 +2160,31 @@ public sealed partial class XlFsStore
             var topology = await GetClusterTopologyAsync(
                 DateTimeOffset.UtcNow.Subtract(TimeSpan.FromSeconds(60)),
                 cancellationToken);
-            return topology.Nodes
-                .Where(node => string.Equals(node.Status, ClusterNodeStatuses.Online, StringComparison.Ordinal))
-                .FirstOrDefault(node => node.Disks.Any(disk =>
+            var selfNodeId = ResolveLocalNodeId();
+            var localPoolId = ResolveLocalPoolId();
+            var onlineRemoteNodes = topology.Nodes
+                .Where(node =>
+                    string.Equals(node.Status, ClusterNodeStatuses.Online, StringComparison.Ordinal)
+                    && (selfNodeId is null || !string.Equals(node.NodeId, selfNodeId, StringComparison.Ordinal)))
+                .ToArray();
+
+            if (localPoolId is not null)
+            {
+                var samePoolNode = onlineRemoteNodes.FirstOrDefault(node => node.Disks.Any(disk =>
                     string.Equals(disk.DiskId, diskId, StringComparison.Ordinal)
+                    && string.Equals(disk.PoolId, localPoolId, StringComparison.Ordinal)
                     && string.Equals(disk.Status, StorageDiskStatuses.Online, StringComparison.Ordinal)));
+                if (samePoolNode is not null)
+                {
+                    return samePoolNode;
+                }
+            }
+
+            // Fallback across pools preserves read/rebalance compatibility for any legacy
+            // cross-pool shards written before pool-scoped shard placement was enforced.
+            return onlineRemoteNodes.FirstOrDefault(node => node.Disks.Any(disk =>
+                string.Equals(disk.DiskId, diskId, StringComparison.Ordinal)
+                && string.Equals(disk.Status, StorageDiskStatuses.Online, StringComparison.Ordinal)));
         }
         catch (MeansException)
         {

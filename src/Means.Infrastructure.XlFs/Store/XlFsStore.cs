@@ -357,6 +357,68 @@ public sealed partial class XlFsStore : IObjectStore,
         return Math.Clamp(_options.PlacementMinFaultDomains, 0, Math.Max(1, replicaCount));
     }
 
+    private string? ResolveLocalPoolId()
+    {
+        return _clusterCoordinator?.IsMultiPoolEnabled == true
+            && !string.IsNullOrWhiteSpace(_clusterCoordinator.SelfPoolId)
+            ? _clusterCoordinator.SelfPoolId.Trim()
+            : null;
+    }
+
+    private string? ResolveLocalNodeId()
+    {
+        return _clusterCoordinator?.IsMultiPoolEnabled == true
+            && !string.IsNullOrWhiteSpace(_clusterCoordinator.SelfNodeId)
+            ? _clusterCoordinator.SelfNodeId.Trim()
+            : null;
+    }
+
+    private ClusterTopology ScopeTopologyToLocalPool(ClusterTopology topology)
+    {
+        var localPoolId = ResolveLocalPoolId();
+        if (localPoolId is null)
+        {
+            return topology;
+        }
+
+        var scopedNodes = topology.Nodes
+            .Select(node =>
+            {
+                var poolDisks = node.Disks
+                    .Where(disk => string.Equals(disk.PoolId, localPoolId, StringComparison.Ordinal))
+                    .ToArray();
+                return poolDisks.Length == 0 ? null : node with { Disks = poolDisks };
+            })
+            .Where(static node => node is not null)
+            .Select(static node => node!)
+            .ToArray();
+        var scopedPools = topology.Pools
+            .Where(pool => string.Equals(pool.PoolId, localPoolId, StringComparison.Ordinal))
+            .ToArray();
+        return new ClusterTopology(topology.Cluster, scopedNodes, scopedPools);
+    }
+
+    private bool TryResolveLocalDiskForPlannedReplica(ObjectPlacementReplica replica, out XlDisk? localDisk)
+    {
+        localDisk = _disks[replica.DiskId];
+        if (localDisk is null)
+        {
+            return false;
+        }
+
+        var selfNodeId = ResolveLocalNodeId();
+        if (selfNodeId is not null
+            && !string.IsNullOrWhiteSpace(replica.NodeId)
+            && !string.Equals(replica.NodeId, "local", StringComparison.Ordinal)
+            && !string.Equals(replica.NodeId, selfNodeId, StringComparison.Ordinal))
+        {
+            localDisk = null;
+            return false;
+        }
+
+        return true;
+    }
+
     private ObjectPlacementRequest CreatePlacementRequest(
         string bucketName,
         string objectKey,
@@ -371,7 +433,7 @@ public sealed partial class XlFsStore : IObjectStore,
             versionId,
             replicaCount,
             contentLength,
-            poolId,
+            poolId ?? ResolveLocalPoolId(),
             DiskMinAvailableBytesAfterWrite,
             DiskMinAvailableRatioAfterWrite,
             PlacementMinFaultDomains(replicaCount));

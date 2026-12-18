@@ -25,8 +25,12 @@ public sealed partial class XlFsStore
         public const string ControlRevision = "sys:control_rev";
         public const string ControlLogPrefix = "clog:";
         public const string ClusterInfo = "cluster:info";
+        public const string RemoteClusterFilePrefix = "rcf:";
 
         public static string ControlLog(long revision) => ControlLogPrefix + revision.ToString("D20");
+
+        public static string RemoteClusterFile(string diskId, string relativePath) =>
+            RemoteClusterFilePrefix + Escape(diskId) + ":" + Escape(relativePath);
 
         public static string Bucket(string bucket) => "b:" + Escape(bucket);
 

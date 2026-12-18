@@ -57,6 +57,11 @@ public static class ApiRateLimitMiddleware
         MeansRateLimitOptions limits,
         S3AddressingOptions addressing)
     {
+        if (context.Request.Path.StartsWithSegments("/api/internal/cluster"))
+        {
+            return null;
+        }
+
         if (context.Request.Path.Equals("/api/console/auth/login", StringComparison.OrdinalIgnoreCase))
         {
             return new RateLimitProfile("console-login", limits.ConsoleLoginPermitLimit, limits.ConsoleLoginWindowSeconds);

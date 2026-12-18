@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Security.Cryptography;
+using System.Text;
 using Means.Core;
 
 namespace Means.Infrastructure.XlFs;
@@ -170,6 +171,9 @@ public sealed partial class XlFsStore
             }
 
             File.Move(tempPath, targetPath, overwrite: true);
+            await Db.PutBatchRawAsync(
+                [new LogDbPut(Keys.RemoteClusterFile(disk.DiskId, normalizedRelativePath), Encoding.UTF8.GetBytes(NormalizeStoragePath(targetPath)))],
+                cancellationToken);
             return new ClusterShardWriteResult(disk.DiskId, normalizedRelativePath, length, checksum);
         }
         finally
@@ -231,14 +235,17 @@ public sealed partial class XlFsStore
     {
         await EnsureInitializedAsync(cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var (_, targetPath, _) = ResolveClusterFileTarget(kind, diskId, relativePath);
-        if (!File.Exists(targetPath))
+        var (disk, targetPath, normalizedRelativePath) = ResolveClusterFileTarget(kind, diskId, relativePath);
+        var existed = File.Exists(targetPath);
+        if (existed)
         {
-            return false;
+            File.Delete(targetPath);
         }
 
-        File.Delete(targetPath);
-        return true;
+        await Db.PutBatchRawAsync(
+            [new LogDbDelete(Keys.RemoteClusterFile(disk.DiskId, normalizedRelativePath))],
+            cancellationToken);
+        return existed;
     }
 
     private async Task<(long Length, string ChecksumSha256)> WriteClusterTempFileAsync(

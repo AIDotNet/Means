@@ -493,6 +493,7 @@ public sealed partial class XlFsStore
         await EnsureInitializedAsync(cancellationToken);
         var limit = Math.Clamp(maxFiles, 1, 100_000);
         var cutoff = DateTimeOffset.UtcNow.Subtract(TimeSpan.FromMinutes(Math.Max(1, _options.GarbageCollectionTempFileAgeMinutes)));
+        var localPoolId = ResolveLocalPoolId();
         var referenced = await ReadReferencedStoragePathsAsync(cancellationToken);
         long scanned = 0;
         long candidates = 0;
@@ -519,7 +520,7 @@ public sealed partial class XlFsStore
                     scanned++;
                     var full = NormalizeStoragePath(file);
                     var isTemp = isTempRoot || file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
-                    if (!isTemp && referenced.Contains(full))
+                    if (!isTemp && (referenced.Contains(full) || IsForeignPoolMultipartPath(full, localPoolId)))
                     {
                         continue;
                     }
@@ -733,9 +734,9 @@ public sealed partial class XlFsStore
     {
         await EnsureInitializedAsync(cancellationToken);
         var batchLimit = Math.Clamp(maxItems, 1, 10_000);
-        var topology = await GetClusterTopologyAsync(
+        var topology = ScopeTopologyToLocalPool(await GetClusterTopologyAsync(
             DateTimeOffset.UtcNow.Subtract(TimeSpan.FromSeconds(60)),
-            cancellationToken);
+            cancellationToken));
         var rows = await Db.ScanPrefixAsync(Keys.CurrentObjectGlobalPrefix, batchLimit, null, cancellationToken);
         var migrated = 0;
 
@@ -883,6 +884,12 @@ public sealed partial class XlFsStore
                 return false;
             }
 
+            if (!await VerifyAllManifestShardsAvailableAsync(updatedManifest, cancellationToken))
+            {
+                await RollbackRebalanceAsync(stagedNewShards, manifest, CancellationToken.None);
+                return false;
+            }
+
             await WriteManifestCopiesAsync(
                 record.BucketName,
                 record.ObjectId,
@@ -1021,6 +1028,12 @@ public sealed partial class XlFsStore
                 return false;
             }
 
+            if (!await VerifyAllManifestShardsAvailableAsync(updatedManifest, cancellationToken))
+            {
+                await RollbackRebalanceAsync(stagedNewShards, manifest, CancellationToken.None);
+                return false;
+            }
+
             await WriteManifestCopiesAsync(
                 record.BucketName,
                 record.ObjectId,
@@ -1065,8 +1078,7 @@ public sealed partial class XlFsStore
                     return null;
                 }
 
-                var localDisk = _disks[replica.DiskId];
-                if (localDisk is not null)
+                if (TryResolveLocalDiskForPlannedReplica(replica, out var localDisk) && localDisk is not null)
                 {
                     if (!localDisk.Online)
                     {
@@ -1438,6 +1450,22 @@ public sealed partial class XlFsStore
         catch
         {
         }
+    }
+
+    private async Task<bool> VerifyAllManifestShardsAvailableAsync(
+        XlObjectManifest manifest,
+        CancellationToken cancellationToken)
+    {
+        foreach (var shard in manifest.Parts.SelectMany(part => part.Shards))
+        {
+            var probe = await ProbeShardAsync(shard, verifyChecksum: true, cancellationToken);
+            if (probe is not ShardAvailable)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static bool ManifestShardLocationsEqual(
@@ -2281,6 +2309,65 @@ public sealed partial class XlFsStore
             }
         }
 
+        foreach (var row in await Db.ScanAllPrefixAsync(Keys.RemoteClusterFilePrefix, cancellationToken))
+        {
+            var trackedPath = Encoding.UTF8.GetString(row.Value);
+            if (!string.IsNullOrWhiteSpace(trackedPath))
+            {
+                paths.Add(NormalizeStoragePath(trackedPath));
+            }
+        }
+
+        // Preserve any foreign-pool manifests and their referenced local shards (e.g. legacy
+        // cross-pool shards written prior to pool-scoped placement) so GC never deletes peer data.
+        var localPoolId = ResolveLocalPoolId();
+        if (localPoolId is not null)
+        {
+            foreach (var disk in _disks)
+            {
+                var objectsRoot = Path.Combine(disk.RootPath, "objects");
+                foreach (var manifestFile in EnumerateFilesSafe(objectsRoot, "xl.meta", SearchOption.AllDirectories))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var normalizedManifestPath = NormalizeStoragePath(manifestFile);
+                    if (paths.Contains(normalizedManifestPath))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var foreignManifest = System.Text.Json.JsonSerializer.Deserialize(
+                            await File.ReadAllTextAsync(manifestFile, cancellationToken),
+                            XlJsonContext.Default.XlObjectManifest);
+                        if (foreignManifest is null
+                            || string.IsNullOrWhiteSpace(foreignManifest.PoolId)
+                            || string.Equals(foreignManifest.PoolId, localPoolId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        paths.Add(normalizedManifestPath);
+                        foreach (var shard in foreignManifest.Parts.SelectMany(part => part.Shards))
+                        {
+                            var shardDisk = _disks[shard.DiskId];
+                            if (shardDisk is not null)
+                            {
+                                paths.Add(NormalizeStoragePath(Path.Combine(shardDisk.RootPath, shard.RelativePath)));
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
         return paths;
 
         async Task AddObjectPathsAsync(XlObjectRecord record)
@@ -2309,6 +2396,33 @@ public sealed partial class XlFsStore
                 }
             }
         }
+    }
+
+    private static bool IsForeignPoolMultipartPath(string fullPath, string? localPoolId)
+    {
+        if (string.IsNullOrWhiteSpace(localPoolId))
+        {
+            return false;
+        }
+
+        var marker = $"{Path.DirectorySeparatorChar}multipart-";
+        var markerIndex = fullPath.IndexOf(marker, StringComparison.Ordinal);
+        if (markerIndex < 0)
+        {
+            return false;
+        }
+
+        var poolStart = markerIndex + marker.Length;
+        var sepIndex = fullPath.IndexOf(Path.DirectorySeparatorChar, poolStart);
+        var segment = sepIndex >= 0 ? fullPath[poolStart..sepIndex] : fullPath[poolStart..];
+        var tildeIndex = segment.IndexOf('~');
+        if (tildeIndex <= 0)
+        {
+            return false;
+        }
+
+        var shardPoolId = segment[..tildeIndex];
+        return !string.Equals(shardPoolId, localPoolId, StringComparison.Ordinal);
     }
 
     private static IEnumerable<string> EnumerateFilesSafe(string path, string searchPattern, SearchOption searchOption)

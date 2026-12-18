@@ -307,11 +307,15 @@ public sealed class LocalClusterNodeHeartbeatService : BackgroundService
             }
 
             using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(formatPath));
-            return document.RootElement.TryGetProperty("diskId", out var diskId)
+            if ((document.RootElement.TryGetProperty("DiskId", out var diskId)
+                    || document.RootElement.TryGetProperty("diskId", out diskId))
                 && diskId.ValueKind == System.Text.Json.JsonValueKind.String
-                && !string.IsNullOrWhiteSpace(diskId.GetString())
-                ? diskId.GetString()!
-                : fallback;
+                && !string.IsNullOrWhiteSpace(diskId.GetString()))
+            {
+                return diskId.GetString()!;
+            }
+
+            return fallback;
         }
         catch
         {
