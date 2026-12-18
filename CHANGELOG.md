@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 1.0.2002 - 2026-12-18
+
+### Fixes & Data Safety
+
+- Scoped `XlFsStore` intra-store shard placement, full-copy/erasure target planning, and background `RebalanceObjectReplicasAsync` strictly to the local storage pool (`SelfPoolId`) in multi-pool clusters, preventing non-system pool nodes from placing or ping-ponging shards onto another pool's disks.
+- Disambiguated local vs. remote disk resolution by `NodeId` when nodes across pools share identical `DiskId` values (such as `disk-00`), while keeping cross-pool read fallback in `TryFindRemoteNodeForDiskAsync` so legacy stranded shards remain readable and are automatically migrated back to their owning pool during rebalance.
+- Protected remote-written cluster shards (`rcf:` tracking in `MeansLogDb`), foreign-pool multipart directories (`multipart-<poolId>~`), and foreign-pool `xl.meta` manifests/shards from deletion during `CollectStorageGarbageAsync`.
+- Added pre-delete destination shard verification (`VerifyAllManifestShardsAvailableAsync`) in `TryRebalanceFullCopyObjectAsync` and `TryRebalanceReedSolomonObjectAsync` before removing superseded shard copies.
+- Exempted `/api/internal/cluster/*` peer-to-peer RPC endpoints from public S3 API rate limiting (`ApiRateLimitMiddleware`), preventing spurious `429` responses during shard sync and maintenance.
+- Fixed `LocalClusterNodeHeartbeatService.ReadFormattedDiskId` to read both PascalCase `"DiskId"` and camelCase `"diskId"` from `format.json`.
+- Added unit tests (`MultiPoolShardIsolationTests`) verifying multi-pool shard isolation, automatic migration of legacy cross-pool stranded shards back to their owning pool, and GC protection for remote/foreign-pool files.
+
 ## 1.0.2001 - 2026-12-10
 
 ### Distributed Multi-Pool Storage
